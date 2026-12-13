@@ -137,4 +137,4 @@ cargo run --locked --quiet -p nature-archcheck
 
 ## CI
 
-改动 CI 前先读 [.github/workflows/AGENTS.md](.github/workflows/AGENTS.md)。CI 只自动化本文件记录的命令；`Cargo.toml` 落地前构建类 job 自动跳过，Phase 0 创建 workspace 后无需再改 CI 即生效。
+改动 CI 前先读 [.github/workflows/AGENTS.md](.github/workflows/AGENTS.md)。CI 只自动化本文件记录的命令，且为 fail-closed：workspace、架构门禁或 sqlx 离线元数据缺失时直接失败，不使用 `if:` 跳过或 `continue-on-error` 兜底。

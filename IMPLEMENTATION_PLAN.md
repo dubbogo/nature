@@ -7,7 +7,7 @@
 
 | 交付物 | 状态 | 位置 |
 | --- | --- | --- |
-| Cargo Workspace | 完成 | `Cargo.toml`（`members = ["crates/nature-core"]`，`exclude = ["reference"]`） |
+| Cargo Workspace | 完成 | `Cargo.toml`（`members = ["crates/nature-core", "tools/archcheck"]`，`exclude = ["reference"]`） |
 | 工具链固定 | 完成 | `rust-toolchain.toml`（1.95.0 + `clippy` / `rustfmt`） |
 | Contracts 类型与 Trait | 完成 | `crates/nature-core/src/contracts/` |
 | 强类型 `AgentEvent` | 完成 | `contracts/events.rs`（内部标签序列化） |

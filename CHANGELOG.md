@@ -6,8 +6,8 @@
 
 ### Added
 
-- **Phase 0 交付**：Cargo Workspace（`members = ["crates/nature-core"]`、`exclude = ["reference"]`）、
-  `crates/nature-core` 骨架与 `workspace/.gitkeep`。
+- **Phase 0 交付**：Cargo Workspace（`members = ["crates/nature-core", "tools/archcheck"]`、
+  `exclude = ["reference"]`）、`crates/nature-core` 骨架与 `workspace/.gitkeep`。
 - 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、
   `Lane` / `EffortTier` / `TaskStatus` / `TaskId` 等模型、权限契约、7 个分层错误，
   以及 `AgentEnginePort` / `AgentSession` / `PermissionHandler` 三个 Ports。
@@ -26,7 +26,7 @@
 - 引入 `reference/mate/`：OceanBase Mate 项目的只读源码快照（Apache-2.0，92 个文件 / 55 个 `.rs`），排除 `target/`、`.git/`、`.workbuddy/`，逐字节比对一致。规则见 `reference/README.md`。
 - 引入 [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项、许可处理与复核方式。
 - 重写 [AGENTS.md](AGENTS.md) 为 nature 的协作与执行规则：规格单一事实源、六边形依赖方向、Ports 纯度、原子事务、副作用账本、Phase 0 禁止项、`reference/` 只读规则与验收命令。`CLAUDE.md` 仍只导入该文件。
-- 建立 `.github/`：`ci.yml`（fmt / clippy / test + 架构检查，workspace 落地前自动跳过构建类步骤）、`CODEOWNERS`、issue / PR 模板、`dependabot.yml`、`workflows/AGENTS.md`。
+- 建立 `.github/`：`ci.yml`（fmt / clippy / test / 架构门禁，workspace、门禁脚本或 sqlx 元数据缺失时直接失败，不跳过）、`CODEOWNERS`、issue / PR 模板、`dependabot.yml`、`workflows/AGENTS.md`。
 - 新增 `.gitattributes`：仓库文本统一 LF，`reference/**` 标记为非文本以保证快照逐字节保真。
 - 引入 [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
 - 新增 [README.en.md](README.en.md)：英文版 README，与 `README.md` 同步维护，两版顶部带语言切换链接。
