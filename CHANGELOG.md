@@ -6,6 +6,9 @@
 
 ### Added
 
+- [RFC 0012](docs/rfcs/0012-dual-engine.md)：Phase 1 双引擎设计提案（中英双份），定义 Engine id 与
+  注册表、绑定不可变与 fallback 语义、ACP 子进程隔离与终止顺序、`call_mcp_tool` 归一化、
+  `ToolExecutor` 扩展点与 `reasoning_effort` 能力表。
 - **Phase 0 交付**：Cargo Workspace（`members = ["crates/nature-core", "tools/archcheck"]`、
   `exclude = ["reference"]`）、`crates/nature-core` 骨架与 `workspace/.gitkeep`。
 - 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、
