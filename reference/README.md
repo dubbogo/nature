@@ -33,8 +33,8 @@ Apache-2.0 允许商用与修改，但**不允许去掉版权声明**，也不�
 
 ## 硬性规则
 
-1. **不编译**：`reference/` 不在 Cargo workspace `members` 内。创建根 `Cargo.toml` 时必须
-   显式写出 `members = ["crates/nature-core"]`，并加上 `exclude = ["reference"]`，防止
+1. **不编译**：`reference/` 不在 Cargo workspace `members` 内。根 `Cargo.toml` 必须
+   显式写出 `members = ["crates/nature-core", "tools/archcheck"]`，并加上 `exclude = ["reference"]`，防止
    `reference/mate/Cargo.toml` 被 cargo 当成游离 package 而报 workspace 归属错误。
 2. **不修改**：快照只读。需要改造时复制到 `crates/` 再改，不要就地编辑快照。
 3. **不纳入验收**：`cargo fmt --all`、`cargo clippy --workspace`、`cargo test --workspace`
