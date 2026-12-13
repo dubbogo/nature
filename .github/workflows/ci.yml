@@ -106,12 +106,17 @@ jobs:
         with:
           persist-credentials: false
 
-      # Dependency direction (spec §3.2) and Ports purity (§4.6) must be enforced by the script,
-      # not by review alone.
+      # Dependency direction (spec §3.2) and Ports purity (§4.6) must be enforced by the gate,
+      # not by review alone. The gate is a Rust binary, so this job needs no other runtime.
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
       - name: Check architecture boundaries
         run: |
-          if [ -f scripts/check_architecture.py ]; then
-            python3 scripts/check_architecture.py
+          if [ -f tools/archcheck/Cargo.toml ]; then
+            cargo run --quiet -p nature-archcheck
           else
-            echo "::notice::scripts/check_architecture.py does not exist yet (Phase 0 delivers it); skipping the architecture check."
+            echo "::notice::tools/archcheck does not exist yet; skipping the architecture check."
           fi

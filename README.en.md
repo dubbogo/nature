@@ -19,7 +19,7 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 | Snapshot import record | [docs/MIGRATION.md](docs/MIGRATION.md) | Final |
 | Collaboration and execution rules | [AGENTS.md](AGENTS.md) | Final |
 | Contracts and domain logic | `crates/nature-core/src/` | Delivered in Phase 0 |
-| Architecture checker | `scripts/check_architecture.py` | Delivered in Phase 0 |
+| Architecture checker | `tools/archcheck` (binary `nature-archcheck`) | Delivered in Phase 0 |
 | Read-only snapshot of an external implementation | `reference/mate/` | Read-only, not compiled |
 | Engine / persistence / scheduling | — | Phase 1–4 |
 
@@ -43,7 +43,7 @@ bootstrap/      config loading, composition root (the only wiring point)
   └─ contracts/ ports · models · events · permissions · errors
 ```
 
-Dependencies point inward only: `contracts/` depends on no infrastructure crate, `kernel/` and `domain/` do not depend on `runtime/` or `adapters/`, and SQLite appears only in `adapters/storage/`. This rule is enforced by `scripts/check_architecture.py` (delivered in Phase 0).
+Dependencies point inward only: `contracts/` depends on no infrastructure crate, `kernel/` and `domain/` do not depend on `runtime/` or `adapters/`, and SQLite appears only in `adapters/storage/`. This rule is enforced by `tools/archcheck` (delivered in Phase 0, `cargo run --quiet -p nature-archcheck`).
 
 ## Roadmap
 
@@ -67,7 +67,7 @@ Run from the repository root (all of these pass in Phase 0):
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-python3 scripts/check_architecture.py
+cargo run --quiet -p nature-archcheck
 ```
 
 ## Documentation

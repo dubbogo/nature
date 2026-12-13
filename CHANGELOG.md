@@ -34,6 +34,7 @@
 
 ### Changed
 
+- 架构门禁由 Python 迁到 Rust：新增 `tools/archcheck`（二进制 `nature-archcheck`，依赖 `regex`、`toml`，仅工具 crate），以 12 组录制语料 + 负控测试锁定与原实现逐字一致的行为；删除 `scripts/check_architecture.py`，§18.3 验收命令改为 `cargo run --quiet -p nature-archcheck`，CI 架构 job 不再需要 Python 解释器。规格 §3.1 目录树、§16 依赖范围（工具 crate 不占产品清单）、§18.2 交付物同步更新，语料来源见 `tools/archcheck/FIXTURES.md`。
 - 代码语言统一为英文：`crates/` 的注释、文档注释、日志与断言消息，`scripts/check_architecture.py` 的说明与告警，以及 `Cargo.toml`、`rust-toolchain.toml`、`.gitattributes`、CI 与 issue 模板中的中文文本全部改为英文。语言规则写入 [AGENTS.md](AGENTS.md)「语言规则」。
 - 存储驱动定为 **`sqlx 0.9`**（`sqlite-bundled`），写事务统一 `BEGIN IMMEDIATE`；规格 §11.1 给出连接配置、迁移与 `SQLX_OFFLINE` 要求。
 - `PROJECT_SPEC.md` 移入 `docs/`，规格 §3.1 目录树同步更新。

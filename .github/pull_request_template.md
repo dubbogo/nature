@@ -56,7 +56,7 @@ The Phase acceptance commands are in docs/PROJECT_SPEC.md §18.3:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
-    python3 scripts/check_architecture.py
+    cargo run --quiet -p nature-archcheck
 
 Distinguish real runs from mocks or scripted fixtures.
 -->

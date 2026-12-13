@@ -20,7 +20,7 @@
 - 根目录：`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
 - `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 已落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；`runtime/`、`adapters/` 随 Phase 1、3 出现。
-- `scripts/check_architecture.py`：Phase 0 交付，强制 §3.2 的依赖方向。
+- `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
 - `reference/mate/`：**外部实现只读快照**，规则见下。
 
@@ -70,7 +70,7 @@ Phase 0（根目录执行，全部必须真实通过）：
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-python3 scripts/check_architecture.py
+cargo run --quiet -p nature-archcheck
 ```
 
 新增命令先确认在本地可复现，再写入本文件与 CI。
@@ -81,14 +81,14 @@ python3 scripts/check_architecture.py
 
 | 位置 | 语言 | 同步要求 |
 | --- | --- | --- |
-| 代码（`crates/**`、`scripts/**`、`.github/**` 的脚本、配置与模板） | **英文** | — |
+| 代码（`crates/**`、`tools/**`、`.github/**` 的脚本、配置与模板） | **英文** | — |
 | `README.md` / `README.en.md` | 中文 / 英文 | 两份内容同步 |
 | `docs/rfcs/NNNN-*.md` / `NNNN-*.en.md` | 中文 / 英文 | 两份内容同步 |
 | PR 标题与正文、commit message | **英文** | — |
 | 其余文档（规格、架构、实施计划、根 `AGENTS.md` 与 `.github/workflows/AGENTS.md`、`CONTRIBUTING.md` 等） | 中文 | 对外可读 |
 
 1. **代码一律英文**：标识符、行注释、文档注释（`//!`、`///`）、日志与错误文案、测试断言消息都用英文。源码里不写中文注释；需要中文解释时写到 `docs/` 或 PR 说明里。自查：
-   `grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.rs' --include='*.py' --include='*.toml' --include='*.yml' crates scripts .github` 应无输出。
+   `grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.rs' --include='*.toml' --include='*.yml' crates tools .github` 应无输出。
 2. **README 中英各一份**：`README.md` 为中文主版本，`README.en.md` 为英文版本。改一份必须在同一 PR 内改另一份，两份顶部都保留语言切换链接。
 3. **RFC 中英各一份**：每份 RFC 提交 `docs/rfcs/NNNN-name.md`（中文）与 `NNNN-name.en.md`（英文），编号相同、内容语义一致，见 [docs/rfcs/README.md](docs/rfcs/README.md)「语言要求」。只有一份的 RFC 不进入评审。
 4. **PR 标题与正文一律英文**：标题沿用约定式提交格式（`feat:`、`fix:`…），正文按 `.github/pull_request_template.md` 用英文填写，检查项也用英文勾选。评审讨论可以用中文，但合并进仓库的 PR 描述必须是英文。

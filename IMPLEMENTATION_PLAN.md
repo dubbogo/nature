@@ -13,12 +13,12 @@
 | 强类型 `AgentEvent` | 完成 | `contracts/events.rs`（内部标签序列化） |
 | `TaskStatus` + 状态机 | 完成 | `domain/task_fsm.rs` |
 | `EffortRouter` + 降级语义 | 完成 | `kernel/effort_router.rs`、`tests/mock_engine_set_effort.rs` |
-| 架构检查脚本 | 完成 | `scripts/check_architecture.py` |
+| 架构门禁 | 完成 | `tools/archcheck`（`nature-archcheck`） |
 | 基础单元测试 | 完成 | `crates/nature-core/tests/`（5 个测试文件） |
 | 架构与实施文档 | 完成 | `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md` |
 
 验收：`cargo fmt --check` / `cargo clippy -D warnings` / `cargo test --workspace` /
-`python3 scripts/check_architecture.py` 全部通过。
+`cargo run --quiet -p nature-archcheck` 全部通过。
 
 未实现（按规格 §18.5 明确排除）：ACP Adapter、MCP Server、SQLite Repository、Scheduler、
 ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
@@ -83,7 +83,7 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 ## 跨阶段约束
 
 - **依赖按阶段引入**：新增依赖必须在 `Cargo.toml` 与服务报告里说明用途，并同步更新
-  `scripts/check_architecture.py` 的允许清单（否则架构检查会拒绝）。
+  `tools/archcheck` 的允许清单（否则架构检查会拒绝）。
 - **规格优先**：实现与规格冲突时先改规格（同 PR），不得在代码里静默偏离。
 - **不伪造验证**：未运行的检查必须明说；脚本化夹具通过不代表真实 Engine / 宿主已验证。
 - **快照只读**：`reference/mate/` 只在移植时读取，不就地修改，也不参与编译与检查。

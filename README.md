@@ -19,7 +19,7 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 快照迁入记录 | [docs/MIGRATION.md](docs/MIGRATION.md) | 已定稿 |
 | 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
 | 契约层与领域逻辑 | `crates/nature-core/src/` | Phase 0 已交付 |
-| 架构检查 | `scripts/check_architecture.py` | Phase 0 已交付 |
+| 架构检查 | `tools/archcheck`（二进制 `nature-archcheck`） | Phase 0 已交付 |
 | 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
 | Engine / 持久化 / 调度 | — | Phase 1～4 |
 
@@ -43,7 +43,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
   └─ contracts/ ports · models · events · permissions · errors
 ```
 
-依赖方向单向内聚：`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖 `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这条规则由 `scripts/check_architecture.py` 强制（Phase 0 交付）。
+依赖方向单向内聚：`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖 `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这条规则由 `tools/archcheck` 强制（Phase 0 交付，`cargo run --quiet -p nature-archcheck`）。
 
 ## 阶段路线
 
@@ -67,7 +67,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-python3 scripts/check_architecture.py
+cargo run --quiet -p nature-archcheck
 ```
 
 ## 文档

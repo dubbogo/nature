@@ -245,8 +245,8 @@ nature/
 │               ├── config.rs
 │               └── composition_root.rs
 │
-├── scripts/
-│   └── check_architecture.py
+├── tools/
+│   └── archcheck/          # 架构门禁：Rust 二进制 nature-archcheck（见 §3.2）
 │
 ├── tests/
 │
@@ -270,7 +270,8 @@ nature/
 8. 禁止绕过 Permission Handler 直接调用高风险工具。
 9. 所有长时间运行的异步流程必须传播 `CancellationToken`。
 
-Phase 0 使用 `scripts/check_architecture.py` 检查源码依赖边界。不能只依赖开发者自觉遵守。
+Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查源码依赖边界
+（`cargo run --quiet -p nature-archcheck`）。不能只依赖开发者自觉遵守。
 
 ### 3.3 数据目录配置
 
@@ -477,7 +478,7 @@ reqwest::*          rmcp::*             agent_client_protocol::*
 - 需要调用方组合多个写操作时，由 Adapter 提供一个语义明确的高层方法（如
   `commit_transition`），而不是暴露底层句柄。
 
-`scripts/check_architecture.py` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
+`tools/archcheck` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
 `reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径。
 Phase 0 落地 `contracts/ports.rs` 时即适用。
 
@@ -1480,7 +1481,8 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - 强类型 `AgentEvent`。
 - `TaskStatus` 和 `task_fsm.rs`。
 - `EffortRouter`。
-- `scripts/check_architecture.py`。
+- `tools/archcheck`（`nature-archcheck` 二进制）：分层依赖方向、`contracts/` 纯度、存储驱动位置、
+  Phase 0 依赖范围与 workspace `exclude` 检查，附录制语料与负控测试。
 - 基础单元测试。
 
 Phase 0 允许的直接依赖：
@@ -1502,6 +1504,8 @@ Phase 0 允许的直接依赖：
 Phase 0 **不得引入 `sha2`**。Canonical JSON 摘要及其 SHA-256 计算属于 Phase 4 的审批票据/副作用安全实现；届时再引入 `sha2`，并与 Canonical JSON 规范及测试一起实现。
 
 除上述明确列出的依赖外，只有在 Phase 0 的实际代码确实需要时才增加其他依赖，并必须在交付报告中说明原因。不得提前引入 Phase 1～6 才使用的 Crate，也不得为了“基础技术栈完整”而提前添加尚未使用的依赖。
+
+上述清单管辖 `crates/` 下的产品 crate。`tools/` 下的工具 crate（当前为 `tools/archcheck`）不参与产品运行，其依赖只服务构建与门禁，不受清单限制；但依赖名称、锁定版本、用途与许可证必须在 PR 中列明，且不得被 `crates/` 引用。
 
 Phase 0 禁止引入：
 
@@ -1719,7 +1723,7 @@ Phase 0 禁止引入：
 8. 实现 `domain/task_fsm.rs` 和完整状态转换单元测试。
 9. 实现 `kernel/effort_router.rs` 和单元测试。
 10. 定义 `set_effort` 的降级行为，并用 Mock Engine 测试。
-11. 实现 `scripts/check_architecture.py`。
+11. 实现 `tools/archcheck`：Rust 架构门禁二进制 + 录制语料，替代早期脚本实现。
 12. 创建 `workspace/.gitkeep`，并正确配置 `.gitignore`。
 13. 测试不得访问用户默认数据目录。
 14. 严格遵守 Phase 0 依赖范围；`uuid` 仅在本阶段实际需要时引入，禁止引入 `sha2`。
@@ -1731,7 +1735,7 @@ Phase 0 禁止引入：
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-python3 scripts/check_architecture.py
+cargo run --quiet -p nature-archcheck
 ```
 
 全部命令必须真实执行并通过。
