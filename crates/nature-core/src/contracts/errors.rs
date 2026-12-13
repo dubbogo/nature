@@ -43,6 +43,12 @@ pub enum AgentError {
     /// A permission decision denied the call or failed.
     #[error("permission error: {0}")]
     Permission(#[from] PermissionError),
+    /// Routing, registration or Engine lifecycle failure (spec §2.2).
+    ///
+    /// Kept as a domain variant so callers can tell "no Engine is registered" from "the Engine
+    /// refused this prompt" without matching on message text.
+    #[error("engine error: {0}")]
+    Engine(#[from] EngineError),
 }
 
 /// Engine lifecycle and capability errors.
@@ -52,6 +58,18 @@ pub enum EngineError {
     #[error("engine {engine} is not registered")]
     NotFound {
         /// Engine identifier.
+        engine: String,
+    },
+    /// Two Engines were registered under the same id.
+    #[error("engine {engine} is already registered")]
+    DuplicateId {
+        /// Engine identifier.
+        engine: String,
+    },
+    /// An Engine id does not follow `<kind>:<name>` with a known kind.
+    #[error("engine id {engine} is not of the form <acp|llm>:<name>")]
+    InvalidId {
+        /// The rejected identifier.
         engine: String,
     },
     /// The Engine failed to start (missing executable, handshake failure, ...).

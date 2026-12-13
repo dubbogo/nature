@@ -198,3 +198,71 @@ id_newtype!(TaskId, "Task");
 id_newtype!(SessionId, "Agent session");
 id_newtype!(OperationId, "Side-effect operation");
 id_newtype!(ApprovalId, "Approval");
+
+/// Kind of Engine behind an id (spec §2.2).
+///
+/// Engine ids are `<kind>:<name>`; the kind prefix is the only part the core may interpret.
+/// Everything after the colon is chosen by the implementation and is never parsed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    /// External Agent CLI driven over the Agent Client Protocol.
+    Acp,
+    /// Model provider called over an OpenAI-compatible API.
+    Llm,
+}
+
+impl EngineKind {
+    /// Stable string form, used as the id prefix.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::Llm => "llm",
+        }
+    }
+
+    /// Splits an engine id into its kind and name.
+    ///
+    /// Returns `None` for an id with no colon, an unknown kind prefix or an empty name, so a
+    /// malformed id is rejected at registration time instead of failing on the first prompt.
+    pub fn from_id(id: &str) -> Option<(Self, &str)> {
+        let (kind, name) = id.split_once(':')?;
+        if name.is_empty() {
+            return None;
+        }
+        let kind = match kind {
+            "acp" => Self::Acp,
+            "llm" => Self::Llm,
+            _ => return None,
+        };
+        Some((kind, name))
+    }
+}
+
+impl fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Engine a Session is bound to, and how that binding came about.
+///
+/// The binding is decided when the Session is created and never changes afterwards (spec §2.2,
+/// RFC 0012 §3). It is returned to the caller so routing is observable even when no event bus is
+/// wired yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineBinding {
+    /// Engine actually used by the Session.
+    pub engine_id: String,
+    /// Engine the routing configuration asked for.
+    pub requested_engine_id: String,
+    /// Why the requested Engine was replaced, when it was.
+    pub fallback_reason: Option<String>,
+}
+
+impl EngineBinding {
+    /// Whether this binding came from the fallback path.
+    pub fn is_fallback(&self) -> bool {
+        self.fallback_reason.is_some()
+    }
+}

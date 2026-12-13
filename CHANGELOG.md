@@ -6,6 +6,22 @@
 
 ### Added
 
+- **Phase 1：Engine 注册表与路由器**（RFC 0012）：
+  - `adapters/engines/registry.rs`：按 id 注册与查找，重复注册返回 `EngineError::DuplicateId`，
+    形态不合 `<acp|llm>:<name>` 的 id 在注册时即被拒绝（`EngineError::InvalidId`）。
+  - `adapters/engines/router.rs`：按 Lane 选择 Engine 并创建 Session；返回 Engine 自己的
+    `AgentSession` 而不包装，因此「已创建 Session 中途换 Engine」在类型层面无法表达；fallback 只在
+    显式配置的 Lane 上、只在创建路径上发生，`DomainEvent::EngineFallback` + WARN 记录，且替换失败
+    不掩盖原始失败。
+  - `kernel/routing.rs`：`EngineRouting`（每 Lane 的 Engine id）与 `FallbackPolicy`（每 Lane 的
+    可选替代，`None` 即关闭）。
+  - `bootstrap/composition_root.rs`：唯一装配点；当前注册表为空，ACP/LLM 适配器落地时在此登记。
+  - `contracts/`：新增 `EngineKind`、`EngineBinding`、`DomainEvent::EngineFallback`、
+    `EngineError::{DuplicateId, InvalidId}`、`AgentError::Engine`。
+  - 配置：`NATURE_ENGINE_CHAT` / `NATURE_ENGINE_TASK` / `NATURE_ENGINE_FALLBACK_CHAT` /
+    `NATURE_ENGINE_FALLBACK_TASK`，默认 `llm:openai` 与 `acp:claude-code`，非法 id 在加载期报错。
+  - 测试：`tests/engine_registry.rs`、`tests/engine_router.rs`，`tests/config.rs` 补引擎路由用例。
+
 - **Phase 0 交付**：Cargo Workspace（`members = ["crates/nature-core", "tools/archcheck"]`、
   `exclude = ["reference"]`）、`crates/nature-core` 骨架与 `workspace/.gitkeep`。
 - 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、

@@ -14,32 +14,75 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::contracts::models::EngineKind;
+use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+
 /// Environment variable that explicitly sets the data directory.
 pub const ENV_DATA_DIR: &str = "NATURE_DATA_DIR";
+
+/// Environment variable selecting the Chat Lane Engine (spec §2.2).
+pub const ENV_ENGINE_CHAT: &str = "NATURE_ENGINE_CHAT";
+
+/// Environment variable selecting the Task Lane Engine (spec §2.2).
+pub const ENV_ENGINE_TASK: &str = "NATURE_ENGINE_TASK";
+
+/// Environment variable selecting the Chat Lane fallback Engine; empty disables it.
+pub const ENV_ENGINE_FALLBACK_CHAT: &str = "NATURE_ENGINE_FALLBACK_CHAT";
+
+/// Environment variable selecting the Task Lane fallback Engine; empty disables it.
+pub const ENV_ENGINE_FALLBACK_TASK: &str = "NATURE_ENGINE_FALLBACK_TASK";
 
 /// Runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     data_dir: PathBuf,
+    routing: EngineRouting,
+    fallback: FallbackPolicy,
 }
 
 impl Config {
-    /// Builds a configuration from the given data directory.
+    /// Builds a configuration from the given data directory, with default engine routing.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            routing: EngineRouting::default(),
+            fallback: FallbackPolicy::default(),
         }
+    }
+
+    /// Replaces the engine routing and fallback policy.
+    pub fn with_engines(mut self, routing: EngineRouting, fallback: FallbackPolicy) -> Self {
+        self.routing = routing;
+        self.fallback = fallback;
+        self
     }
 
     /// Loads the configuration from the environment.
     ///
     /// Uses `NATURE_DATA_DIR` when it is non-empty, otherwise falls back to
-    /// [`default_data_dir`].
+    /// [`default_data_dir`]. Engine routing comes from `NATURE_ENGINE_CHAT` /
+    /// `NATURE_ENGINE_TASK`, and the optional fallbacks from `NATURE_ENGINE_FALLBACK_CHAT` /
+    /// `NATURE_ENGINE_FALLBACK_TASK`.
     pub fn from_env() -> Result<Self, ConfigError> {
-        match std::env::var(ENV_DATA_DIR) {
-            Ok(value) if !value.trim().is_empty() => Ok(Self::new(value)),
-            _ => Ok(Self::new(default_data_dir()?)),
-        }
+        let data_dir = match std::env::var(ENV_DATA_DIR) {
+            Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+            _ => default_data_dir()?,
+        };
+        let chat = std::env::var(ENV_ENGINE_CHAT).ok();
+        let task = std::env::var(ENV_ENGINE_TASK).ok();
+        let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
+        let fallback_task = std::env::var(ENV_ENGINE_FALLBACK_TASK).ok();
+        let (routing, fallback) = engine_config_from_values(
+            chat.as_deref(),
+            task.as_deref(),
+            fallback_chat.as_deref(),
+            fallback_task.as_deref(),
+        )?;
+        Ok(Self {
+            data_dir,
+            routing,
+            fallback,
+        })
     }
 
     /// Data directory (Memory, Artifacts, Worktree and the database all live below it).
@@ -51,6 +94,60 @@ impl Config {
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("nature.db")
     }
+
+    /// Engine id selected per Lane.
+    pub fn routing(&self) -> &EngineRouting {
+        &self.routing
+    }
+
+    /// Substitute Engine per Lane, when one is configured.
+    pub fn fallback(&self) -> &FallbackPolicy {
+        &self.fallback
+    }
+}
+
+/// [`Config::from_env`]'s engine section with the environment injected, so the rules above can be
+/// tested without mutating the process environment.
+///
+/// `None`, an empty value and a whitespace-only value all mean "not configured": routing falls
+/// back to [`EngineRouting::default`], and a fallback Lane stays disabled. A value that is present
+/// but malformed is an error instead of a silent default, because a typo in an engine id would
+/// otherwise only surface when a Session is created.
+pub fn engine_config_from_values(
+    chat: Option<&str>,
+    task: Option<&str>,
+    fallback_chat: Option<&str>,
+    fallback_task: Option<&str>,
+) -> Result<(EngineRouting, FallbackPolicy), ConfigError> {
+    let defaults = EngineRouting::default();
+    let chat = parse_engine_id(ENV_ENGINE_CHAT, chat)?;
+    let task = parse_engine_id(ENV_ENGINE_TASK, task)?;
+    let routing = EngineRouting::new(
+        chat.unwrap_or_else(|| defaults.chat().to_string()),
+        task.unwrap_or_else(|| defaults.task().to_string()),
+    );
+    let fallback = FallbackPolicy::new(
+        parse_engine_id(ENV_ENGINE_FALLBACK_CHAT, fallback_chat)?,
+        parse_engine_id(ENV_ENGINE_FALLBACK_TASK, fallback_task)?,
+    );
+    Ok((routing, fallback))
+}
+
+/// Validates one optional engine id.
+///
+/// Returns `Ok(None)` when the value is absent or empty, and a [`ConfigError`] when it is present
+/// but not `<acp|llm>:<name>`.
+fn parse_engine_id(env: &'static str, value: Option<&str>) -> Result<Option<String>, ConfigError> {
+    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    if EngineKind::from_id(raw).is_none() {
+        return Err(ConfigError::InvalidEngineId {
+            env,
+            value: raw.to_string(),
+        });
+    }
+    Ok(Some(raw.to_string()))
 }
 
 /// Default data directory: `~/.nature/workspace`.
@@ -117,5 +214,13 @@ pub enum ConfigError {
         env: &'static str,
         /// The rejected value, for the operator to recognise.
         path: String,
+    },
+    /// An engine id does not follow `<acp|llm>:<name>`.
+    #[error("{env} does not hold a valid engine id: {value}")]
+    InvalidEngineId {
+        /// Name of the environment variable that was rejected.
+        env: &'static str,
+        /// The rejected value, for the operator to recognise.
+        value: String,
     },
 }

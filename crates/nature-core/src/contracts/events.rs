@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::models::{ApprovalId, TaskId, TaskStatus};
+use super::models::{ApprovalId, Lane, SessionId, TaskId, TaskStatus};
 
 /// Execution event of an Agent Session.
 ///
@@ -104,5 +104,21 @@ pub enum DomainEvent {
         approval_id: ApprovalId,
         /// Whether it was granted.
         granted: bool,
+    },
+    /// The configured Engine was unavailable at Session creation, so another one was used.
+    ///
+    /// Emitted only on the creation path: a Session that already exists is never moved to another
+    /// Engine (spec §2.2, RFC 0012 §3). Carries no prompt content and no credentials.
+    EngineFallback {
+        /// The Session that got the fallback Engine.
+        session_id: SessionId,
+        /// Lane the Session belongs to.
+        lane: Lane,
+        /// Engine the routing configuration asked for.
+        requested: String,
+        /// Engine actually used.
+        used: String,
+        /// Why the requested Engine was replaced.
+        reason: String,
     },
 }

@@ -12,7 +12,10 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use nature_core::bootstrap::{Config, ConfigError, default_data_dir, default_data_dir_from};
+use nature_core::bootstrap::{
+    Config, ConfigError, ENV_ENGINE_CHAT, ENV_ENGINE_TASK, default_data_dir, default_data_dir_from,
+    engine_config_from_values,
+};
 
 #[test]
 fn database_path_lives_under_data_dir() {
@@ -135,4 +138,58 @@ fn default_data_dir_ends_with_nature_workspace() {
             // expected and nothing is asserted.
         }
     }
+}
+
+#[test]
+fn engine_routing_defaults_match_the_spec() {
+    let dir = TempDir::new().expect("create temporary directory");
+    let config = Config::new(dir.path());
+
+    assert_eq!(config.routing().chat(), "llm:openai");
+    assert_eq!(config.routing().task(), "acp:claude-code");
+    assert!(
+        config.fallback().is_disabled(),
+        "fallback is off unless it is configured explicitly"
+    );
+}
+
+#[test]
+fn engine_routing_reads_ids_and_treats_empty_fallbacks_as_disabled() {
+    let (routing, fallback) =
+        engine_config_from_values(Some("acp:codex"), None, Some(""), Some("  "))
+            .expect("valid values");
+
+    assert_eq!(routing.chat(), "acp:codex");
+    assert_eq!(
+        routing.task(),
+        "acp:claude-code",
+        "an absent task id keeps the default"
+    );
+    assert_eq!(fallback.chat(), None, "an empty fallback id disables it");
+    assert_eq!(fallback.task(), None, "a blank fallback id disables it");
+}
+
+#[test]
+fn malformed_engine_id_names_the_variable() {
+    let error = engine_config_from_values(Some("codex"), None, None, None)
+        .expect_err("an id without a kind prefix is invalid");
+
+    assert_eq!(
+        error,
+        ConfigError::InvalidEngineId {
+            env: ENV_ENGINE_CHAT,
+            value: "codex".to_string(),
+        }
+    );
+
+    let error = engine_config_from_values(None, Some("acp:"), None, Some("gemini:cli"))
+        .expect_err("an empty name and an unknown kind are both invalid");
+    assert_eq!(
+        error,
+        ConfigError::InvalidEngineId {
+            env: ENV_ENGINE_TASK,
+            value: "acp:".to_string(),
+        },
+        "the task routing id is validated before the fallback ids"
+    );
 }

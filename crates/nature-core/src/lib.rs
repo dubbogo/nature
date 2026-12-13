@@ -8,15 +8,19 @@
 //!
 //! - [`contracts`]: Ports and shared types; depends on no infrastructure crate;
 //! - [`domain`]: deterministic domain logic (Task state machine); depends on `contracts` only;
-//! - [`kernel`]: local rules and policy (effort routing); depends on `contracts`/`domain` only;
-//! - [`bootstrap`]: configuration loading and (in later phases) the single composition point.
+//! - [`kernel`]: local rules and policy (effort routing, engine routing); depends on
+//!   `contracts`/`domain` only;
+//! - [`adapters`]: Engine adapters and, later, storage/MCP adapters; implement Ports;
+//! - [`bootstrap`]: configuration loading and the single composition point.
 //!
-//! Phase 0 ships the skeleton and the contracts only: no Engine adapter, no persistence,
-//! no scheduler.
+//! Phase 0 shipped the skeleton and the contracts. Phase 1 adds the Engine layer: an empty
+//! registry plus a router now, the ACP and model-provider Engines in the following changes.
+//! There is still no persistence and no scheduler.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod adapters;
 pub mod bootstrap;
 pub mod contracts;
 pub mod domain;
