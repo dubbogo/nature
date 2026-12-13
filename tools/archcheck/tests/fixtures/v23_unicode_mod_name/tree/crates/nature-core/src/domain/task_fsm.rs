@@ -1,3 +1,3 @@
-mod 日本語 {
+mod λόγος {
     use super::super::adapters::storage;
 }
