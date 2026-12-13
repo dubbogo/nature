@@ -39,11 +39,15 @@
   目录直接失败；路径段中的 raw identifier 先归一再判定（`crate::r#adapters` 等同
   `crate::adapters`）。语料扩到 21 组（新增 `v18_raw_identifier`、`v19_second_crate`）。
 - 架构门禁的 `super` 解析改为**按书写位置**：内联 `mod name { … }` 块算作一级，块内的
-  `super` 从块出发计数，而不是从文件路径出发。原先按文件路径解析会多弹一级，把块内的
-  `super::super::adapters`（实际是 `crate::domain::adapters`，即自身层级）误报成
-  `crate::adapters`。语料扩到 22 组（新增 `v20_inline_mod_super`，同一棵树内同时放入被误报的
-  写法与一条真实违规，断言只有一个 finding）；单测新增 4 条。注意这次只收敛假阳性：链长足以
-  触顶的 `super` 在两种解析下都会命中，因为链中每个 `super` 也各自作为链头解析。
+  `super` 从块出发计数，而不是从文件路径出发。影响是双向的：① 去掉假阳性——块内的
+  `super::super::adapters`（实际是 `crate::domain::adapters`，即自身层级）原被误报成
+  `crate::adapters`；② **新增检出**——`src/lib.rs` / `src/main.rs` 的模块路径为空，旧实现里
+  任何 `super` 链都因 `pops > module.len()` 被跳过，crate 根文件里的反向依赖从来不会被报出，
+  现在会。同时：宏 token tree 里的 `mod` 不再按定义处当成模块，宏体内的 `super` 因展开点未定
+  不做判定（`crate::` 路径仍判定）；模块名按 Unicode 标识符读取（`mod 日本語` 与 `mod nested`
+  同等）。语料扩到 25 组（新增 `v20_inline_mod_super`、`v21_crate_root_inline_mod`、
+  `v22_macro_mod_def_site`、`v23_unicode_mod_name`），单测新增 8 条。链长足以触顶的 `super`
+  在两种解析下都会命中，因为链中每个 `super` 也各自作为链头解析。
 - `AGENTS.md` 的语言自查命令补 `close ARGV if eof`：`perl` 的 `$.` 在多个文件间不归零，
   缺这一步时第二个文件起报的是累积行号。
 - CI 的 sqlx 离线元数据检测现在也识别 `[dependencies.sqlx]` 表头声明；步骤内加入三种合法
