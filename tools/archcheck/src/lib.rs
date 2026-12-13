@@ -3,34 +3,41 @@
 
 //! Architecture boundary checker (spec §3.2, §4.6, §16 Phase 0 dependency scope).
 //!
-//! Four things are checked:
+//! Five things are checked:
 //!
 //! 1. Layer dependency direction: `contracts/` depends on no upper layer; `domain/` depends only
 //!    on `contracts`; `kernel/` depends only on `contracts` and `domain`; `runtime/` does not
-//!    depend on `adapters/`; `adapters/` does not depend back on `runtime/`; `bootstrap/` may
-//!    wire everything.
-//! 2. `contracts/` purity: no paths or types from `sqlx`, `rusqlite`, `reqwest`, `rmcp`,
-//!    `agent_client_protocol`, and no SQLite connection/transaction types.
-//! 3. The storage driver appears only in `adapters/storage/`.
-//! 4. Phase 0 dependency scope: dependencies of `crates/nature-core/Cargo.toml` must stay within
-//!    the allowlist in spec §16; the root `Cargo.toml` must `exclude` `reference/`.
+//!    depend on `adapters/`; `adapters/` does not depend back on `runtime`; `bootstrap/` may wire
+//!    everything, but only `bootstrap/composition_root.rs` may name a concrete adapter
+//!    (§3.2 item 6).
+//! 2. `contracts/` purity: no path or type from a driver crate, and no dependency outside the
+//!    allowlist (§4.6).
+//! 3. The storage driver appears only in `adapters/storage/` (§3.2 item 5).
+//! 4. Phase 0 dependency scope: dependencies of `crates/nature-core/Cargo.toml` stay within the
+//!    allowlist in §16.
+//! 5. The root `Cargo.toml` must `exclude` `reference/`.
+//!
+//! Layer references are read from the whole file, not only from `use` statements: inline paths
+//! such as `crate::adapters::storage::SqliteRepo::new()` are dependencies too. Paths are resolved
+//! against the module path of the file, so `super::super::adapters` is checked exactly like
+//! `crate::adapters`. The one assumption is one module per file: a `super` written inside a
+//! nested `mod { … }` block is resolved from the file's own module path, not from the block's.
+//! `crate::` and `nature_core::` paths do not depend on that assumption.
 //!
 //! `reference/` is an external snapshot that is not compiled, so it is skipped implicitly: the
 //! scanner only walks `crates/nature-core/src`.
 //!
-//! This crate replaces `scripts/check_architecture.py`, which was a Python gate. The behaviour
-//! is a port of that implementation, and `tests/fixtures/` holds the recorded oracle outputs.
-//! See `FIXTURES.md` in this directory for provenance and for the one documented normalisation
-//! used when comparing against the oracle.
+//! `tests/fixtures/` holds the regression corpus; `FIXTURES.md` records where each expectation
+//! comes from and which review finding it pins down.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use toml::Value;
 
 /// Outcome of one checker run: everything a process-level caller can observe.
@@ -66,6 +73,18 @@ const LAYER_DEPS: &[(&str, &[&str])] = &[
     ("", &["contracts", "bootstrap"]),
 ];
 
+/// `bootstrap/` files other than the composition root. Spec §3.2 item 6 makes
+/// `composition_root.rs` the only place allowed to name a concrete adapter, so every other
+/// bootstrap file may reach `runtime` and below but not `adapters`.
+const BOOTSTRAP_WITHOUT_ADAPTERS: &[&str] =
+    &["contracts", "domain", "kernel", "runtime", "bootstrap"];
+
+/// Layer directory whose wiring rights depend on the file.
+const BOOTSTRAP_LAYER: &str = "bootstrap";
+
+/// The only file that may wire concrete adapters (spec §3.2 item 6).
+const COMPOSITION_ROOT_FILE: &str = "composition_root.rs";
+
 /// Why each layer exists, quoted in violation messages.
 const LAYER_HINT: &[(&str, &str)] = &[
     (
@@ -87,6 +106,10 @@ const LAYER_HINT: &[(&str, &str)] = &[
     (
         "adapters",
         "adapters implement Ports and must not depend back on runtime.",
+    ),
+    (
+        "bootstrap",
+        "bootstrap assembles the application; only composition_root.rs may name concrete adapters.",
     ),
     (
         "",
@@ -120,7 +143,7 @@ const PHASE0_ALLOWED_DEPS: &[&str] = &[
 /// Dev dependencies allowed in Phase 0 (spec §16).
 const PHASE0_ALLOWED_DEV_DEPS: &[&str] = &["serde_json", "tempfile", "tokio", "async-trait"];
 
-/// `use` roots that are never external crates.
+/// Path roots that are never external crates.
 const BUILTIN_ROOTS: &[&str] = &[
     "crate",
     "self",
@@ -134,28 +157,27 @@ const BUILTIN_ROOTS: &[&str] = &[
 /// Prefix of the only directory allowed to touch the storage driver (spec §3.2 item 5).
 const STORAGE_PREFIX: &str = "adapters/storage";
 
-static BLOCK_COMMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("block comment regex is valid"));
-static LINE_COMMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"//[^\n]*").expect("line comment regex is valid"));
-static STRING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"r?#?"(?:\\.|[^"\\])*""#).expect("string regex is valid"));
-static CHAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"'(?:\\.|[^'\\])'").expect("char regex is valid"));
+/// Any `crate`, `nature_core`, `super` or `self` keyword. Segment parsing happens in code
+/// because a regex for arbitrarily long `a::b::c` chains is harder to read than the loop.
+static PATH_ROOT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:crate|nature_core|super|self)\b").expect("path root regex"));
+
+/// A `root::` in path position, e.g. `serde_json::json!` or `sqlx::query`.
+static PATH_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*::").expect("path identifier regex is valid")
+});
+
+/// A `use` statement; the captured group is everything between `use` and `;`.
 static USE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\buse\s+([^;]+);").expect("use regex is valid"));
-static CRATE_GROUP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\bcrate::\{([^}]*)\}").expect("crate group regex is valid"));
-static CRATE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bcrate::([A-Za-z_][A-Za-z0-9_]*)").expect("crate path regex is valid")
-});
-static NATURE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bnature_core::([A-Za-z_][A-Za-z0-9_]*)").expect("nature path regex is valid")
-});
+
 static IDENT_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*").expect("ident regex is valid"));
 
 /// Spec §4.6: implementation details that must not appear in `contracts/`.
+///
+/// The patterns run over comment- and literal-free code, so they also match inline paths
+/// (`SqlitePool::connect`, `sqlx::query!`) and not only `use` statements.
 static FORBIDDEN_IN_CONTRACTS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (Regex::new(r"\bsqlx\b").expect("regex"), "sqlx"),
@@ -204,12 +226,38 @@ impl Paths {
     }
 }
 
+/// Dependency names declared by the product crate, normalized for use as path roots
+/// (`async-trait` is imported as `async_trait`).
+#[derive(Default)]
+struct DeclaredDependencies {
+    roots: BTreeSet<String>,
+}
+
+impl DeclaredDependencies {
+    fn insert(&mut self, name: &str) {
+        self.roots.insert(name.to_string());
+        self.roots.insert(name.replace('-', "_"));
+    }
+
+    fn contains(&self, root: &str) -> bool {
+        self.roots.contains(root)
+    }
+}
+
+/// One `crate::` / `nature_core::` / `super::` reference and the layer it resolves to.
+struct LayerReference {
+    offset: usize,
+    layer: String,
+}
+
 /// Accumulated findings of one run.
 #[derive(Default)]
 struct Report {
     violations: Vec<String>,
     files: usize,
-    edges: usize,
+    /// Unique `(file, target layer)` pairs. Counting per occurrence would make the number depend
+    /// on how often a layer is mentioned instead of on how many dependencies exist.
+    edges: BTreeSet<(String, String)>,
 }
 
 impl Report {
@@ -233,7 +281,26 @@ pub fn run(root: &Path) -> Outcome {
         };
     }
 
+    let crate_manifest = rel(root, &paths.crate_manifest);
+    let (deps, dev) = match manifest_dependencies(&paths.crate_manifest, &crate_manifest) {
+        Ok(value) => value,
+        Err(message) => {
+            return Outcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: message,
+            };
+        }
+    };
+
     let mut report = Report::default();
+    check_phase0_dependencies(&mut report, root, &paths.crate_manifest, &deps, &dev);
+
+    let mut declared = DeclaredDependencies::default();
+    for name in deps.iter().chain(dev.iter()) {
+        declared.insert(name);
+    }
+
     for path in rust_files(&paths.src) {
         report.files += 1;
         let text = match std::fs::read_to_string(&path) {
@@ -248,16 +315,9 @@ pub fn run(root: &Path) -> Outcome {
         };
         let code = strip_non_code(&text);
         check_layer_direction(&mut report, root, &paths.src, &path, &code);
-        check_contracts_purity(&mut report, root, &path, &code);
+        check_contracts_purity(&mut report, root, &path, &code, &declared);
     }
 
-    if let Err(message) = check_phase0_dependencies(&mut report, root, &paths.crate_manifest) {
-        return Outcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: message,
-        };
-    }
     check_workspace_manifest(&mut report, &paths.root_manifest);
 
     render(&report)
@@ -270,7 +330,8 @@ fn render(report: &Report) -> Outcome {
             stdout,
             "architecture check passed: {} source files, {} layer dependency edges; \
              contracts/ purity, Phase 0 dependency scope and workspace exclude all match the spec",
-            report.files, report.edges
+            report.files,
+            report.edges.len()
         );
         return Outcome {
             exit_code: 0,
@@ -327,22 +388,42 @@ fn rel(root: &Path, path: &Path) -> String {
 }
 
 fn layer_of(src: &Path, path: &Path) -> String {
-    let Ok(stripped) = path.strip_prefix(src) else {
-        return String::new();
-    };
-    let parts: Vec<_> = stripped.components().collect();
-    if parts.len() > 1 {
-        parts[0].as_os_str().to_string_lossy().into_owned()
-    } else {
-        String::new()
-    }
+    module_path(src, path).first().cloned().unwrap_or_default()
 }
 
-fn allowed_targets(layer: &str) -> Option<&'static [&'static str]> {
-    LAYER_DEPS
-        .iter()
-        .find(|(name, _)| *name == layer)
-        .map(|(_, targets)| *targets)
+/// Module path of a file, e.g. `src/domain/task_fsm.rs` → `["domain", "task_fsm"]`.
+///
+/// `lib.rs`, `main.rs` and `mod.rs` name their directory, so their path does not add a segment.
+fn module_path(src: &Path, path: &Path) -> Vec<String> {
+    let Ok(stripped) = path.strip_prefix(src) else {
+        return Vec::new();
+    };
+    let parts: Vec<String> = stripped
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return Vec::new();
+    };
+    let mut module: Vec<String> = dirs.to_vec();
+    let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+    if stem != "mod" && stem != "lib" && stem != "main" {
+        module.push(stem.to_string());
+    }
+    module
+}
+
+fn allowed_targets(layer: &str, path: &Path) -> Option<&'static [&'static str]> {
+    let (_, targets) = LAYER_DEPS.iter().find(|(name, _)| *name == layer)?;
+    if layer == BOOTSTRAP_LAYER && !is_composition_root(path) {
+        return Some(BOOTSTRAP_WITHOUT_ADAPTERS);
+    }
+    Some(targets)
+}
+
+fn is_composition_root(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy() == COMPOSITION_ROOT_FILE)
 }
 
 fn is_registered_layer(layer: &str) -> bool {
@@ -365,22 +446,252 @@ fn line_of(text: &str, offset: usize) -> usize {
         + 1
 }
 
-/// Removes comments and string literals, keeping newlines so line numbers stay valid.
+/// Advances `index` by one character, masking it while keeping newlines.
+fn mask_char(text: &str, index: usize, out: &mut String) -> usize {
+    let ch = text[index..].chars().next().expect("index inside text");
+    out.push(if ch == '\n' { '\n' } else { ' ' });
+    index + ch.len_utf8()
+}
+
+fn mask_slice(slice: &str, out: &mut String) {
+    for ch in slice.chars() {
+        out.push(if ch == '\n' { '\n' } else { ' ' });
+    }
+}
+
+/// Index just past the literal that starts at `start`, or `None` when no literal starts there.
 ///
-/// The four substitutions run in the same order as the original gate: a `//` inside a string is
-/// therefore treated as a line comment. That behaviour is preserved on purpose; see `FIXTURES.md`
-/// (`F1`) and `DECISIONS.md` for the follow-up unit that fixes it.
-fn strip_non_code(text: &str) -> String {
-    fn keep_newlines(caps: &Captures<'_>) -> String {
-        "\n".repeat(caps[0].matches('\n').count())
+/// Covers cooked strings (`"…"`), raw strings with any number of `#` (`r##"…"##`), their `b` /
+/// `c` prefixed forms, and char literals. A single quote that opens a lifetime (`'a`) is not a
+/// literal and is left in the code.
+fn literal_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    if start > 0 {
+        let previous = bytes[start - 1];
+        if previous == b'_' || previous.is_ascii_alphanumeric() {
+            return None;
+        }
     }
 
-    let text = BLOCK_COMMENT_RE
-        .replace_all(text, keep_newlines)
-        .into_owned();
-    let text = LINE_COMMENT_RE.replace_all(&text, "").into_owned();
-    let text = STRING_RE.replace_all(&text, keep_newlines).into_owned();
-    CHAR_RE.replace_all(&text, "").into_owned()
+    let mut index = start;
+    if matches!(bytes[index], b'b' | b'c')
+        && index + 1 < bytes.len()
+        && matches!(bytes[index + 1], b'"' | b'r' | b'\'')
+    {
+        index += 1;
+    }
+
+    if bytes[index] == b'r' {
+        let mut probe = index + 1;
+        let mut hashes = 0usize;
+        while probe < bytes.len() && bytes[probe] == b'#' {
+            hashes += 1;
+            probe += 1;
+        }
+        if probe >= bytes.len() || bytes[probe] != b'"' {
+            return None;
+        }
+        let content = probe + 1;
+        let closing = format!("\"{}", "#".repeat(hashes));
+        return Some(match text[content..].find(&closing) {
+            Some(offset) => content + offset + closing.len(),
+            None => text.len(),
+        });
+    }
+
+    if bytes[index] == b'"' {
+        let mut probe = index + 1;
+        while probe < bytes.len() {
+            match bytes[probe] {
+                b'\\' => probe += 2,
+                b'"' => return Some(probe + 1),
+                _ => probe += 1,
+            }
+        }
+        return Some(text.len());
+    }
+
+    if bytes[index] == b'\'' {
+        return char_literal_end(bytes, index);
+    }
+
+    None
+}
+
+/// End of a char literal, or `None` when the quote opens a lifetime.
+///
+/// A literal is either `'\<escape>'`, `'\''` or `'<one char>'`; anything else (`'a`, `'static`)
+/// is a lifetime and stays in the scanned code.
+fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut probe = start + 1;
+    if probe >= bytes.len() {
+        return None;
+    }
+
+    if bytes[probe] == b'\\' {
+        probe += 1;
+        if probe >= bytes.len() {
+            return None;
+        }
+        probe += char_len(bytes, probe);
+        while probe < bytes.len() && bytes[probe] != b'\'' {
+            probe += char_len(bytes, probe);
+        }
+        return (probe < bytes.len()).then_some(probe + 1);
+    }
+
+    probe += char_len(bytes, probe);
+    if probe < bytes.len() && bytes[probe] == b'\'' {
+        return Some(probe + 1);
+    }
+    None
+}
+
+fn char_len(bytes: &[u8], index: usize) -> usize {
+    let byte = bytes[index];
+    if byte < 0x80 {
+        1
+    } else if byte >> 5 == 0b110 {
+        2
+    } else if byte >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Removes comments and literals in one pass, keeping newlines so line numbers stay valid.
+///
+/// A single pass is what makes the result trustworthy: a `//` inside a string is part of the
+/// string, a `/*` inside a string does not open a comment, and a comment marker cannot swallow
+/// code that follows a string on the same line. Block comments nest, as they do in Rust.
+fn strip_non_code(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index = mask_char(text, index, &mut out);
+            }
+            continue;
+        }
+
+        if bytes[index..].starts_with(b"/*") {
+            let mut depth = 0usize;
+            while index < bytes.len() {
+                if bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    out.push_str("  ");
+                    index += 2;
+                } else if bytes[index..].starts_with(b"*/") {
+                    depth -= 1;
+                    out.push_str("  ");
+                    index += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    index = mask_char(text, index, &mut out);
+                }
+            }
+            continue;
+        }
+
+        if let Some(end) = literal_end(text, index) {
+            mask_slice(&text[index..end], &mut out);
+            index = end;
+            continue;
+        }
+
+        let ch = text[index..].chars().next().expect("index inside text");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Reads `::name` segments starting at `position`, allowing whitespace around `::`.
+fn parse_segments(code: &str, position: usize) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let mut segments = Vec::new();
+    let mut cursor = position;
+
+    loop {
+        let mut probe = cursor;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        if code.get(probe..probe + 2) != Some("::") {
+            break;
+        }
+        probe += 2;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        let start = probe;
+        if start >= bytes.len() || !(bytes[start] == b'_' || bytes[start].is_ascii_alphabetic()) {
+            break;
+        }
+        probe += 1;
+        while probe < bytes.len() && (bytes[probe] == b'_' || bytes[probe].is_ascii_alphanumeric())
+        {
+            probe += 1;
+        }
+        segments.push(code[start..probe].to_string());
+        cursor = probe;
+    }
+
+    segments
+}
+
+/// Every layer reference in `code`, with `super` chains resolved against `module`.
+fn layer_references(code: &str, module: &[String]) -> Vec<LayerReference> {
+    let mut references = Vec::new();
+
+    for mat in PATH_ROOT_RE.find_iter(code) {
+        let keyword = mat.as_str();
+        let segments = parse_segments(code, mat.end());
+        if segments.is_empty() {
+            continue;
+        }
+
+        let (base, rest) = match keyword {
+            "crate" | "nature_core" => (Vec::new(), segments.as_slice()),
+            "super" => {
+                // The keyword itself pops one level, and every `super` segment pops one more.
+                let pops = 1 + segments
+                    .iter()
+                    .take_while(|part| part.as_str() == "super")
+                    .count();
+                if pops > module.len() {
+                    continue;
+                }
+                (
+                    module[..module.len() - pops].to_vec(),
+                    &segments[pops - 1..],
+                )
+            }
+            _ => continue,
+        };
+
+        let mut resolved = base;
+        resolved.extend(rest.iter().cloned());
+        let Some(layer) = resolved.first() else {
+            continue;
+        };
+        references.push(LayerReference {
+            offset: mat.start(),
+            layer: layer.clone(),
+        });
+    }
+
+    references
 }
 
 /// Splits the items of a `use` brace group on top-level commas.
@@ -406,26 +717,6 @@ fn split_top_level(text: &str) -> Vec<String> {
         .map(|part| part.trim().to_string())
         .filter(|part| !part.is_empty())
         .collect()
-}
-
-/// Layers referenced by one `use` statement.
-fn referenced_layers(use_text: &str) -> BTreeSet<String> {
-    let mut layers = BTreeSet::new();
-
-    for caps in CRATE_GROUP_RE.captures_iter(use_text) {
-        for item in split_top_level(&caps[1]) {
-            if let Some(head) = IDENT_PREFIX_RE.find(&item) {
-                layers.insert(head.as_str().to_string());
-            }
-        }
-    }
-    for caps in CRATE_PATH_RE.captures_iter(use_text) {
-        layers.insert(caps[1].to_string());
-    }
-    for caps in NATURE_PATH_RE.captures_iter(use_text) {
-        layers.insert(caps[1].to_string());
-    }
-    layers
 }
 
 /// First segment of every item in one `use` statement.
@@ -457,41 +748,49 @@ fn roots_of_use(use_text: &str) -> BTreeSet<String> {
 fn check_layer_direction(report: &mut Report, root: &Path, src: &Path, path: &Path, code: &str) {
     let layer = layer_of(src, path);
     let rel_path = rel(root, path);
-    let Some(allowed) = allowed_targets(&layer) else {
+    let Some(allowed) = allowed_targets(&layer, path) else {
         report.fail(format!(
             "{rel_path}: unknown layer `{layer}`; register it in LAYER_DEPS"
         ));
         return;
     };
 
-    for caps in USE_RE.captures_iter(code) {
-        let Some(statement) = caps.get(0) else {
+    let module = module_path(src, path);
+    for reference in layer_references(code, &module) {
+        let target = reference.layer;
+        // Registered layers are checked even before their directory exists: Phase 0 has only
+        // some layers, and skipping on "directory exists" would let a reverse dependency written
+        // ahead of time slip through. Names that are neither registered nor a directory are items
+        // of the crate root, such as `crate::VERSION`.
+        if !is_registered_layer(&target) && !src.join(&target).exists() {
             continue;
-        };
-        for target in referenced_layers(&caps[1]) {
-            if target.is_empty() {
-                continue;
-            }
-            // Registered layers are checked even before their directory exists: Phase 0 has only
-            // some layers, and skipping on "directory exists" would let a reverse dependency
-            // written ahead of time slip through.
-            if !is_registered_layer(&target) && !src.join(&target).exists() {
-                continue;
-            }
-            report.edges += 1;
-            if !allowed.contains(&target.as_str()) {
-                let from = if layer.is_empty() { "src root" } else { &layer };
-                report.fail(format!(
-                    "{rel_path}:{}: `{from}` must not depend on `{target}` — {}",
-                    line_of(code, statement.start()),
-                    hint_of(&layer)
-                ));
-            }
         }
+        report.edges.insert((rel_path.clone(), target.clone()));
+        if allowed.contains(&target.as_str()) {
+            continue;
+        }
+
+        let from = if layer.is_empty() { "src root" } else { &layer };
+        let hint = if layer == BOOTSTRAP_LAYER && target == "adapters" {
+            "only bootstrap/composition_root.rs may wire concrete adapters (§3.2 item 6)"
+                .to_string()
+        } else {
+            hint_of(&layer).to_string()
+        };
+        report.fail(format!(
+            "{rel_path}:{}: `{from}` must not depend on `{target}` — {hint}",
+            line_of(code, reference.offset)
+        ));
     }
 }
 
-fn check_contracts_purity(report: &mut Report, root: &Path, path: &Path, code: &str) {
+fn check_contracts_purity(
+    report: &mut Report,
+    root: &Path,
+    path: &Path,
+    code: &str,
+    declared: &DeclaredDependencies,
+) {
     let rel_path = rel(root, path);
     let is_contracts = rel_path.starts_with("crates/nature-core/src/contracts/");
     let storage_prefix = format!("crates/nature-core/src/{STORAGE_PREFIX}");
@@ -519,30 +818,69 @@ fn check_contracts_purity(report: &mut Report, root: &Path, path: &Path, code: &
         }
     }
 
-    if is_contracts {
-        for caps in USE_RE.captures_iter(code) {
-            let Some(statement) = caps.get(0) else {
+    if !is_contracts {
+        return;
+    }
+
+    // One finding per crate name and file. Without this, a crate imported by `use` and also
+    // named in an expression would be reported twice for the same violation.
+    let mut reported: BTreeMap<String, usize> = BTreeMap::new();
+
+    for caps in USE_RE.captures_iter(code) {
+        let Some(statement) = caps.get(0) else {
+            continue;
+        };
+        for root_name in roots_of_use(&caps[1]) {
+            if is_allowed_root(&root_name) {
                 continue;
-            };
-            for root_name in roots_of_use(&caps[1]) {
-                if BUILTIN_ROOTS.contains(&root_name.as_str()) {
-                    continue;
-                }
-                if !CONTRACTS_ALLOWED_EXTERNAL.contains(&root_name.as_str()) {
-                    report.fail(format!(
-                        "{rel_path}:{}: contracts/ references unauthorized external crate `{root_name}`",
-                        line_of(code, statement.start())
-                    ));
-                }
             }
+            reported.entry(root_name).or_insert(statement.start());
         }
+    }
+
+    // Inline paths such as `serde_json::json!` bypass `use` entirely. Only declared dependencies
+    // are considered here: an arbitrary `Foo::new()` in contracts is an in-scope type, not a
+    // crate, and reporting those would make the gate unusable.
+    for caps in PATH_IDENT_RE.captures_iter(code) {
+        let Some(root_name) = caps.get(1) else {
+            continue;
+        };
+        let name = root_name.as_str();
+        if is_allowed_root(name) || !declared.contains(name) {
+            continue;
+        }
+        reported
+            .entry(name.to_string())
+            .or_insert(root_name.start());
+    }
+
+    for (root_name, offset) in reported {
+        report.fail(format!(
+            "{rel_path}:{}: contracts/ references unauthorized external crate `{root_name}`",
+            line_of(code, offset)
+        ));
     }
 }
 
+fn is_allowed_root(root_name: &str) -> bool {
+    BUILTIN_ROOTS.contains(&root_name) || CONTRACTS_ALLOWED_EXTERNAL.contains(&root_name)
+}
+
 /// Parses dependency and dev-dependency names from a crate manifest.
-fn manifest_dependencies(path: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("{error}"))?;
-    let value: Value = toml::from_str(&text).map_err(|error| format!("{error}"))?;
+///
+/// `rel_path` is used only in diagnostics, so a missing or malformed manifest is reported the way
+/// a reader sees the repository instead of with an absolute path.
+fn manifest_dependencies(
+    path: &Path,
+    rel_path: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    if !path.is_file() {
+        return Err(format!("manifest not found: {rel_path}\n"));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {rel_path}: {error}\n"))?;
+    let value: Value =
+        toml::from_str(&text).map_err(|error| format!("cannot parse {rel_path}: {error}\n"))?;
 
     let table_keys = |name: &str| -> BTreeSet<String> {
         value
@@ -564,32 +902,25 @@ fn check_phase0_dependencies(
     report: &mut Report,
     root: &Path,
     crate_manifest: &Path,
-) -> Result<(), String> {
-    if !crate_manifest.is_file() {
-        return Err(format!(
-            "manifest not found: {}\n",
-            rel(root, crate_manifest)
-        ));
-    }
-    let (deps, dev) = manifest_dependencies(crate_manifest)
-        .map_err(|error| format!("cannot parse {}: {error}\n", rel(root, crate_manifest)))?;
+    deps: &BTreeSet<String>,
+    dev: &BTreeSet<String>,
+) {
     let rel_path = rel(root, crate_manifest);
 
-    for name in &deps {
+    for name in deps {
         if !PHASE0_ALLOWED_DEPS.contains(&name.as_str()) {
             report.fail(format!(
                 "{rel_path}: dependency `{name}` is outside the Phase 0 allowlist (§16)"
             ));
         }
     }
-    for name in &dev {
+    for name in dev {
         if !PHASE0_ALLOWED_DEV_DEPS.contains(&name.as_str()) {
             report.fail(format!(
                 "{rel_path}: dev-dependency `{name}` is outside the Phase 0 allowlist (§16)"
             ));
         }
     }
-    Ok(())
 }
 
 fn check_workspace_manifest(report: &mut Report, root_manifest: &Path) {
@@ -693,6 +1024,113 @@ mod tests {
         );
     }
 
+    /// The same dependency written as an expression path instead of a `use` statement. A gate
+    /// that only reads `use` statements lets this through.
+    #[test]
+    fn inline_layer_path_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "pub fn f() {\n    let _ = crate::adapters::storage::SqliteRepo::new();\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// `super` chains are resolved against the module path, so `super::super::adapters` from
+    /// `domain/nested/mod.rs` is a reference to the crate-root `adapters` layer.
+    #[test]
+    fn super_chain_resolves_to_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/domain/nested/mod.rs"),
+            "use super::super::adapters::storage;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// Spec §3.2 item 6: bootstrap may wire adapters only in the composition root.
+    #[test]
+    fn only_composition_root_may_wire_adapters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/bootstrap/config.rs"),
+            "use crate::adapters::storage::SqliteRepo;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1);
+        assert!(
+            outcome
+                .stderr
+                .contains("only bootstrap/composition_root.rs may wire concrete adapters"),
+            "stderr: {}",
+            outcome.stderr
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/bootstrap/composition_root.rs"),
+            "use crate::adapters::storage::SqliteRepo;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// Negative control for the literal scanner: text inside any literal form stays out of the
+    /// scan, including raw strings with several `#` and `//` inside a cooked string.
+    #[test]
+    fn literals_never_leak_into_the_scan() {
+        // (source, whether the literal-free code must still contain `sqlx`)
+        let cases = [
+            ("const S: &str = \"sqlx\";\n", false),
+            ("const R: &str = r#\"sqlx\"#;\n", false),
+            ("const R: &str = r##\"use sqlx::Pool;\"##;\n", false),
+            ("const C: u8 = b'\"';\n", false),
+            ("const Q: char = '\\''; use sqlx::Pool;\n", true),
+            // The fix under review: a `//` inside a literal no longer hides the rest of the line.
+            ("const U: &str = \"http://x\"; use sqlx::Pool;\n", true),
+        ];
+
+        for (text, expect_sqlx) in cases {
+            let code = strip_non_code(text);
+            assert_eq!(
+                code.contains("sqlx"),
+                expect_sqlx,
+                "unexpected scan result for {text:?}: {code:?}"
+            );
+        }
+    }
+
+    /// Block comments nest in Rust; the inner terminator must not end the outer comment.
+    #[test]
+    fn block_comments_nest() {
+        let code = strip_non_code("/* outer /* inner */ use crate::adapters; */ let x = 1;\n");
+        assert!(!code.contains("adapters"), "stripped text: {code}");
+        assert!(code.contains("let x = 1;"), "stripped text: {code}");
+    }
+
     /// Negative control for the word boundary in the forbidden-pattern matcher: `sqlx_code` and
     /// `_sqlx` are identifiers, not the crate, and must not be reported.
     #[test]
@@ -711,21 +1149,30 @@ mod tests {
         );
     }
 
-    /// Negative control for the stripper: strings and comments must not leak into the purity
-    /// scan, otherwise every documented example would trip the gate.
+    /// A dependency reached through an inline path is as forbidden in `contracts/` as one
+    /// reached through `use`.
     #[test]
-    fn strings_and_comments_are_stripped() {
-        let code = strip_non_code("// use sqlx::Pool;\nconst S: &str = \"sqlx\";\n");
-        assert!(!code.contains("sqlx"), "stripped text: {code}");
-    }
-
-    /// Documents the known oracle quirk `F1`: a `//` inside a string starts a line comment, so a
-    /// real `use` after it on the same line is lost. Pinned here so the follow-up unit can change
-    /// it deliberately instead of by accident.
-    #[test]
-    fn known_quirk_slash_inside_string_hides_later_code() {
-        let code = strip_non_code("const U: &str = \"http://x\"; use sqlx::Pool;\n");
-        assert!(!code.contains("sqlx"), "stripped text: {code}");
+    fn inline_dependency_path_in_contracts_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/Cargo.toml"),
+            "[package]\nname = \"nature-core\"\n\n[dependencies]\nserde = \"1\"\nserde_json = \"1\"\n",
+        );
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/contracts/models.rs"),
+            "pub fn f() -> String {\n    serde_json::json!({}).to_string()\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1);
+        assert!(
+            outcome
+                .stderr
+                .contains("unauthorized external crate `serde_json`"),
+            "stderr: {}",
+            outcome.stderr
+        );
     }
 
     #[test]

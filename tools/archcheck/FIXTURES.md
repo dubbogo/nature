@@ -1,18 +1,27 @@
-# Recorded oracle fixtures
+# Fixture corpus
 
-`tests/fixtures/` holds the differential corpus for this gate. Each case pairs an input tree with
-the exact output of the Python implementation this crate replaced.
+`tests/fixtures/` is the regression corpus for this gate. Each case pairs an input tree with the
+exact output the checker must produce: exit code, stdout and stderr, compared byte for byte by
+`tests/fixtures_corpus.rs` (library level and binary level).
 
 ## Provenance
 
 | Item | Value |
 | --- | --- |
 | Oracle | `scripts/check_architecture.py` at commit `a94a097` (deleted by the port; recover with `git show a94a097:scripts/check_architecture.py`) |
-| Interpreter used to record | CPython 3.13.12 |
+| Interpreter used to record the oracle cases | CPython 3.13.12 |
 | Recorded on | 2026-12-13 |
-| Recorder | `.workbuddy/port/record_fixtures.py` (local process artefact, not shipped in the repository) |
+| Spec-derived cases reviewed on | 2026-12-13 (review round `PR #2`) |
 
-Re-recording a case, without changing this repository:
+A case's `expected/` files come from one of two sources, marked in the table below:
+
+- **oracle** — the exact output the Python gate produced for that tree. Those expectations were
+  not edited except for the one cleanup noted under "Deltas from the oracle".
+- **spec** — written from the message format and the rule in `docs/PROJECT_SPEC.md`, then run
+  against the implementation. Any disagreement was treated as a defect in one of the two, not as
+  a reason to overwrite the expectation.
+
+Re-recording an **oracle** case requires the deleted script:
 
 ```bash
 rm -rf /tmp/oracle && mkdir -p /tmp/oracle/repo/scripts
@@ -23,7 +32,8 @@ python3 /tmp/oracle/repo/scripts/check_architecture.py   # oracle output for tha
 
 The copy into `scripts/` is required because the oracle located the repository root from its own
 file path. `nature-archcheck` takes the root explicitly (`--root`) or derives it from the current
-directory, so fixtures need no scaffolding.
+directory, so fixtures need no scaffolding. The oracle reference stays in git history, which is
+what keeps the recorded expectations auditable.
 
 ## Layout
 
@@ -32,52 +42,81 @@ tests/fixtures/<case>/
   tree/            # input: a minimal repository the checker is run against
   expected/
     exit_code      # "0" or "1", one line
-    stdout         # exact bytes the oracle wrote to stdout
-    stderr         # exact bytes the oracle wrote to stderr
+    stdout         # exact bytes written to stdout
+    stderr         # exact bytes written to stderr
 ```
 
 ## Cases
 
-| Case | Target | Oracle result |
+| Case | Source | Target |
 | --- | --- | --- |
-| `c0_pass` | Clean minimal tree | exit 0, `5 source files, 2 layer dependency edges` |
-| `v1_layer_reverse` | `domain` depends on `adapters` while `adapters/` does not exist | exit 1, 1 finding |
-| `v2_contracts_sqlx` | `sqlx` imported in `contracts/` | exit 1, 4 findings (purity ×2, storage location, external crate) |
-| `v3_contracts_row` | Driver `Row` type in `contracts/` | exit 1, 1 finding |
-| `v4_dep_denied` | `sha2` in dev-dependencies | exit 1, 1 finding |
-| `v5_no_exclude` | Root `Cargo.toml` without `exclude = ["reference"]` | exit 1, 1 finding |
-| `v6_missing_src` | `crates/nature-core/src` absent | exit 1, single stderr line |
-| `v7_storage_misuse` | `sqlx` under `adapters/engines/` | exit 1, 1 finding |
-| `v8_unknown_layer` | Unregistered layer imported | exit 1, 2 findings |
-| `v9_word_boundary` | `sqlx_code`, `_sqlx`, `Row<T>` in `contracts/` | exit 1, 1 finding (only `Row`) |
-| `v10_strings_stripped` | Forbidden names inside a string literal | exit 0 (strings are stripped first) |
-| `v11_slash_quirk` | `//` inside a string hides the rest of the line | exit 0 (pins quirk `F2`) |
+| `c0_pass` | oracle | Clean minimal tree: exit 0, `5 source files, 2 layer dependency edges` |
+| `c1_composition_root_pass` | spec | `bootstrap/composition_root.rs` wires an adapter: allowed (§3.2 item 6) |
+| `v1_layer_reverse` | oracle | `domain` imports `adapters` while `adapters/` does not exist |
+| `v2_contracts_sqlx` | oracle | `sqlx` imported in `contracts/`: 4 findings (purity ×2, storage location, external crate) |
+| `v3_contracts_row` | oracle | Driver `Row` type in `contracts/` |
+| `v4_dep_denied` | oracle | `sha2` in dev-dependencies |
+| `v5_no_exclude` | oracle | Root `Cargo.toml` without `exclude = ["reference"]` |
+| `v6_missing_src` | oracle | `crates/nature-core/src` absent |
+| `v7_storage_misuse` | oracle | `sqlx` under `adapters/engines/` |
+| `v8_unknown_layer` | oracle | Unregistered layer directory |
+| `v9_word_boundary` | oracle | `sqlx_code`, `_sqlx`, `Row<T>` in `contracts/`: only `Row` is reported |
+| `v10_strings_stripped` | oracle | Forbidden name inside a cooked string: not a violation |
+| `v11_slash_in_string` | spec | `//` inside a string followed by `use sqlx::Pool;` on the same line: 3 findings |
+| `v12_inline_layer_path` | spec | `crate::adapters::…` written in an expression, no `use` statement |
+| `v13_super_escape` | spec | `super::super::adapters` from `domain/nested/mod.rs` |
+| `v14_bootstrap_wiring` | spec | `bootstrap/config.rs` wires an adapter: rejected |
+| `v15_contracts_inline_dep` | spec | `serde_json::…` reached through an inline path in `contracts/` |
+| `v16_raw_string` | spec | Raw literal with `##` containing a quote and a forbidden name: not scanned |
+| `v17_nested_block_comment` | spec | `crate::adapters` between an inner and the outer comment terminator |
 
-## The one documented normalisation
+## Deltas from the oracle
 
-The oracle's unknown-layer message ended with `; register it in LAYER_DEPS in check_architecture.py`.
-The port says `; register it in LAYER_DEPS`, because the Python file no longer exists and pointing
-a reader at a deleted file would be worse than dropping the file name. `tests/oracle_parity.rs`
-therefore removes the substring ` in check_architecture.py` from the recorded oracle text before
-comparing.
+The port keeps the oracle's rules, message wording and finding order, and deliberately differs in
+four places. Each difference is pinned by a case, so reverting one breaks the corpus:
 
-Nothing else is relaxed: exit codes, counts, wording, ordering and line numbers are compared
-exactly. No wildcards, no tolerance, no reordering.
+1. **One-pass lexing.** The oracle removed line comments before string literals, so a `//` inside
+   a string truncated the line. Code after such a string became invisible (`v11` used to pass
+   with exit 0; the SQLite path in `contracts/` was never reported). The port scans once and masks
+   each literal as it is entered.
+2. **Raw literals with several `#`.** The oracle's `r?#?"…"` pattern did not match `r##"…"##`
+   wholesale: for a literal containing a quote it masked only up to the first quote, leaving the
+   rest as code. `v16` would have been a false positive.
+3. **Nested block comments.** Rust allows `/* /* */ */`; only the port honours the nesting, so the
+   reference in `v17` stays inside the comment.
+4. **Layer references beyond `use`.** The oracle only read `use` statements. Inline paths
+   (`v12`), `super` chains (`v13`) and the composition-root restriction (`v14`, `c1`) are checked
+   here; the first three would have passed silently before.
 
-## Known oracle quirks kept as-is
+Two smaller consequences:
 
-These are deliberate compatibility decisions (`DECISIONS.md`, `DEC-5`): the port reproduces them,
-and the fixtures pin them so a later fix is a visible, separately decided change.
+- `v8`'s recorded message ended with `; register it in LAYER_DEPS in check_architecture.py`. That
+  file no longer exists, so the trailing ` in check_architecture.py` was dropped from the
+  expectation instead of being normalised away at comparison time.
+- The summary line counts **unique `(file, dependency layer)` pairs**, not the number of `use`
+  statements. Both `c0_pass` and every other oracle case keep the same count; the rule only
+  differs when a file mentions one layer several times.
 
-- **F1** — the string stripper (`r?#?"(?:\\.|[^"\\])*"`) does not recognise raw strings with more
-  than one `#` (`r##"…"##`). Text inside such a literal is scanned as code, so a forbidden name in
-  it is reported as a violation.
-- **F2** — a `//` inside a string is treated as a line comment, so the rest of that line is
-  dropped before the string rule runs. Code after such a string on the same line is invisible to
-  every check. `v11_slash_quirk` records this.
+## Negative controls
+
+Each check was disabled in turn and the corpus had to fail. Results, produced by editing
+`src/lib.rs`, running `cargo test -p nature-archcheck --test fixtures_corpus`, and restoring:
+
+| Mutation | Case that fails |
+| --- | --- |
+| Read layer references only from `use` statements | `v12_inline_layer_path` (exit 1 → 0) |
+| Drop the keyword's own level in `super` resolution | `v13_super_escape` (panic in path resolution) |
+| Allow adapter wiring in every bootstrap file | `v14_bootstrap_wiring` (exit 1 → 0) |
+| Stop recognising raw literals | `v16_raw_string` (exit 0 → 1) |
+| Treat the first `*/` as the end of a block comment | `v17_nested_block_comment` (exit 0 → 1) |
+| Strip line comments before literals, as the oracle did | `v11_slash_in_string` (exit 1 → 0) |
+| Read no paths at all | `c0_pass` (edge count 2 → 0) |
+
+Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
+`super` chains, the composition-root split, the inline-path scan and word boundaries.
 
 ## Why the tests need no Python
 
-Expectations are recorded artefacts, so `cargo test -p nature-archcheck` runs on a machine with no
-interpreter. Re-recording is a maintainer action and requires Python; the oracle stays recoverable
-from git history, which is what keeps the corpus auditable after the script was removed.
+Expectations are committed artefacts, so `cargo test -p nature-archcheck` runs on a machine with
+no interpreter. Re-recording is a maintainer action and requires Python 3.11+ (the oracle used
+`tomllib`); the oracle stays recoverable from git history.

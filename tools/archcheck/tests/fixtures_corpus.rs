@@ -1,19 +1,30 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Differential tests against the recorded Python oracle.
+//! Regression corpus for the architecture gate.
 //!
-//! Every directory under `tests/fixtures/` pairs an input tree (`tree/`) with the outputs the
-//! original Python gate produced for it (`expected/`), recorded from
-//! `scripts/check_architecture.py` at commit `a94a097`. See `FIXTURES.md` for provenance and for
-//! the single documented normalisation applied to the oracle text.
+//! Every directory under `tests/fixtures/` pairs an input tree (`tree/`) with the exact output
+//! the gate must produce for it (`expected/`). Expectations are compared byte for byte: exit
+//! code, stdout and stderr, with no normalisation and no wildcards.
 //!
-//! These tests need no Python interpreter: the expectations are recorded artefacts.
+//! Two kinds of expectation live here, both recorded in `FIXTURES.md`:
+//!
+//! - oracle-derived: the output of the Python gate at `a94a097` for the same tree. These pin the
+//!   behaviour that must not drift while the checker was rewritten in Rust;
+//! - spec-derived: written from the message format and the rule in `docs/PROJECT_SPEC.md`, then
+//!   confirmed against the implementation. These pin rules the Python gate never enforced (inline
+//!   paths, `super` resolution, the composition-root restriction) and the two literal/comment
+//!   defects it carried.
+//!
+//! These tests need no Python interpreter: the expectations are committed artefacts.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nature_archcheck::{Outcome, run};
+
+/// Number of cases the corpus must contain. A shrunk corpus is a failure, not a smaller run.
+const EXPECTED_CASES: usize = 19;
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -38,15 +49,6 @@ fn read(path: &Path) -> String {
     })
 }
 
-/// The only normalisation between oracle text and this port.
-///
-/// The Python gate told the reader to edit `check_architecture.py`; the Rust port names no file,
-/// so the trailing file reference is dropped before comparing. Nothing else is relaxed: line
-/// numbers, wording, ordering and counts are compared exactly.
-fn normalize_oracle_text(text: &str) -> String {
-    text.replace(" in check_architecture.py", "")
-}
-
 /// Compares one run against recorded expectations.
 fn compare(
     outcome: &Outcome,
@@ -66,10 +68,9 @@ fn compare(
             outcome.stdout
         ));
     }
-    if outcome.stderr != normalize_oracle_text(expected_stderr) {
+    if outcome.stderr != expected_stderr {
         return Err(format!(
-            "stderr differs:\n--- expected ---\n{}\n--- actual ---\n{}",
-            normalize_oracle_text(expected_stderr),
+            "stderr differs:\n--- expected ---\n{expected_stderr}\n--- actual ---\n{}",
             outcome.stderr
         ));
     }
@@ -77,12 +78,15 @@ fn compare(
 }
 
 #[test]
-fn every_fixture_matches_the_recorded_oracle() {
+fn every_fixture_matches_its_expected_output() {
     let cases = cases();
-    assert!(cases.len() >= 12, "fixture corpus shrank: {}", cases.len());
+    assert_eq!(
+        cases.len(),
+        EXPECTED_CASES,
+        "fixture corpus size changed; update FIXTURES.md as well"
+    );
 
-    let mut compared = 0;
-    for case in cases {
+    for case in &cases {
         let name = case.file_name().unwrap().to_string_lossy().into_owned();
         let expected_dir = case.join("expected");
         let expected_code: u8 = read(&expected_dir.join("exit_code"))
@@ -98,10 +102,7 @@ fn every_fixture_matches_the_recorded_oracle() {
             &read(&expected_dir.join("stderr")),
         )
         .unwrap_or_else(|error| panic!("{name}: {error}"));
-        compared += 1;
     }
-
-    assert_eq!(compared, 12, "expected 12 fixtures to be compared");
 }
 
 /// Negative control for the comparator: a wrong exit code, stdout or stderr must be rejected.
@@ -119,38 +120,40 @@ fn comparator_rejects_any_single_field_difference() {
     assert!(compare(&expected, 0, "passed\n", "boom\n").is_err());
 }
 
-/// The real entry point: the binary, not just the library, must reproduce the oracle and turn a
-/// violation into a non-zero exit code.
+/// The real entry point: the binary, not just the library, must reproduce every expectation and
+/// turn a violation into a non-zero exit code.
 #[test]
-fn binary_entry_point_reports_violations_and_exit_codes() {
-    let fixtures = fixtures_dir();
+fn binary_entry_point_matches_every_expectation() {
     let binary = env!("CARGO_BIN_EXE_nature-archcheck");
 
-    for (case, expected_code) in [
-        ("c0_pass", "0"),
-        ("v2_contracts_sqlx", "1"),
-        ("v6_missing_src", "1"),
-    ] {
-        let tree = fixtures.join(case).join("tree");
+    for case in cases() {
+        let name = case.file_name().unwrap().to_string_lossy().into_owned();
         let output = Command::new(binary)
             .arg("--root")
-            .arg(&tree)
+            .arg(case.join("tree"))
             .output()
             .expect("binary runs");
 
+        let expected_dir = case.join("expected");
         let code = output
             .status
             .code()
             .expect("process exited normally")
             .to_string();
-        assert_eq!(code, expected_code, "{case}: unexpected exit code");
-
-        let expected = read(&fixtures.join(case).join("expected").join("stderr"));
-        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            stderr,
-            normalize_oracle_text(&expected),
-            "{case}: binary stderr differs from the oracle"
+            code,
+            read(&expected_dir.join("exit_code")).trim(),
+            "{name}: unexpected exit code"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            read(&expected_dir.join("stdout")),
+            "{name}: binary stdout differs"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            read(&expected_dir.join("stderr")),
+            "{name}: binary stderr differs"
         );
     }
 }
