@@ -27,6 +27,12 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
 目标：ACP Engine（外部 Agent 进程）与 ModelProviderEngine（直接调模型）通过同一组 Ports 可用。
 
+**入口前置（缺一不得开工）**
+
+- `docs/rfcs/` 提交 Phase 1 设计提案（中英双份）：Engine 选型与 Session 绑定语义、ACP 握手与进程回收、工具名归一化规则、`reasoning_effort` 能力协商。设计需细到「非作者可据此实现」。
+- 把门禁的 Phase 0 依赖允许清单相位化（同一 PR 更新规格 §16），否则新增 `agent-client-protocol` 会直接被 architecture job 拒绝。
+- 对 `agent-client-protocol` 与模型供应商 API 各做一次最小 Spike，记录核实日期、版本、MSRV 与 feature；未确认的 API 不进正式实现。
+
 - 引入 `agent-client-protocol` 与 `reqwest`（后者仅在确实需要时）。
 - `adapters/engines/registry.rs`：Engine 注册与按 id 查找；`router.rs`：任务类型 → Engine。
 - `adapters/engines/acp/`：子进程启动（`env_clear()` + 显式白名单）、协议握手、
@@ -79,6 +85,18 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
 - 引入 `axum`；HTTP 入口只做协议转换，业务仍在 runtime。
 - Sandbox：资源与文件系统边界；明确它不是多租户隔离。
+
+## 固定门禁（每个阶段都必须绿）
+
+`tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
+
+- 运行：根目录 `cargo run --locked --quiet -p nature-archcheck`；子树或任意目录用 `nature-archcheck --root <dir>`。
+- 退出码：`0` 干净、`1` 有违规、`2` 参数错误；CI 与本地都以 exit code 判定。
+- 范围：`crates/` 下按目录发现的每个产品 crate；不扫描 `tools/`、`reference/`、`target/`；产品 crate 缺 `src/` 视为失败。
+- 判定：依赖方向（§3.2，含 `main.rs` 根层限制）、Ports 纯度（§4.6）、存储驱动位置（§11.1）、`composition_root.rs` 唯一装配、当前阶段的依赖允许清单。
+- 规则与语料同步：新增规则必须补 `tests/fixtures/vNN_*` 与 `FIXTURES.md` 的用例行、负控行，保持 `EXPECTED_CASES` 与实际用例数相等；期望输出由真实二进制生成。
+- 阶段切换：引入新阶段依赖时，在**同一个 PR** 内把允许清单相位化并更新规格 §16，否则 architecture job 直接失败。
+- 门禁自身有效性：每次改动门禁后，都要在一次性副本里注入一条对应违规确认 `exit 1`；只跑一次绿不能证明门禁有效。
 
 ## 跨阶段约束
 
