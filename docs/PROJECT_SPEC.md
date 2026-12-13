@@ -273,6 +273,19 @@ nature/
 Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查源码依赖边界
 （`cargo run --locked --quiet -p nature-archcheck`）。不能只依赖开发者自觉遵守。
 
+门禁的判定口径必须与本节一致，不得弱化：
+
+- **按代码判定，不按 `use` 判定**：注释与字符串之外，凡是以 `crate::`、`nature_core::`
+  （`super` 链按文件所在模块路径解析）出现的路径都算依赖。表达式里的
+  `crate::adapters::storage::SqliteRepo::new()` 与 `use crate::adapters::storage;` 等价。
+- **按文件判定装配点**：第 6 条限制落在文件粒度上，`bootstrap/` 中只有
+  `composition_root.rs` 可以引用 `adapters/`；`bootstrap/` 的其他文件只允许
+  `contracts`、`kernel`、`domain`、`runtime` 与自身。
+- **字面量不算依赖**：任何形式的字符串/字符字面量（含 `r##"…"##` 原始字符串）与嵌套块注释
+  里的文本都不参与判定，既不得漏报代码，也不得把文档示例当违规。
+
+以上三条都必须在 `tools/archcheck/tests/` 中有对应用例；改坏任一条时该用例必须失败。
+
 ### 3.3 数据目录配置
 
 必须严格区分程序目录和运行数据目录。
@@ -479,7 +492,10 @@ reqwest::*          rmcp::*             agent_client_protocol::*
   `commit_transition`），而不是暴露底层句柄。
 
 `tools/archcheck` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
-`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径。
+`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径
+（`sqlx::query!`、`SqlitePool::connect` 这类内联路径与 `use sqlx::…` 同样对待）。
+`contracts/` 引用的外部 crate 还必须落在 §16 允许清单内的白名单里，`use` 与内联路径同时检查；
+注释、字符串与块注释里的同名词不算引用。
 Phase 0 落地 `contracts/ports.rs` 时即适用。
 
 ## 5. ACP Engine 安全要求
@@ -1481,7 +1497,8 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - 强类型 `AgentEvent`。
 - `TaskStatus` 和 `task_fsm.rs`。
 - `EffortRouter`。
-- `tools/archcheck`（`nature-archcheck` 二进制）：分层依赖方向、`contracts/` 纯度、存储驱动位置、
+- `tools/archcheck`（`nature-archcheck` 二进制）：全量代码路径扫描下的分层依赖方向
+  （含内联路径与 `super` 链）、`bootstrap/` 装配点文件级限制、`contracts/` 纯度、存储驱动位置、
   Phase 0 依赖范围与 workspace `exclude` 检查，附录制语料与负控测试。
 - 基础单元测试。
 

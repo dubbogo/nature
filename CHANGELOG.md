@@ -17,7 +17,7 @@
   配套 Mock Engine 验证 `set_effort` 降级语义（不支持时返回 `Ok(())`、不中断会话）。
 - `bootstrap/config.rs`：数据目录解析（`NATURE_DATA_DIR` → `~/.nature/workspace`）与
   `${data_dir}/nature.db` 路径；测试用 `TempDir`，不碰用户默认目录。
-- `scripts/check_architecture.py`：分层依赖方向、`contracts/` 纯度、存储驱动位置、
+- `tools/archcheck`（二进制 `nature-archcheck`）：分层依赖方向、`contracts/` 纯度、存储驱动位置、
   Phase 0 依赖范围与 workspace `exclude` 五项检查。
 - `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`。
 - 集成测试 5 个文件：`task_fsm`、`effort_router`、`mock_engine_set_effort`、`agent_event`、`config`。
@@ -34,10 +34,25 @@
 
 ### Changed
 
+- 架构门禁改为按代码判定：`tools/archcheck` 现在从剥离注释与字面量后的整份源码读取分层引用，
+  表达式里的 `crate::adapters::…`、`super` 链（按文件模块路径解析）与 `use` 语句同等对待；
+  `bootstrap/` 只有 `composition_root.rs` 可以引用 `adapters/`（§3.2 第 6 条落到文件粒度）；
+  `contracts/` 的外部 crate 白名单同时检查 `use` 与内联路径。
+- 修正字面量与注释扫描：注释、字符串、字符与 `r##"…"##` 原始字符串单遍扫描，解决原实现中
+  「字符串里的 `//` 吞掉同一行后续代码」与「多 `#` 原始字符串只剥离到第一个引号」两个假阴性；
+  块注释按 Rust 语义嵌套。语料扩到 19 组（新增内联路径、`super` 逃逸、装配点、内联依赖、
+  原始字符串、嵌套注释 6 组）并逐条记录「改坏哪条检查会让哪个用例失败」。
 - CI 门禁改为 fail-closed：workspace、架构门禁或 sqlx 元数据缺失时直接失败，不再跳过；
   clippy / test / archcheck 验收命令加 `--locked`，并补充 `push`、超时与工具链缓存键；
   同步修正 `CODEOWNERS` 与代码文档中已过期的架构门禁引用。
-- 架构门禁由 Python 迁到 Rust：新增 `tools/archcheck`（二进制 `nature-archcheck`，依赖 `regex`、`toml`，仅工具 crate），以 12 组录制语料 + 负控测试锁定与原实现逐字一致的行为；删除 `scripts/check_architecture.py`，§18.3 验收命令改为 `cargo run --quiet -p nature-archcheck`，CI 架构 job 不再需要 Python 解释器。规格 §3.1 目录树、§16 依赖范围（工具 crate 不占产品清单）、§18.2 交付物同步更新，语料来源见 `tools/archcheck/FIXTURES.md`。
+- 启用 `.github/dependabot.yml` 的 `cargo` 更新块：Phase 0 已交付 `Cargo.toml`，依赖更新
+  应当以 PR 形式进入仓库。
+- `default_data_dir` 在 Windows 优先使用 `USERPROFILE`，并拒绝非绝对路径的 home 变量
+  （Git Bash 的 `HOME=/c/Users/<name>` 会让数据目录落到当前盘）；新增 `default_data_dir_from`
+  以便注入环境测试，`ConfigError` 增加 `RelativeHome`。
+- `AGENTS.md` 的语言自查命令改用 `perl`（POSIX / macOS / Git Bash 通用），不再依赖
+  GNU `grep -P`。
+- 架构门禁由 Python 迁到 Rust：新增 `tools/archcheck`（二进制 `nature-archcheck`，依赖 `regex`、`toml`，仅工具 crate），以 19 组语料 + 负控测试锁定判定行为；删除 `scripts/check_architecture.py`，§18.3 验收命令改为 `cargo run --locked --quiet -p nature-archcheck`，CI 架构 job 不再需要 Python 解释器。规格 §3.1 目录树、§16 依赖范围（工具 crate 不占产品清单）、§18.2 交付物同步更新，语料来源见 `tools/archcheck/FIXTURES.md`。
 - 代码语言统一为英文：`crates/` 的注释、文档注释、日志与断言消息，`scripts/check_architecture.py` 的说明与告警，以及 `Cargo.toml`、`rust-toolchain.toml`、`.gitattributes`、CI 与 issue 模板中的中文文本全部改为英文。语言规则写入 [AGENTS.md](AGENTS.md)「语言规则」。
 - 存储驱动定为 **`sqlx 0.9`**（`sqlite-bundled`），写事务统一 `BEGIN IMMEDIATE`；规格 §11.1 给出连接配置、迁移与 `SQLX_OFFLINE` 要求。
 - `PROJECT_SPEC.md` 移入 `docs/`，规格 §3.1 目录树同步更新。

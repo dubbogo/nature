@@ -8,7 +8,7 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0 已交付**：骨架、核心契约、Task 状态机、EffortRouter 与架构检查脚本已落地；Phase 1 未开始。
+**Phase 0 已交付**：骨架、核心契约、Task 状态机、EffortRouter 与架构门禁（`tools/archcheck`）已落地；Phase 1 未开始。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 
 | 阶段 | 内容 |
 | --- | --- |
-| Phase 0 | 骨架、contracts、Task FSM、EffortRouter、架构检查脚本 |
+| Phase 0 | 骨架、contracts、Task FSM、EffortRouter、架构门禁 |
 | Phase 1 | 双引擎（ACP + ModelProvider） |
 | Phase 2 | MCP 与 Scoped Token 权限 |
 | Phase 3 | 双 Lane 与调度 |

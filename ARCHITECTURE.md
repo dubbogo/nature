@@ -26,21 +26,27 @@ crates/nature-core/src/
 | `kernel` | `contracts`、`domain` | 只做规则计算，不碰执行 |
 | `runtime` | `contracts`、`domain`、`kernel` | 通过 Ports 使用基础设施 |
 | `adapters` | `contracts`、`domain`、`kernel` | 实现 Ports，不反向依赖 runtime |
-| `bootstrap` | 全部 | 唯一装配点 |
+| `bootstrap` | `contracts`、`domain`、`kernel`、`runtime`；**仅 `composition_root.rs` 可再用 `adapters`** | 除装配点外，bootstrap 不得命名具体 Adapter |
 | `main.rs` | `contracts`、`bootstrap` | 只加载配置并启动 |
 
 这些规则不是约定，而是由 `tools/archcheck`（`cargo run --locked --quiet -p nature-archcheck`）校验。
+它读取的不是 `use` 语句，而是剥离注释与字面量之后的整份代码：表达式里的
+`crate::adapters::storage::SqliteRepo::new()`、`super::super::adapters` 与
+`use crate::adapters::storage;` 被同等对待（`super` 按文件所在模块路径解析）。
 脚本同时检查：
 
 - `contracts/` 中不出现 `sqlx` / `rusqlite` / `reqwest` / `rmcp` / `agent_client_protocol`、
-  `SqlitePool` / `SqliteConnection` / `Transaction<` / `Row`；
+  `SqlitePool` / `SqliteConnection` / `Transaction<` / `Row`——注释与字符串里的同名词不算，
+  代码里以任何路径形式出现的都算；
+- `contracts/` 只引用 §4.6 允许的外部 crate（`use` 与内联路径都检查）；
 - 存储驱动只出现在 `adapters/storage/`；
+- `bootstrap/` 中只有 `composition_root.rs` 可以依赖 `adapters/`；
 - `crates/nature-core/Cargo.toml` 的依赖落在规格 §16 的 Phase 0 允许清单内；
 - 根 `Cargo.toml` 声明 `exclude = ["reference"]`（快照不参与编译）。
 
-**如何验证门禁本身有效**：在临时副本里注入一条违规（例如在 `domain/` 里写
-`use crate::adapters::storage;`），脚本必须 `exit 1`。只跑一次绿是不够的——门禁失效时
-它照样是绿的。
+**如何验证门禁本身有效**：在临时副本里注入一条违规，脚本必须 `exit 1`。只跑一次绿是不够的
+——门禁失效时它照样是绿的。`tools/archcheck/FIXTURES.md` 记录了每条检查对应的语料用例，
+以及「把该项检查改坏后，哪个用例会失败」的负控矩阵。
 
 ## 2. Ports 纯度
 

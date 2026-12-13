@@ -8,7 +8,7 @@
 
 - **Phase 0 已交付，Phase 1 未开始**：`crates/nature-core` 已有契约层（`contracts/`）、
   Task 状态机（`domain/task_fsm.rs`）、EffortRouter（`kernel/effort_router.rs`）、
-  配置加载（`bootstrap/config.rs`）与架构检查脚本；没有 Engine、没有持久化、没有调度器。
+  配置加载（`bootstrap/config.rs`）与架构门禁二进制；没有 Engine、没有持久化、没有调度器。
 - 不要声称某个 Phase 1+ 的模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段，
   §18 定义 Phase 0 的交付物与验收命令。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
@@ -87,8 +87,8 @@ cargo run --locked --quiet -p nature-archcheck
 | PR 标题与正文、commit message | **英文** | — |
 | 其余文档（规格、架构、实施计划、根 `AGENTS.md` 与 `.github/workflows/AGENTS.md`、`CONTRIBUTING.md` 等） | 中文 | 对外可读 |
 
-1. **代码一律英文**：标识符、行注释、文档注释（`//!`、`///`）、日志与错误文案、测试断言消息都用英文。源码里不写中文注释；需要中文解释时写到 `docs/` 或 PR 说明里。自查：
-   `grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.rs' --include='*.toml' --include='*.yml' crates tools .github` 应无输出。
+1. **代码一律英文**：标识符、行注释、文档注释（`//!`、`///`）、日志与错误文案、测试断言消息都用英文。源码里不写中文注释；需要中文解释时写到 `docs/` 或 PR 说明里。自查（POSIX / macOS / Git Bash 均可，不依赖 GNU `grep -P`，输出为空即通过）：
+   `find crates tools .github -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.yml' \) -exec perl -CSD -ne 'print "$ARGV:$.:$_" if /\p{Han}/' {} +`
 2. **README 中英各一份**：`README.md` 为中文主版本，`README.en.md` 为英文版本。改一份必须在同一 PR 内改另一份，两份顶部都保留语言切换链接。
 3. **RFC 中英各一份**：每份 RFC 提交 `docs/rfcs/NNNN-name.md`（中文）与 `NNNN-name.en.md`（英文），编号相同、内容语义一致，见 [docs/rfcs/README.md](docs/rfcs/README.md)「语言要求」。只有一份的 RFC 不进入评审。
 4. **PR 标题与正文一律英文**：标题沿用约定式提交格式（`feat:`、`fix:`…），正文按 `.github/pull_request_template.md` 用英文填写，检查项也用英文勾选。评审讨论可以用中文，但合并进仓库的 PR 描述必须是英文。
