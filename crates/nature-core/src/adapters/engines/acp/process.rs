@@ -63,6 +63,13 @@ impl StderrBuffer {
     }
 }
 
+/// How long to wait for the exit status once stderr has closed.
+///
+/// stderr reaching EOF means the child is gone, but `try_wait` only *samples* the status: on a
+/// loaded runner the exit can still be a moment away from being observable, and reporting
+/// "still running" for a process that has plainly died reads as a contradiction.
+const EXIT_STATUS_GRACE: Duration = Duration::from_millis(500);
+
 /// A spawned agent process plus its stderr capture.
 #[derive(Debug)]
 pub(super) struct SpawnedAgent {
@@ -143,17 +150,36 @@ impl SpawnedAgent {
     /// Builds the error raised when the agent dies before or during the handshake.
     ///
     /// stderr is drained first: the reader task is the only writer of the capture, and calling
-    /// this microseconds after the child died would otherwise quote a half-written buffer.
+    /// this microseconds after the child died would otherwise quote a half-written buffer. The
+    /// exit status is then awaited for a bounded time rather than sampled once, so a runner that is
+    /// slow to make the status observable still reports the real status instead of "still running".
     pub(super) async fn early_exit_error(&mut self, engine_id: &str) -> AgentError {
         self.finish().await;
-        let status = self
-            .exit_status()
-            .unwrap_or_else(|| "still running".to_string());
+        let status = match self.exit_status() {
+            Some(status) => Some(status),
+            None => match timeout(EXIT_STATUS_GRACE, self.child.wait()).await {
+                Ok(Ok(status)) => Some(status.to_string()),
+                _ => None,
+            },
+        };
+
         let stderr = self.stderr_text();
-        let reason = if stderr.is_empty() {
-            format!("agent exited during the handshake ({status}) with no stderr output")
-        } else {
-            format!("agent exited during the handshake ({status}): {stderr}")
+        // An unobserved status is not the same claim as "it exited": the connection can close while
+        // the process is still alive, so the wording must not invent an exit.
+        let reason = match (status, stderr.is_empty()) {
+            (Some(status), false) => {
+                format!("agent exited during the handshake ({status}): {stderr}")
+            }
+            (Some(status), true) => {
+                format!("agent exited during the handshake ({status}) with no stderr output")
+            }
+            (None, false) => format!(
+                "the agent connection closed during the handshake (no exit status observed): {stderr}"
+            ),
+            (None, true) => {
+                "the agent connection closed during the handshake (no exit status observed)"
+                    .to_string()
+            }
         };
         AgentError::Engine(EngineError::StartupFailed {
             engine: engine_id.to_string(),
