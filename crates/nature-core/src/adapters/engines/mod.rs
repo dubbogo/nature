@@ -3,8 +3,9 @@
 
 //! Engine adapters (spec §2.2, RFC 0012).
 //!
-//! Phase 1 ships the registry and the router here; the ACP and model-provider engines land in
-//! the following changes of the same phase.
+//! Phase 1 ships the registry, the router and the ACP engine here; the model-provider engine lands
+//! in the following change of the same phase.
 
+pub mod acp;
 pub mod registry;
 pub mod router;

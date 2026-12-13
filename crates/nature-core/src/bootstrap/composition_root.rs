@@ -6,15 +6,18 @@
 //! `main.rs` may only name `contracts` and `bootstrap`; every construction order decision lives
 //! here so there is exactly one file to read when asking "which Engine runs what?".
 //!
-//! Phase 1 statement: the registry starts **empty** until the engine adapters land, and filling
-//! it is this file's job. An empty registry is not a silent success: a Session request fails with
-//! `engine <id> is not registered`, which is exactly what should happen before an adapter exists.
+//! Phase 1 statement: the registry holds the ACP presets this phase ships (Claude Code, Codex
+//! CLI). Registration only builds configuration — no process is started until a Session is
+//! created — so a host without `npx` still boots and fails at session time with the engine's own
+//! diagnosis instead of refusing to start.
 
 use std::sync::Arc;
 
+use crate::adapters::engines::acp::preset;
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
-use crate::contracts::ports::AgentEnginePort;
+use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
+use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 
 use super::Config;
@@ -52,7 +55,7 @@ impl Composition {
 
 /// Builds the runtime from configuration.
 pub fn build(config: &Config) -> Composition {
-    let registry = build_registry();
+    let registry = build_registry(config);
     let routing = config.routing().clone();
     let fallback = config.fallback().clone();
     let engine_ids = registry.ids();
@@ -67,11 +70,11 @@ pub fn build(config: &Config) -> Composition {
 
 /// Engines this phase can offer.
 ///
-/// Deliberately empty: the ACP and model-provider adapters are separate changes, and registering
-/// a placeholder engine here would make `health_check` lie about what the binary can do.
-fn build_registry() -> EngineRegistry {
+/// The model-provider engine is a separate change; when it lands it is registered here and
+/// nothing else in the runtime has to change, because the router resolves engines by id.
+fn build_registry(config: &Config) -> EngineRegistry {
     let mut registry = EngineRegistry::new();
-    for engine in registered_engines() {
+    for engine in registered_engines(config) {
         // A duplicate or malformed id can only come from this file, so failing loudly is correct.
         registry
             .register(engine)
@@ -81,6 +84,27 @@ fn build_registry() -> EngineRegistry {
 }
 
 /// Concrete Engines available in this phase.
-fn registered_engines() -> Vec<Arc<dyn AgentEnginePort>> {
-    Vec::new()
+///
+/// Every engine shares one permission handler: policy is a runtime-wide decision, not a per-engine
+/// one, so two engines cannot end up with different answers to the same tool-call question.
+fn registered_engines(config: &Config) -> Vec<Arc<dyn AgentEnginePort>> {
+    let permission: Arc<dyn PermissionHandler> = Arc::new(DenyAllTools);
+    preset::PRESETS
+        .iter()
+        .filter_map(
+            |preset| match preset.engine(config.data_dir(), permission.clone()) {
+                Ok(engine) => Some(Arc::new(engine) as Arc<dyn AgentEnginePort>),
+                Err(error) => {
+                    // A preset that cannot even be described is a bug in this file, not a user error,
+                    // but one broken preset must not take the other engine down with it.
+                    tracing::error!(
+                        engine = preset.engine_id,
+                        error = %error,
+                        "acp preset rejected by configuration validation"
+                    );
+                    None
+                }
+            },
+        )
+        .collect()
 }
