@@ -17,7 +17,7 @@
 
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
-- 根目录：`README.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
+- 根目录：`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
 - `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 已落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；`runtime/`、`adapters/` 随 Phase 1、3 出现。
 - `scripts/check_architecture.py`：Phase 0 交付，强制 §3.2 的依赖方向。
@@ -75,6 +75,26 @@ python3 scripts/check_architecture.py
 
 新增命令先确认在本地可复现，再写入本文件与 CI。
 
+## 语言规则
+
+仓库里同时存在中文与英文文本，按位置区分，不要混用：
+
+| 位置 | 语言 | 同步要求 |
+| --- | --- | --- |
+| 代码（`crates/**`、`scripts/**`、`.github/**` 的脚本与配置） | **英文** | — |
+| `README.md` / `README.en.md` | 中文 / 英文 | 两份内容同步 |
+| `docs/rfcs/NNNN-*.md` / `NNNN-*.en.md` | 中文 / 英文 | 两份内容同步 |
+| PR 标题与正文、commit message | **英文** | — |
+| 其余文档（规格、架构、实施计划、`AGENTS.md`、`CONTRIBUTING.md` 等） | 中文 | 对外可读 |
+
+1. **代码一律英文**：标识符、行注释、文档注释（`//!`、`///`）、日志与错误文案、测试断言消息都用英文。源码里不写中文注释；需要中文解释时写到 `docs/` 或 PR 说明里。自查：
+   `grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.rs' --include='*.py' --include='*.toml' --include='*.yml' crates scripts .github` 应无输出。
+2. **README 中英各一份**：`README.md` 为中文主版本，`README.en.md` 为英文版本。改一份必须在同一 PR 内改另一份，两份顶部都保留语言切换链接。
+3. **RFC 中英各一份**：每份 RFC 提交 `docs/rfcs/NNNN-name.md`（中文）与 `NNNN-name.en.md`（英文），编号相同、内容语义一致，见 [docs/rfcs/README.md](docs/rfcs/README.md)「语言要求」。只有一份的 RFC 不进入评审。
+4. **PR 标题与正文一律英文**：标题沿用约定式提交格式（`feat:`、`fix:`…），正文按 `.github/pull_request_template.md` 用英文填写，检查项也用英文勾选。评审讨论可以用中文，但合并进仓库的 PR 描述必须是英文。
+5. **commit message 一律英文**：与 PR 语言保持一致，避免仓库历史里中英混排。
+6. **其余文档以中文为主**，但面向外部读者的结论必须能被英文读者理解；必要处给英文摘要，并在 PR 中说明。
+
 ## 代码风格
 
 - `cargo fmt --all -- --check` 无差异；`cargo clippy --workspace --all-targets -- -D warnings` 无告警。
@@ -83,7 +103,7 @@ python3 scripts/check_architecture.py
   从 mate 移植的文件保留原 OceanBase 版权头，并加 `derived from` 说明。
 - 公共 API 必须有文档注释；涉及审批、权限、凭据、恢复的分支要注明强制点与失败语义。
 - 错误分类明确：领域错误用 `thiserror` 枚举，边界层再用 `anyhow` 补充上下文；不用字符串匹配传递控制流。
-- 注释只写非显而易见的意图（为什么这样强制、失败会怎样），不复述代码。
+- 注释只写非显而易见的意图（为什么这样强制、失败会怎样），不复述代码；注释、文档注释、日志与断言消息一律英文。
 
 ## 测试规则
 
@@ -109,8 +129,8 @@ python3 scripts/check_architecture.py
 
 ## 提交与 PR
 
-- 提交标题用约定式提交：`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`。
-- PR 说明动机、行为/接口/文档/测试变化、破坏性变更、实际执行的验证命令与结果，并填写 `.github/pull_request_template.md`。
+- 提交标题用约定式提交：`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`；**标题与正文用英文**（见「语言规则」）。
+- PR 标题与正文一律英文，说明动机、行为/接口/文档/测试变化、破坏性变更、实际执行的验证命令与结果，并填写 `.github/pull_request_template.md`。
 - 报告验证时写明被测 commit 与具体检查；更早的绿色运行不代表当前改动通过。
 - 不要伪造 `cargo` / 测试 / 架构检查结果；未运行的检查要明说。
 

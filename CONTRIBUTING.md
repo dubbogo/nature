@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你关注 nature。本项目当前处于**规格与文档阶段**，Phase 0 尚未开始。本指南说明如何参与贡献，以及贡献必须遵守的边界。
+感谢你关注 nature。本项目当前 **Phase 0 已交付、Phase 1 未开始**。本指南说明如何参与贡献，以及贡献必须遵守的边界。
 
 ## 贡献前必读
 
@@ -30,9 +30,18 @@
 4. 失败、取消、超时、`Unknown` 对账与旧执行隔离分别如何处理？
 5. 是否新增权限强制点、Port 或数据库迁移？没有可验证强制点的配置应被拒绝或缩小承诺。
 
+## 语言规则
+
+完整规则见 [AGENTS.md](AGENTS.md)「语言规则」，投稿时至少要满足：
+
+- **代码注释一律英文**（含文档注释、日志、错误文案、测试断言消息），源码里不写中文注释；
+- **PR 标题与正文一律英文**，commit message 同样用英文；
+- 改 `README.md` 必须同步改 `README.en.md`；新增或修改 RFC 必须同时提交中文与英文两份；
+- 其余文档以中文为主，但结论要能被英文读者读懂。
+
 ## 开发规范（Rust）
 
-`Cargo.toml` 落地后遵循以下约定：
+workspace 已落地（`Cargo.toml` + `crates/nature-core`），提交代码时遵循以下约定：
 
 - `cargo fmt --all -- --check` 无差异；`cargo clippy --workspace --all-targets -- -D warnings` 无告警。
 - 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与 `// SPDX-License-Identifier: Apache-2.0`（完整正文见 `LICENSE`）；从 mate 移植的文件保留原 OceanBase 版权头，并注明 `derived from Mate pc-mate/src/<path>` 与改动摘要，同时在 `NOTICE` 登记。
