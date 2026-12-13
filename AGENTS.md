@@ -92,7 +92,7 @@ python3 scripts/check_architecture.py
 2. **README 中英各一份**：`README.md` 为中文主版本，`README.en.md` 为英文版本。改一份必须在同一 PR 内改另一份，两份顶部都保留语言切换链接。
 3. **RFC 中英各一份**：每份 RFC 提交 `docs/rfcs/NNNN-name.md`（中文）与 `NNNN-name.en.md`（英文），编号相同、内容语义一致，见 [docs/rfcs/README.md](docs/rfcs/README.md)「语言要求」。只有一份的 RFC 不进入评审。
 4. **PR 标题与正文一律英文**：标题沿用约定式提交格式（`feat:`、`fix:`…），正文按 `.github/pull_request_template.md` 用英文填写，检查项也用英文勾选。评审讨论可以用中文，但合并进仓库的 PR 描述必须是英文。
-5. **commit message 一律英文**：与 PR 语言保持一致，避免仓库历史里中英混排。
+5. **commit message 一律英文**：与 PR 语言保持一致，避免仓库历史里中英混排。本规则自写入起生效，历史提交不追溯改写。
 6. **其余文档以中文为主**，但面向外部读者的结论必须能被英文读者理解；必要处给英文摘要，并在 PR 中说明。
 
 ## 代码风格
