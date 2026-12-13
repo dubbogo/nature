@@ -29,11 +29,17 @@
 - 建立 `.github/`：`ci.yml`（fmt / clippy / test / 架构门禁，workspace、门禁脚本或 sqlx 元数据缺失时直接失败，不跳过）、`CODEOWNERS`、issue / PR 模板、`dependabot.yml`、`workflows/AGENTS.md`。
 - 新增 `.gitattributes`：仓库文本统一 LF，`reference/**` 标记为非文本以保证快照逐字节保真。
 - 引入 [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
+- 新增 [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)：按规格 §18.4 的 Phase 0 交付报告（交付物、落位、
+  工具链、核心接口、状态机表、EffortRouter 规则、`set_effort` 降级、依赖与边界、验收结果、未实现项）。
 - 新增 [README.en.md](README.en.md)：英文版 README，与 `README.md` 同步维护，两版顶部带语言切换链接。
 - RFC 改为中英双语：[docs/rfcs/README.en.md](docs/rfcs/README.en.md) 与 [docs/rfcs/0000_example.en.md](docs/rfcs/0000_example.en.md)，流程文档新增「语言要求」一节。
 
 ### Changed
 
+- 架构门禁补齐 crate 别名归一：`use crate as k;`、`extern crate self as k;`、`use crate::{self as k}`、
+  `pub use crate as k;` 之后，`k::adapters::…` 与 `crate::adapters::…` 同等判定，`k::*` 按所有已注册层
+  展开；指向 `self` / `super` 的别名按书写处的模块解析，`::` 之后的同名词仍按路径段处理。此前别名会
+  静默解析为空，是比普通写法更省事的绕过方式；回归语料增至 29 组（新增 `v27_crate_alias`）。
 - 架构门禁补齐 `self::` 与根 glob 判定：`self::…` 按书写处模块解析，宏 token tree 内仍因
   展开点未定不判定；`crate::*` / `self::*` / `super::*` 及 `{*}` 分组形式不再被静默跳过，
   根 glob 按所有已注册产品层展开。回归语料增至 28 组（新增 `v25_self_path`、`v26_root_glob`）。

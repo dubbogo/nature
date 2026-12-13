@@ -78,11 +78,12 @@ tests/fixtures/<case>/
 | `v24_brace_group` | spec | A reverse dependency hidden in `crate::{contracts::Lane, adapters::storage}`: the group is expanded and `adapters` is found |
 | `v25_self_path` | spec | `use self::adapters::storage;` in `src/lib.rs` is `crate::adapters` and is reported; the same spelling inside `domain/mod.rs` stays in `domain` |
 | `v26_root_glob` | spec | `use crate::{*};` has no first segment; it expands to every registered product layer, so the root layer is reported against `domain`, `kernel`, `runtime` and `adapters` |
+| `v27_crate_alias` | spec | `use crate as k;` then `k::adapters::storage` in `domain/`: the alias is the crate root, so the reverse dependency is reported |
 
 ## Deltas from the oracle
 
 The port keeps the oracle's rules, message wording and finding order, and deliberately differs in
-eleven places. Each difference is pinned by a case, so reverting one breaks the corpus:
+twelve places. Each difference is pinned by a case, so reverting one breaks the corpus:
 
 1. **One-pass lexing.** The oracle removed line comments before string literals, so a `//` inside
    a string truncated the line. Code after such a string became invisible (`v11` used to pass
@@ -130,6 +131,14 @@ eleven places. Each difference is pinned by a case, so reverting one breaks the 
     the crate root yields every registered product layer (`v26`), a layer's own module yields that
     layer, and an inline `mod` under the crate root stays in the root layer. `crate::*` is still
     judged inside a macro; `self` / `super` token trees are not.
+12. **Root aliases.** `use crate as k;` — and `extern crate self as k;`, `use crate::{self as k}`,
+    `pub use crate as k;` — rename a path root. `k` is not a built-in root, so `k::adapters::…`
+    resolved to nothing and a legal spelling of the violation was cheaper than the plain one
+    (`v27`). Aliases now resolve like the root they name: a crate alias is the crate root (`k::*`
+    expands to every registered layer), a `self` / `super` alias is the module written at the
+    `use`. Scope is approximated per file — visible throughout the file, including sibling inline
+    `mod` blocks — which can only add a finding. A same-named mention after `::` stays a path
+    segment (`crate::k::adapters` is not `crate::adapters`).
 
 Two smaller consequences:
 
@@ -163,11 +172,12 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Ignore brace groups in a path root | `v24_brace_group` (exit 1 → 0) |
 | Treat `self` as an unrecognised root | `v25_self_path` (exit 1 → 0) |
 | Drop a bare root glob | `v26_root_glob` (exit 1 → 0) |
+| Stop collecting `use … as …` root aliases | `v27_crate_alias` (exit 1 → 0) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
 `super` chains, inline `mod` resolution, macro token trees, Unicode module names, brace-group
-expansion, `self` paths, root globs, the composition-root split, the inline-path scan and word
-boundaries.
+expansion, `self` paths, root globs, root aliases, the composition-root split, the inline-path
+scan and word boundaries.
 
 ## Why the tests need no Python
 

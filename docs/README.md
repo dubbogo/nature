@@ -8,6 +8,7 @@
 docs/
 ├── README.md        # 本索引
 ├── PROJECT_SPEC.md  # 项目规格：唯一需求事实源
+├── PHASE0_REPORT.md # Phase 0 交付报告（§18.4）
 ├── MATE_REUSE.md    # 外部实现（reference/mate）的移植结论与落点
 ├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
 └── rfcs/            # 重大设计提案（Request for Comments）
@@ -23,9 +24,10 @@ docs/
 
 1. [项目规格](PROJECT_SPEC.md) —— 目标、架构、状态机、锁、审批、账本、恢复语义、阶段计划。**改代码前必读。**
 2. [仓库协作规则](../AGENTS.md) —— 依赖方向、Phase 门禁、验收命令、提交与评审要求。
-3. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
-4. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
-5. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+3. [Phase 0 交付报告](PHASE0_REPORT.md) —— 已交付内容、接口、状态机与验收结果，以及尚未实现项。
+4. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
+5. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
+6. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
 
 ## 文档规则
 

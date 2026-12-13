@@ -18,7 +18,7 @@
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
 - 根目录：`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
-- `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
+- `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 已落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；`runtime/`、`adapters/` 随 Phase 1、3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。

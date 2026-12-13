@@ -294,6 +294,12 @@ Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查
 - **raw identifier 归一**：`crate::r#adapters` 与 `crate::adapters` 是同一依赖，
   `use r#serde_json::json;` 与 `use serde_json::json;` 也是同一外部 crate。判定前必须先剥离
   `r#` 前缀，否则这种合法写法会比普通写法更容易绕过门禁。
+- **crate 别名归一**：`use crate as k;`、`extern crate self as k;`、`use self as k;`、
+  `use super as k;` 以及分组形式 `use crate::{self as k}` 之后，`k::…` 与别名所指向路径是同一
+  依赖：指向 crate 根的别名按 crate 根解析（含 `k::*` 按所有已注册层展开），指向 `self` / `super`
+  的别名按**书写处**的模块路径解析。别名作用域按文件近似——同一文件（含其中各内联 `mod`）内
+  可见——只允许多报，不得漏报。出现在 `::` 之后的同名词是路径段而非别名根（`crate::k::adapters`
+  不因 `use crate as k;` 而变成 `crate::adapters`）。
 - **`self` 与根 glob**：`self::…` 按书写处的模块路径解析；`crate::*` / 自身 crate 名后的裸
   `*`（含 `{*}` 分组形式）表示导入 crate 根全部条目，按所有已注册产品层展开。`self::*` /
   `super::*` 先解析到当前 / 父模块：仍在该文件所属层内时只算该层，落到 crate 根时按所有
