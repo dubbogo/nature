@@ -1,0 +1,28 @@
+# nature 是应用型 workspace：当前只有一个成员 crate，后续阶段按需增加。
+# `reference/` 是外部实现只读快照，必须排除，否则 cargo 会把快照里的
+# Cargo.toml 当成游离 package 并报 workspace 归属错误（见 reference/README.md）。
+[workspace]
+resolver = "3"
+members = ["crates/nature-core"]
+exclude = ["reference"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/dubbogo/nature"
+
+# Phase 0 依赖范围（规格 §16）：只列本阶段真实使用的 crate。
+# agent-client-protocol / rmcp / reqwest / sqlx / axum / sha2 一律等到对应阶段再引入。
+[workspace.dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+tracing = "0.1"
+
+# 测试依赖
+serde_json = "1"
+tempfile = "3"

@@ -1,0 +1,31 @@
+[package]
+name = "nature-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "nature — Native Rust Personal Agent Runtime（Phase 0：骨架与核心契约）"
+publish = false
+
+[lib]
+name = "nature_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nature"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
