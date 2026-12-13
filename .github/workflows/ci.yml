@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       runner:
@@ -23,15 +25,15 @@ concurrency:
 env:
   RUST_TOOLCHAIN: 1.95.0
 
-# CI runs exactly the checks recorded in the "acceptance commands" section of AGENTS.md.
-# Before Phase 0 created Cargo.toml there was no compilable workspace, so a detect step skips
-# the build-related checks. Once the workspace exists this file needs no change: the checks
-# switch themselves on.
+# CI runs the acceptance commands recorded in the "acceptance commands" section of AGENTS.md.
+# Phase 0 is delivered, so a missing workspace, architecture gate, or required sqlx metadata
+# fails the job instead of silently skipping checks.
 
 jobs:
   rust:
     name: ${{ matrix.check }}
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -51,8 +53,8 @@ jobs:
           if [ -f Cargo.toml ] && ls crates/*/Cargo.toml >/dev/null 2>&1; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::workspace is not ready yet (Phase 0 delivers Cargo.toml and crates/nature-core); skipping cargo checks."
+            echo "::error::Cargo workspace is missing; Phase 0 is delivered and CI must not skip cargo checks."
+            exit 1
           fi
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
@@ -71,7 +73,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ matrix.check }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.check }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.check }}-cargo-
 
@@ -83,23 +85,31 @@ jobs:
 
       - name: Run clippy
         if: steps.detect.outputs.present == 'true' && matrix.check == 'clippy'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
         if: steps.detect.outputs.present == 'true' && matrix.check == 'test'
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
-      # Once Phase 4 introduces sqlx, this step verifies that .sqlx/ is committed and the code
-      # compiles offline.
-      - name: Run tests offline (sqlx metadata)
-        if: steps.detect.outputs.present == 'true' && matrix.check == 'test' && hashFiles('.sqlx/**') != ''
-        env:
-          SQLX_OFFLINE: "true"
-        run: cargo test --workspace
+      # Phase 4 introduces sqlx. Once a crate depends on it, a missing .sqlx/ directory is a
+      # hard failure: the offline build must not silently degrade to a skipped step.
+      - name: Verify sqlx offline metadata
+        if: steps.detect.outputs.present == 'true' && matrix.check == 'test'
+        run: |
+          if grep -R -q -E '^[[:space:]]*sqlx([[:space:]]*=|\.)' crates --include=Cargo.toml; then
+            if [ ! -d .sqlx ]; then
+              echo "::error::sqlx is used but .sqlx/ is missing; run cargo sqlx prepare and commit the metadata."
+              exit 1
+            fi
+            SQLX_OFFLINE=true cargo test --locked --workspace
+          else
+            echo "sqlx is not used yet; the offline metadata check is not applicable."
+          fi
 
   architecture:
     name: architecture
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -115,8 +125,8 @@ jobs:
 
       - name: Check architecture boundaries
         run: |
-          if [ -f tools/archcheck/Cargo.toml ]; then
-            cargo run --quiet -p nature-archcheck
-          else
-            echo "::notice::tools/archcheck does not exist yet; skipping the architecture check."
+          if [ ! -f tools/archcheck/Cargo.toml ]; then
+            echo "::error::tools/archcheck is missing; the architecture gate must not be skipped."
+            exit 1
           fi
+          cargo run --locked --quiet -p nature-archcheck

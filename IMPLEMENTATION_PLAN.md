@@ -17,8 +17,8 @@
 | 基础单元测试 | 完成 | `crates/nature-core/tests/`（5 个测试文件） |
 | 架构与实施文档 | 完成 | `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md` |
 
-验收：`cargo fmt --check` / `cargo clippy -D warnings` / `cargo test --workspace` /
-`cargo run --quiet -p nature-archcheck` 全部通过。
+验收：`cargo fmt --check` / `cargo clippy --locked -D warnings` /
+`cargo test --locked --workspace` / `cargo run --locked --quiet -p nature-archcheck` 全部通过。
 
 未实现（按规格 §18.5 明确排除）：ACP Adapter、MCP Server、SQLite Repository、Scheduler、
 ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。

@@ -271,7 +271,7 @@ nature/
 9. 所有长时间运行的异步流程必须传播 `CancellationToken`。
 
 Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查源码依赖边界
-（`cargo run --quiet -p nature-archcheck`）。不能只依赖开发者自觉遵守。
+（`cargo run --locked --quiet -p nature-archcheck`）。不能只依赖开发者自觉遵守。
 
 ### 3.3 数据目录配置
 
@@ -1673,7 +1673,7 @@ Phase 0 禁止引入：
 - 100 Task 锁竞争压力测试。
 - 迁移脚本在空库与已有库上均可重复执行，重复启动不报错。
 - 并发冲突方收到 `Conflict` 而不是透出的 `SQLITE_BUSY`（写事务走 `BEGIN IMMEDIATE`）。
-- 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test`，验证 `.sqlx/` 已完整提交。
+- 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test --locked --workspace`，验证 `.sqlx/` 已完整提交。
 
 ### 17.5 Failure Injection
 
@@ -1733,9 +1733,9 @@ Phase 0 禁止引入：
 
 ```
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --quiet -p nature-archcheck
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --quiet -p nature-archcheck
 ```
 
 全部命令必须真实执行并通过。

@@ -68,9 +68,9 @@ Phase 0（根目录执行，全部必须真实通过）：
 
 ```
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --quiet -p nature-archcheck
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --quiet -p nature-archcheck
 ```
 
 新增命令先确认在本地可复现，再写入本文件与 CI。
@@ -97,7 +97,7 @@ cargo run --quiet -p nature-archcheck
 
 ## 代码风格
 
-- `cargo fmt --all -- --check` 无差异；`cargo clippy --workspace --all-targets -- -D warnings` 无告警。
+- `cargo fmt --all -- --check` 无差异；`cargo clippy --locked --workspace --all-targets -- -D warnings` 无告警。
 - 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与
   `// SPDX-License-Identifier: Apache-2.0`（完整许可证正文见根 `LICENSE`，不要求逐文件复制）；
   从 mate 移植的文件保留原 OceanBase 版权头，并加 `derived from` 说明。

@@ -43,7 +43,7 @@ bootstrap/      config loading, composition root (the only wiring point)
   └─ contracts/ ports · models · events · permissions · errors
 ```
 
-Dependencies point inward only: `contracts/` depends on no infrastructure crate, `kernel/` and `domain/` do not depend on `runtime/` or `adapters/`, and SQLite appears only in `adapters/storage/`. This rule is enforced by `tools/archcheck` (delivered in Phase 0, `cargo run --quiet -p nature-archcheck`).
+Dependencies point inward only: `contracts/` depends on no infrastructure crate, `kernel/` and `domain/` do not depend on `runtime/` or `adapters/`, and SQLite appears only in `adapters/storage/`. This rule is enforced by `tools/archcheck` (delivered in Phase 0, `cargo run --locked --quiet -p nature-archcheck`).
 
 ## Roadmap
 
@@ -65,9 +65,9 @@ Run from the repository root (all of these pass in Phase 0):
 
 ```
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --quiet -p nature-archcheck
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --quiet -p nature-archcheck
 ```
 
 ## Documentation

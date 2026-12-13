@@ -3,8 +3,8 @@
 
 //! nature-core: core contracts and pure domain logic for the Agent execution lifecycle.
 //!
-//! Layering and dependency direction are enforced by `scripts/check_architecture.py`
-//! (spec §3.2):
+//! Layering and dependency direction are enforced by `tools/archcheck`
+//! (binary `nature-archcheck`, spec §3.2):
 //!
 //! - [`contracts`]: Ports and shared types; depends on no infrastructure crate;
 //! - [`domain`]: deterministic domain logic (Task state machine); depends on `contracts` only;

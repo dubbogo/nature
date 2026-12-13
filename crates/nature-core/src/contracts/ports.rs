@@ -11,8 +11,8 @@
 //! - no transaction handle may be passed in or returned; when "same transaction" semantics
 //!   are required, the adapter guarantees them inside its own implementation.
 //!
-//! `scripts/check_architecture.py` enforces the first two mechanically rather than relying on
-//! reviewer discipline.
+//! `nature-archcheck` enforces the first two mechanically rather than relying on reviewer
+//! discipline.
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;

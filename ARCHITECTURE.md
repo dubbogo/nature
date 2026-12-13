@@ -29,7 +29,7 @@ crates/nature-core/src/
 | `bootstrap` | 全部 | 唯一装配点 |
 | `main.rs` | `contracts`、`bootstrap` | 只加载配置并启动 |
 
-这些规则不是约定，而是由 `tools/archcheck`（`cargo run --quiet -p nature-archcheck`）校验。
+这些规则不是约定，而是由 `tools/archcheck`（`cargo run --locked --quiet -p nature-archcheck`）校验。
 脚本同时检查：
 
 - `contracts/` 中不出现 `sqlx` / `rusqlite` / `reqwest` / `rmcp` / `agent_client_protocol`、

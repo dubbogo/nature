@@ -43,7 +43,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
   └─ contracts/ ports · models · events · permissions · errors
 ```
 
-依赖方向单向内聚：`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖 `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这条规则由 `tools/archcheck` 强制（Phase 0 交付，`cargo run --quiet -p nature-archcheck`）。
+依赖方向单向内聚：`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖 `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这条规则由 `tools/archcheck` 强制（Phase 0 交付，`cargo run --locked --quiet -p nature-archcheck`）。
 
 ## 阶段路线
 
@@ -65,9 +65,9 @@ bootstrap/      配置加载、composition root（唯一装配点）
 
 ```
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --quiet -p nature-archcheck
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --quiet -p nature-archcheck
 ```
 
 ## 文档
