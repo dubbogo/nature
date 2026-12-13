@@ -34,6 +34,12 @@
 
 ### Changed
 
+- 架构门禁改为按产品 crate 判定范围：扫描 `crates/` 下每个声明了 `Cargo.toml` 的目录（不再
+  硬编码 `crates/nature-core`），新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate
+  目录直接失败；路径段中的 raw identifier 先归一再判定（`crate::r#adapters` 等同
+  `crate::adapters`）。语料扩到 21 组（新增 `v18_raw_identifier`、`v19_second_crate`）。
+- `AGENTS.md` 的语言自查命令补 `close ARGV if eof`：`perl` 的 `$.` 在多个文件间不归零，
+  缺这一步时第二个文件起报的是累积行号。
 - CI 的 sqlx 离线元数据检测现在也识别 `[dependencies.sqlx]` 表头声明；步骤内加入三种合法
   TOML 写法与注释行的回归断言，避免 Phase 4 漏提交 `.sqlx/` 时被静默跳过。
   `IMPLEMENTATION_PLAN.md` 与 `.gitattributes` 中的验收命令同步为规格 §18.3 的完整形式。

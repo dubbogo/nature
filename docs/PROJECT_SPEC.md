@@ -283,8 +283,15 @@ Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查
   `contracts`、`kernel`、`domain`、`runtime` 与自身。
 - **字面量不算依赖**：任何形式的字符串/字符字面量（含 `r##"…"##` 原始字符串）与嵌套块注释
   里的文本都不参与判定，既不得漏报代码，也不得把文档示例当违规。
+- **按产品 crate 判定范围**：`crates/` 下每个声明了 `Cargo.toml` 的目录都是一个产品 crate，
+  门禁逐个扫描其 `src/` 并对各自的 manifest 跑依赖清单检查；不得把扫描路径硬编码成
+  `crates/nature-core`。新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate 目录必须
+  直接失败。`tools/` 下是工具 crate，不属于产品，不参与扫描。
+- **raw identifier 归一**：`crate::r#adapters` 与 `crate::adapters` 是同一依赖，
+  `use r#serde_json::json;` 与 `use serde_json::json;` 也是同一外部 crate。判定前必须先剥离
+  `r#` 前缀，否则这种合法写法会比普通写法更容易绕过门禁。
 
-以上三条都必须在 `tools/archcheck/tests/` 中有对应用例；改坏任一条时该用例必须失败。
+以上各条都必须在 `tools/archcheck/tests/` 中有对应用例；改坏任一条时该用例必须失败。
 
 ### 3.3 数据目录配置
 
@@ -1497,8 +1504,9 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - 强类型 `AgentEvent`。
 - `TaskStatus` 和 `task_fsm.rs`。
 - `EffortRouter`。
-- `tools/archcheck`（`nature-archcheck` 二进制）：全量代码路径扫描下的分层依赖方向
-  （含内联路径与 `super` 链）、`bootstrap/` 装配点文件级限制、`contracts/` 纯度、存储驱动位置、
+- `tools/archcheck`（`nature-archcheck` 二进制）：对 `crates/` 下每个产品 crate 逐个检查——
+  全量代码路径扫描下的分层依赖方向（含内联路径、raw identifier 与 `super` 链）、
+  `bootstrap/` 装配点文件级限制、`contracts/` 纯度、存储驱动位置、
   Phase 0 依赖范围与 workspace `exclude` 检查，附录制语料与负控测试。
 - 基础单元测试。
 

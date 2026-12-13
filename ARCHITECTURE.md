@@ -32,7 +32,8 @@ crates/nature-core/src/
 这些规则不是约定，而是由 `tools/archcheck`（`cargo run --locked --quiet -p nature-archcheck`）校验。
 它读取的不是 `use` 语句，而是剥离注释与字面量之后的整份代码：表达式里的
 `crate::adapters::storage::SqliteRepo::new()`、`super::super::adapters` 与
-`use crate::adapters::storage;` 被同等对待（`super` 按文件所在模块路径解析）。
+`use crate::adapters::storage;` 被同等对待（`super` 按文件所在模块路径解析）；
+raw identifier 先归一再判定（`crate::r#adapters` 就是 `crate::adapters`）。
 脚本同时检查：
 
 - `contracts/` 中不出现 `sqlx` / `rusqlite` / `reqwest` / `rmcp` / `agent_client_protocol`、
@@ -41,7 +42,9 @@ crates/nature-core/src/
 - `contracts/` 只引用 §4.6 允许的外部 crate（`use` 与内联路径都检查）；
 - 存储驱动只出现在 `adapters/storage/`；
 - `bootstrap/` 中只有 `composition_root.rs` 可以依赖 `adapters/`；
-- `crates/nature-core/Cargo.toml` 的依赖落在规格 §16 的 Phase 0 允许清单内；
+- `crates/` 下**每个**产品 crate 的 `Cargo.toml` 都落在规格 §16 的 Phase 0 允许清单内；
+- 扫描范围按目录发现：`crates/` 下每个声明了 `Cargo.toml` 的目录都逐个扫描，不硬编码 crate 名；
+  缺 `src/` 的 crate 目录直接失败，不会退化成「扫描 0 个文件」；`tools/` 是工具 crate，不扫描；
 - 根 `Cargo.toml` 声明 `exclude = ["reference"]`（快照不参与编译）。
 
 **如何验证门禁本身有效**：在临时副本里注入一条违规，脚本必须 `exit 1`。只跑一次绿是不够的
