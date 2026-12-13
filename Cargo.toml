@@ -4,7 +4,7 @@
 # with a workspace membership error (see reference/README.md).
 [workspace]
 resolver = "3"
-members = ["crates/nature-core"]
+members = ["crates/nature-core", "tools/archcheck"]
 exclude = ["reference"]
 
 [workspace.package]
