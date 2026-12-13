@@ -52,7 +52,7 @@ Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
 
 - 不实现 ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate。
 - 不引入 `agent-client-protocol`、`rmcp`、`sqlx`、`axum`、`reqwest`、`sha2`。
-- `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；Phase 0 的完整允许清单见规格 §16。
+- `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 
 ## 架构门禁（固定门禁）
@@ -79,13 +79,21 @@ Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
 2. `contracts/` 的 Ports 纯度与外部 crate 白名单（规格 §4.6）；注释与字面量里的同名词不算，代码中以任何路径形式出现的都算。
 3. 存储驱动只出现在 `adapters/storage/`（规格 §11.1）。
 4. `bootstrap/` 中只有 `composition_root.rs` 可以引用 `adapters/`。
-5. 每个产品 crate 的直接依赖落在当前阶段的允许清单内（Phase 0 见规格 §16）。`tools/` 下的工具 crate 不受该清单限制，但不得被 `crates/` 引用。
+5. 每个产品 crate 的直接依赖落在**当前阶段**的允许清单内（规格 §15.2、§16）。`tools/` 下的工具 crate 不受该清单限制，但不得被 `crates/` 引用。
 
 **扩展契约（改门禁时必须同时做到）**
 
 - 每条新规则或行为变化都要有对应语料：新增或修改 `tools/archcheck/tests/fixtures/vNN_*/{tree,expected}`，同步 `FIXTURES.md` 的用例行与「把这项检查改坏时哪个用例会失败」的负控行，并让 `EXPECTED_CASES` 等于实际用例目录数。
 - 语料经公开入口 `run()` 逐字节比较 exit code / stdout / stderr，不测内部 helper；期望输出必须由真实二进制生成，不得手写猜测。
-- 进入新阶段、引入该阶段依赖时，必须在**同一个 PR** 内把门禁的依赖允许清单相位化，并同步规格 §16；否则 architecture job 会直接失败。
+- 进入新阶段、引入该阶段依赖时，必须在**同一个 PR** 内把允许清单相位化，并同步规格 §15.2/§16；否则 architecture job 会直接失败。
+
+**依赖允许清单的相位机制（不要另造一套）**
+
+- 唯一阶段事实来源是根 `Cargo.toml` 的 `[workspace.metadata.nature] phase`；`tools/archcheck` 的 `PHASE_SCOPES` 表按阶段给出**累积**的依赖与 dev-dependency 清单。
+- 缺键 = Phase 0（最严的那一行）：漏写或写回退只会让门禁更严，不会放行后续阶段的依赖。
+- 取值必须是 0～6 的整数，非整数或超出范围都以 `exit 1` 失败，并打印允许的取值集合。
+- 引入新依赖的动作固定为三处同 PR：根 `Cargo.toml` 的 `phase`、`PHASE_SCOPES` 的对应行、规格 §15.2「引入阶段」列/§16 交付物。
+- 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为。
 
 ## 技术约束
 

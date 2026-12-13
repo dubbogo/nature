@@ -149,21 +149,164 @@ const CONTRACTS_ALLOWED_EXTERNAL: &[&str] = &[
     "tracing",
 ];
 
-/// Direct and dev dependencies allowed in Phase 0 (spec §16).
-const PHASE0_ALLOWED_DEPS: &[&str] = &[
-    "tokio",
-    "tokio-util",
-    "async-trait",
-    "serde",
-    "serde_json",
-    "thiserror",
-    "anyhow",
-    "tracing",
-    "uuid",
+/// One phase of the delivery plan and the dependencies it makes available (spec §15.2, §16).
+///
+/// Rows are **cumulative**: phase `N` lists every dependency introduced in phases `<= N`, so a
+/// single lookup answers "may a product crate use this crate now?". Reading a row as "what phase
+/// `N` adds" would make every later phase restate the earlier ones and invite contradictions.
+struct PhaseScope {
+    phase: u32,
+    deps: &'static [&'static str],
+    dev_deps: &'static [&'static str],
+}
+
+/// The delivery plan's dependency allowlists, one row per phase (spec §16).
+///
+/// Adding a dependency means adding it to the phase that introduces it **and** bumping
+/// `[workspace.metadata.nature] phase` in the root manifest to that phase in the same PR. The
+/// phase number is not inferred from the table's last row: a repository that has not declared a
+/// phase is still at Phase 0, so nothing later can be used by accident.
+const PHASE_SCOPES: &[PhaseScope] = &[
+    PhaseScope {
+        phase: 0,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 1,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            // Phase 1 introduces the two engines (spec §15.2, RFC 0012).
+            "agent-client-protocol",
+            "reqwest",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 2,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            // Phase 2 introduces the MCP server (spec §15.2).
+            "rmcp",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 3,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rmcp",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 4,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rmcp",
+            // Phase 4 introduces SQLite and the content digest (spec §15.2).
+            "sqlx",
+            "sha2",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 5,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rmcp",
+            "sqlx",
+            "sha2",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 6,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rmcp",
+            "sqlx",
+            "sha2",
+            // Phase 6 introduces the HTTP entry point (spec §15.2).
+            "axum",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
 ];
 
-/// Dev dependencies allowed in Phase 0 (spec §16).
-const PHASE0_ALLOWED_DEV_DEPS: &[&str] = &["serde_json", "tempfile", "tokio", "async-trait"];
+/// Phase declared in `[workspace.metadata.nature] phase`, or Phase 0 when the key is absent.
+///
+/// Absence means Phase 0 rather than "the newest row": a missing declaration can only make the
+/// gate stricter, never more permissive, so an unfinished or reverted manifest fails closed.
+const DEFAULT_PHASE: u32 = 0;
 
 /// Path roots that are never external crates. The crate's own name is not listed here: it is
 /// derived from the manifest per crate, so a second product crate does not need a code change.
@@ -487,6 +630,19 @@ pub fn run(root: &Path) -> Outcome {
         };
     }
 
+    let root_manifest = root.join("Cargo.toml");
+    let phase = match declared_phase(&root_manifest) {
+        Ok(phase) => phase,
+        Err(message) => {
+            return Outcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: message,
+            };
+        }
+    };
+    let scope = phase_scope(phase).expect("declared_phase only returns defined phases");
+
     let mut report = Report::default();
 
     for product in &crates {
@@ -509,7 +665,7 @@ pub fn run(root: &Path) -> Outcome {
                 };
             }
         };
-        check_phase0_dependencies(&mut report, &manifest_rel, &deps, &dev);
+        check_phase_dependencies(&mut report, &manifest_rel, scope, &deps, &dev);
 
         let mut declared = DeclaredDependencies::default();
         for name in deps.iter().chain(dev.iter()) {
@@ -542,18 +698,18 @@ pub fn run(root: &Path) -> Outcome {
         }
     }
 
-    check_workspace_manifest(&mut report, &root.join("Cargo.toml"));
+    check_workspace_manifest(&mut report, &root_manifest);
 
-    render(&report)
+    render(&report, phase)
 }
 
-fn render(report: &Report) -> Outcome {
+fn render(report: &Report, phase: u32) -> Outcome {
     if report.violations.is_empty() {
         let mut stdout = String::new();
         let _ = writeln!(
             stdout,
             "architecture check passed: {} source files, {} layer dependency edges; \
-             contracts/ purity, Phase 0 dependency scope and workspace exclude all match the spec",
+             contracts/ purity, Phase {phase} dependency scope and workspace exclude all match the spec",
             report.files,
             report.edges.len()
         );
@@ -1599,23 +1755,77 @@ fn manifest_dependencies(
     Ok((table_keys("dependencies"), dev))
 }
 
-fn check_phase0_dependencies(
+/// Returns the allowlist for `phase`, or `None` when the delivery plan has no such phase.
+fn phase_scope(phase: u32) -> Option<&'static PhaseScope> {
+    PHASE_SCOPES.iter().find(|scope| scope.phase == phase)
+}
+
+/// Reads the phase the repository declares, defaulting to [`DEFAULT_PHASE`].
+///
+/// Only the phase key is judged here. A missing, unreadable or unparsable root manifest is left to
+/// [`check_workspace_manifest`], which already reports it, so the two checks never disagree about
+/// the same file or emit two messages for one defect.
+fn declared_phase(root_manifest: &Path) -> Result<u32, String> {
+    if !root_manifest.is_file() {
+        return Ok(DEFAULT_PHASE);
+    }
+    let Ok(text) = std::fs::read_to_string(root_manifest) else {
+        return Ok(DEFAULT_PHASE);
+    };
+    let Ok(value) = toml::from_str::<Value>(&text) else {
+        return Ok(DEFAULT_PHASE);
+    };
+
+    let Some(declared) = value
+        .get("workspace")
+        .and_then(|workspace| workspace.get("metadata"))
+        .and_then(|metadata| metadata.get("nature"))
+        .and_then(|nature| nature.get("phase"))
+    else {
+        return Ok(DEFAULT_PHASE);
+    };
+
+    let Some(raw) = declared.as_integer() else {
+        return Err(format!(
+            "workspace.metadata.nature.phase must be an integer, found {declared}\n"
+        ));
+    };
+    let Ok(phase) = u32::try_from(raw) else {
+        return Err(format!(
+            "workspace.metadata.nature.phase {raw} is not a phase of docs/PROJECT_SPEC.md §16\n"
+        ));
+    };
+    if phase_scope(phase).is_none() {
+        let defined: Vec<String> = PHASE_SCOPES.iter().map(|s| s.phase.to_string()).collect();
+        return Err(format!(
+            "workspace.metadata.nature.phase {phase} is not a phase of docs/PROJECT_SPEC.md §16; \
+             expected one of {}\n",
+            defined.join(", ")
+        ));
+    }
+    Ok(phase)
+}
+
+fn check_phase_dependencies(
     report: &mut Report,
     rel_path: &str,
+    scope: &PhaseScope,
     deps: &BTreeSet<String>,
     dev: &BTreeSet<String>,
 ) {
     for name in deps {
-        if !PHASE0_ALLOWED_DEPS.contains(&name.as_str()) {
+        if !scope.deps.contains(&name.as_str()) {
             report.fail(format!(
-                "{rel_path}: dependency `{name}` is outside the Phase 0 allowlist (§16)"
+                "{rel_path}: dependency `{name}` is outside the Phase {} allowlist (§16)",
+                scope.phase
             ));
         }
     }
     for name in dev {
-        if !PHASE0_ALLOWED_DEV_DEPS.contains(&name.as_str()) {
+        if !scope.dev_deps.contains(&name.as_str()) {
             report.fail(format!(
-                "{rel_path}: dev-dependency `{name}` is outside the Phase 0 allowlist (§16)"
+                "{rel_path}: dev-dependency `{name}` is outside the Phase {} allowlist (§16)",
+                scope.phase
             ));
         }
     }
