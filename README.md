@@ -6,16 +6,20 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0 尚未开始。** 仓库目前只有规格、文档与外部实现快照，没有任何 Rust 源码，也没有 `Cargo.toml`：
+**Phase 0 已交付**：骨架、核心契约、Task 状态机、EffortRouter 与架构检查脚本已落地；Phase 1 未开始。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
 | 项目规格（唯一需求事实源） | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 已定稿 |
+| 架构与强制规则 | [ARCHITECTURE.md](ARCHITECTURE.md) | 已定稿 |
+| 阶段拆解 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | 已定稿 |
 | 外部实现移植指南 | [docs/MATE_REUSE.md](docs/MATE_REUSE.md) | 已定稿 |
 | 快照迁入记录 | [docs/MIGRATION.md](docs/MIGRATION.md) | 已定稿 |
 | 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
+| 契约层与领域逻辑 | `crates/nature-core/src/` | Phase 0 已交付 |
+| 架构检查 | `scripts/check_architecture.py` | Phase 0 已交付 |
 | 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
-| `crates/nature-core`、`scripts/`、`tests/` | — | Phase 0 交付 |
+| Engine / 持久化 / 调度 | — | Phase 1～4 |
 
 ## 设计要点
 
@@ -55,7 +59,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 
 ## 验收命令
 
-Phase 0 落地 `Cargo.toml` 后在根目录执行：
+在根目录执行（Phase 0 已全部通过）：
 
 ```
 cargo fmt --all -- --check

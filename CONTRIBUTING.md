@@ -35,7 +35,7 @@
 `Cargo.toml` 落地后遵循以下约定：
 
 - `cargo fmt --all -- --check` 无差异；`cargo clippy --workspace --all-targets -- -D warnings` 无告警。
-- 新增文件带 Apache-2.0 头，落款 `Copyright (c) 2026 nature Authors.`；从 mate 移植的文件保留原 OceanBase 版权头，并注明 `derived from Mate pc-mate/src/<path>` 与改动摘要，同时在 `NOTICE` 登记。
+- 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与 `// SPDX-License-Identifier: Apache-2.0`（完整正文见 `LICENSE`）；从 mate 移植的文件保留原 OceanBase 版权头，并注明 `derived from Mate pc-mate/src/<path>` 与改动摘要，同时在 `NOTICE` 登记。
 - 公共 API 必须有文档注释；涉及审批、权限、凭据、恢复的分支必须注明强制点与失败语义。
 - 错误分类明确：领域错误用 `thiserror`，边界层用 `anyhow` 补充上下文；不用字符串匹配传递控制流。
 - 外部副作用必须遵循规格 §11.5 的持久化顺序：先提交 `Executing`，才能调用；结果未知进入 `Unknown`，不自动重放。

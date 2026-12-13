@@ -1,0 +1,89 @@
+# 实施计划
+
+按 [`docs/PROJECT_SPEC.md`](docs/PROJECT_SPEC.md) §16 的顺序推进：**前一阶段验收未通过，不得进入下一阶段**。
+每个阶段结束都要跑完 §18.3 的四条验收命令，并留下可复现的验证记录。
+
+## Phase 0 — 骨架与核心契约（已交付）
+
+| 交付物 | 状态 | 位置 |
+| --- | --- | --- |
+| Cargo Workspace | 完成 | `Cargo.toml`（`members = ["crates/nature-core"]`，`exclude = ["reference"]`） |
+| 工具链固定 | 完成 | `rust-toolchain.toml`（1.95.0 + `clippy` / `rustfmt`） |
+| Contracts 类型与 Trait | 完成 | `crates/nature-core/src/contracts/` |
+| 强类型 `AgentEvent` | 完成 | `contracts/events.rs`（内部标签序列化） |
+| `TaskStatus` + 状态机 | 完成 | `domain/task_fsm.rs` |
+| `EffortRouter` + 降级语义 | 完成 | `kernel/effort_router.rs`、`tests/mock_engine_set_effort.rs` |
+| 架构检查脚本 | 完成 | `scripts/check_architecture.py` |
+| 基础单元测试 | 完成 | `crates/nature-core/tests/`（5 个测试文件） |
+| 架构与实施文档 | 完成 | `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md` |
+
+验收：`cargo fmt --check` / `cargo clippy -D warnings` / `cargo test --workspace` /
+`python3 scripts/check_architecture.py` 全部通过。
+
+未实现（按规格 §18.5 明确排除）：ACP Adapter、MCP Server、SQLite Repository、Scheduler、
+ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
+
+## Phase 1 — 双引擎
+
+目标：ACP Engine（外部 Agent 进程）与 ModelProviderEngine（直接调模型）通过同一组 Ports 可用。
+
+- 引入 `agent-client-protocol` 与 `reqwest`（后者仅在确实需要时）。
+- `adapters/engines/registry.rs`：Engine 注册与按 id 查找；`router.rs`：任务类型 → Engine。
+- `adapters/engines/acp/`：子进程启动（`env_clear()` + 显式白名单）、协议握手、
+  两级终止（TERM → KILL）、整棵进程树回收、stderr 捕获。
+- `adapters/engines/llm/`：工具调用循环；仅在确认供应商支持时发送 `reasoning_effort`。
+- `bootstrap/composition_root.rs`：唯一装配点。
+- 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。
+
+验收重点：子进程秒退、握手超时、stderr 捕获、工具名归一化、不支持 `set_effort` 的模型降级。
+
+## Phase 2 — MCP 与 Scoped Token
+
+- 引入 `rmcp`。
+- `adapters/mcp/`：Server 生命周期与工具发现。
+- Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 结束立即撤销。
+- 权限强制点在**暴露**与**执行**两个阶段各有一道，且都以归一化工具名为准。
+
+验收重点：Token 过期、跨 Task/跨 Lane 调用被拒、终端态立即撤销、双重权限。
+
+## Phase 3 — 双 Lane 与调度
+
+- `runtime/chat_lane.rs`：只读默认、高风险工具在执行层拒绝、需要副作用时派发到 Task Lane。
+- `runtime/chat_pool.rs`：预热、复用、轮换、异常清理；同一 Session 同时只允许一个活动 Prompt。
+- `runtime/task_lane.rs`：Fast/Workspace/Heavy 三级队列（默认 4/2/1），FIFO + 冲突跳过 + 防饥饿。
+- `CancellationToken` 全链路传播（`tokio-util` 在此阶段引入）。
+
+验收重点：Chat 写操作拒绝、并发 Prompt 限制、取消传播、队列上限、防饥饿。
+
+## Phase 4 — 持久化与安全恢复（第一个 MVP 终点）
+
+- 引入 `sqlx 0.9`（`sqlite-bundled`）+ `sha2`；`adapters/storage/` 落地。
+- 表：`tasks`、`task_events`、`outbox`、`operations`、`approvals`、`resource_locks`、
+  `sandbox_tickets`、`idempotency_keys`。
+- 写事务一律 `BEGIN IMMEDIATE`；Task 状态 + `task_events` + `outbox` 同事务提交。
+- `runtime/resource_lock.rs`：资源键排序后批量获取、冲突整体回滚、同 Task 幂等续租。
+- `runtime/approval_gate.rs`：进入 `WaitingApproval` 释放锁；批准后重抢锁 + 校验 Worktree
+  `HEAD` + 原子消费 30 秒一次性票据；漂移则 `NeedsHumanCheck`。
+- `runtime/recovery.rs`：启动对账；`Executing` → `Unknown`，禁止自动重放。
+- 迁移用 `sqlx::migrate!`；提交 `.sqlx/` 以支持 `SQLX_OFFLINE=true` 构建。
+
+验收重点：§17.4 全部条目 + §17.5 的 8 个崩溃注入点。
+
+## Phase 5 — Context、Memory、Worktree
+
+- `kernel/context_budget.rs`：预算与裁剪；Context 组装不引入隐式全局状态。
+- Memory：本地 Markdown，显式写入；不做透明「记忆」黑箱。
+- Worktree：创建/校验/清理；快照比对；把 `HEAD` 漂移作为可检测事实而非假设。
+
+## Phase 6 — 服务化与 Sandbox
+
+- 引入 `axum`；HTTP 入口只做协议转换，业务仍在 runtime。
+- Sandbox：资源与文件系统边界；明确它不是多租户隔离。
+
+## 跨阶段约束
+
+- **依赖按阶段引入**：新增依赖必须在 `Cargo.toml` 与服务报告里说明用途，并同步更新
+  `scripts/check_architecture.py` 的允许清单（否则架构检查会拒绝）。
+- **规格优先**：实现与规格冲突时先改规格（同 PR），不得在代码里静默偏离。
+- **不伪造验证**：未运行的检查必须明说；脚本化夹具通过不代表真实 Engine / 宿主已验证。
+- **快照只读**：`reference/mate/` 只在移植时读取，不就地修改，也不参与编译与检查。

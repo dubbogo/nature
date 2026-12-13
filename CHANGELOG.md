@@ -6,6 +6,21 @@
 
 ### Added
 
+- **Phase 0 交付**：Cargo Workspace（`members = ["crates/nature-core"]`、`exclude = ["reference"]`）、
+  `crates/nature-core` 骨架与 `workspace/.gitkeep`。
+- 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、
+  `Lane` / `EffortTier` / `TaskStatus` / `TaskId` 等模型、权限契约、7 个分层错误，
+  以及 `AgentEnginePort` / `AgentSession` / `PermissionHandler` 三个 Ports。
+- `domain/task_fsm.rs`：按规格 §8.2 的 15 条合法迁移实现状态机，非法迁移返回
+  `TaskError::IllegalTransition` 且不改状态。
+- `kernel/effort_router.rs`：轨道 + 复杂度 + 显式指令 + 策略上限的路由，输出带原因的档位；
+  配套 Mock Engine 验证 `set_effort` 降级语义（不支持时返回 `Ok(())`、不中断会话）。
+- `bootstrap/config.rs`：数据目录解析（`NATURE_DATA_DIR` → `~/.nature/workspace`）与
+  `${data_dir}/nature.db` 路径；测试用 `TempDir`，不碰用户默认目录。
+- `scripts/check_architecture.py`：分层依赖方向、`contracts/` 纯度、存储驱动位置、
+  Phase 0 依赖范围与 workspace `exclude` 五项检查。
+- `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`。
+- 集成测试 5 个文件：`task_fsm`、`effort_router`、`mock_engine_set_effort`、`agent_event`、`config`。
 - 引入项目规格 [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：18 节中文规格，定义双引擎、双 Lane、Task 状态机、确定性资源锁、审批与安全恢复、SQLite 事件账本 / Outbox / Operations 副作用账本、崩溃对账与 Phase 0～6 交付计划。
 - 引入 [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（直接移植 / 改造移植 / 仅参考 / 不适用）与各 Phase 落点，含 rusqlite → sqlx 的逐 API 对照。
 - 引入 `reference/mate/`：OceanBase Mate 项目的只读源码快照（Apache-2.0，92 个文件 / 55 个 `.rs`），排除 `target/`、`.git/`、`.workbuddy/`，逐字节比对一致。规则见 `reference/README.md`。
@@ -28,4 +43,5 @@
 
 ### Notes
 
-- Phase 0 尚未开始：仓库当前不含任何 Rust 源码，`cargo` 检查在 CI 中被显式跳过。Phase 0 交付物与验收命令见规格 §18。
+- Phase 0 已交付，Phase 1 未开始：仓库当前没有 Engine、持久化与调度实现，`cargo` 检查只覆盖
+  契约层与领域逻辑。后续阶段计划见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)。
