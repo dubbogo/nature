@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "nature — a native Rust Personal Agent Runtime (Phase 0: skeleton and core contracts)"
 publish = false
+# The workspace also ships the `nature-archcheck` binary. Without this key `cargo run` at the
+# repository root would be ambiguous, so the runtime binary stays the default.
+default-run = "nature"
 
 [lib]
 name = "nature_core"
