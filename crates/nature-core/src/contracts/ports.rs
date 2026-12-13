@@ -17,7 +17,7 @@
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use super::errors::{AgentError, PermissionError};
+use super::errors::{AgentError, PermissionError, ToolError};
 use super::events::AgentEvent;
 use super::models::{EffortTier, Lane};
 use super::permissions::{PermissionDecision, PermissionRequest};
@@ -110,6 +110,44 @@ pub trait AgentEnginePort: Send + Sync {
     fn supports_dynamic_effort(&self) -> bool {
         false
     }
+}
+
+/// One tool call the model asked for, normalized before it reaches the executor.
+///
+/// Arguments stay a JSON **string**. `serde_json::Value` would put an unconstrained payload on a
+/// Port signature, which spec §4.6 forbids; the adapter that owns the tool parses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallRequest {
+    /// Provider-assigned call id, echoed back in the tool result message.
+    pub call_id: String,
+    /// Normalized tool name (see `kernel/tool_name.rs`).
+    pub normalized_name: String,
+    /// Raw arguments as the model produced them.
+    pub arguments_json: String,
+}
+
+/// Result of one tool call, in the shape the model expects back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallOutcome {
+    /// Whether the call succeeded.
+    pub ok: bool,
+    /// Output as JSON text, already serialized by the executor.
+    pub output_json: String,
+}
+
+/// Port that executes tool calls produced by an Engine.
+///
+/// Phase 1 has no tool chain yet (MCP arrives in Phase 2), so the only implementations live in
+/// tests. Keeping it a Port now is what makes the loop testable without a real tool stack, and it
+/// is the single place a Phase 2 permission check has to be inserted.
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    /// Executes one call.
+    ///
+    /// Returning `Err(ToolError::Failed)` or `InvalidArguments` does **not** abort the turn: the
+    /// caller feeds the failure back to the model as the tool result. Only
+    /// [`ToolError::Unavailable`] and a policy denial end the turn.
+    async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError>;
 }
 
 /// Permission handler port.

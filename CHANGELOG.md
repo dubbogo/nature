@@ -6,6 +6,32 @@
 
 ### Added
 
+- **Phase 1：ModelProviderEngine**（RFC 0012 §5）：
+  - 新增 `adapters/engines/llm/`：`POST {base_url}/chat/completions`，`stream: true`，按行解析 SSE
+    （`data:` 前缀、`[DONE]` 结束，跨 chunk 的半行不会提前解析）；`delta.content` → `TextDelta`，
+    配置了 `reasoning_field` 时该字段 → `ThoughtDelta`，未配置则完全不解析。
+  - 工具调用循环：每轮先查取消令牌，`tool_calls` 按 `index` 聚合碎片，执行后以 `role=tool`
+    回填再请求；`max_steps`（默认 8）用尽返回新增的 `AgentError::ToolLoopExceeded { steps }`——
+    超限是失败，不返回半成品结果。工具被拒或执行器缺失时结束该轮，不把拒绝当作重试机会。
+  - 新增 `ToolExecutor` Port 与 `ToolCallRequest` / `ToolCallOutcome` / `ToolError`：参数以 JSON
+    **字符串**承载，Port 签名上不出现无约束的 `Value`。Phase 1 的实现只在测试里（脚本化工具集），
+    生产装配随 Phase 2 的 MCP 接入。
+  - `reasoning_effort` 能力协商按 `(供应商, 模型族)` 白名单查表：`openai` 的 o 系列（`o` + 数字）
+    与 `gpt-5*` 支持，`openai-compatible` 仅在显式声明时支持；不支持时请求体里**完全不出现**该字段，
+    `set_effort` 仍返回 `Ok(())` 并记 debug 日志。
+  - `capability` / `config` / `stream` 三个子模块与 `ModelProviderEngine`、`LlmSession`：超时、
+    HTTP 错误（带供应商 `error.message`，上限 300 字符）、凭据只从环境变量名读取、从不记录。
+  - 引入 `reqwest`（`rustls-tls` / `json` / `stream`，无 OpenSSL）；`serde_json` 由 dev-dependency
+    提升为正式依赖。
+  - `bootstrap/config.rs`：新增 `LlmSettings`（纯值，不含适配器类型）与
+    `NATURE_LLM_BASE_URL` / `NATURE_LLM_MODEL` / `NATURE_LLM_API_KEY_ENV` / `NATURE_LLM_PROVIDER`；
+    端点与模型必须成对出现，缺一在加载期报错；未配置则注册表里没有 LLM Engine。
+  - `bootstrap/composition_root.rs`：配置了供应商时注册 `llm:openai` 或 `llm:openai-compatible`，
+    并在此完成 `LlmSettings` → `LlmEngineConfig` 的映射（`config.rs` 不许命名适配器，门禁已强制）。
+  - 测试：`tests/llm_tool_loop.rs`（工具轮次与回填、步数超限、拒绝即终止、无执行器、非法 wrapper 名、
+    HTTP 错误、静默供应商超时）、`tests/llm_effort.rs`（含/不含 `reasoning_effort` 的请求体与白名单）、
+    `tests/common/mod.rs`（本地回环的脚本化 SSE 端点，不依赖真实 API Key）。
+
 - **Phase 1：ACP Engine**（RFC 0012 §4）：
   - 新增 `adapters/engines/acp/`：子进程由本项目启动（`env_clear()` + 显式白名单），只放开
     `PATH` / `LANG` / `LC_ALL` / `TERM`，`HOME`、`XDG_*`、`TMPDIR` 全部重定向到

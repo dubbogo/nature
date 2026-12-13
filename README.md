@@ -9,9 +9,9 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 ## 当前状态
 
 **Phase 0 已交付，Phase 1 进行中**：骨架、核心契约、Task 状态机、EffortRouter 与架构门禁
-（`tools/archcheck`）已落地；Phase 1 的 Engine 注册表、路由器、唯一装配点与 ACP Engine 已落地，
-注册表登记 `acp:claude-code` 与 `acp:codex`；ModelProviderEngine 尚未接入，且 Phase 1 没有审批流，
-工具调用一律 fail-closed 拒绝。
+（`tools/archcheck`）已落地；Phase 1 的 Engine 注册表、路由器、唯一装配点、ACP Engine 与 ModelProviderEngine 已落地；
+注册表默认登记 `acp:claude-code` 与 `acp:codex`，配置了模型供应商时再登记 `llm:openai` /
+`llm:openai-compatible`。Phase 1 没有审批流，工具调用一律 fail-closed 拒绝。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 架构检查 | `tools/archcheck`（二进制 `nature-archcheck`） | Phase 0 已交付 |
 | 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
 | ACP Engine（Claude Code / Codex CLI） | `crates/nature-core/src/adapters/engines/acp/` | Phase 1 已交付 |
-| ModelProviderEngine | `crates/nature-core/src/adapters/engines/llm/` | Phase 1 进行中 |
+| ModelProviderEngine | `crates/nature-core/src/adapters/engines/llm/` | Phase 1 已交付（需配置供应商） |
 | 持久化 / 调度 | — | Phase 3～4 |
 
 ## 设计要点

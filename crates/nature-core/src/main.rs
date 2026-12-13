@@ -25,11 +25,11 @@ fn main() -> anyhow::Result<()> {
         engines = ?composition.engine_ids(),
         chat = %composition.routing().chat(),
         task = %composition.routing().task(),
-        "nature starting (Phase 1: registry, router and the ACP engine; no interactive lane yet)"
+        "nature starting (Phase 1: registry, router and the engine adapters; no interactive lane yet)"
     );
 
     println!(
-        "nature {VERSION} — Phase 1 registry/router/ACP; data_dir={}, engines={}, chat={}, task={}",
+        "nature {VERSION} — Phase 1 engines; data_dir={}, engines={}, chat={}, task={}",
         config.data_dir().display(),
         composition.engine_ids().len(),
         composition.routing().chat(),

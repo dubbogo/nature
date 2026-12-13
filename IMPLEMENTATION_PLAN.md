@@ -50,8 +50,13 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
   `preset.rs` 提供 `acp:claude-code` 与 `acp:codex`；`mod.rs` 承载握手、prompt 循环与权限请求。
   秒退的 agent 会在错误里带上 stderr 与退出状态，SDK 在闭包执行前失败时也一样。
 - `adapters/engines/llm/`：工具调用循环；仅在确认供应商支持时发送 `reasoning_effort`。
-- `bootstrap/composition_root.rs`：唯一装配点。**已交付**（登记 `acp:claude-code` 与 `acp:codex`；
-  LLM 落地时同样在此登记）；Phase 1 尚无审批流，权限处理器为 fail-closed 的 `DenyAllTools`。
+  **已交付**：`stream.rs` 做 SSE 解码与 `tool_calls` 碎片聚合，`capability.rs` 是
+  `reasoning_effort` 白名单表，`config.rs` 承载端点/模型/超时/步数，`mod.rs` 驱动「请求 → 执行工具 →
+  回填 → 再请求」的循环；`max_steps` 用尽报 `AgentError::ToolLoopExceeded`。`ToolExecutor` 的生产实现
+  随 Phase 2 的 MCP 接入，Phase 1 只有测试里的脚本化实现。
+- `bootstrap/composition_root.rs`：唯一装配点。**已交付**（登记 `acp:claude-code`、`acp:codex`，并在
+  配置了模型供应商时登记 `llm:openai` / `llm:openai-compatible`）；Phase 1 尚无审批流，权限处理器为
+  fail-closed 的 `DenyAllTools`。
 - 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。**已交付**。
 
 验收重点：子进程秒退、握手超时、stderr 捕获、工具名归一化、不支持 `set_effort` 的模型降级。

@@ -9,7 +9,7 @@
 
 use tempfile::TempDir;
 
-use nature_core::bootstrap::{Composition, Config, build};
+use nature_core::bootstrap::{Composition, Config, LlmSettings, build};
 use nature_core::contracts::models::{EngineKind, Lane};
 use nature_core::contracts::ports::SessionOptions;
 
@@ -86,5 +86,43 @@ async fn an_unregistered_engine_fails_with_its_id() {
     assert!(
         error.to_string().contains("llm:openai"),
         "the failure must name the engine that is missing: {error}"
+    );
+}
+
+#[test]
+fn a_configured_provider_is_registered_under_its_dialect() {
+    let dir = TempDir::new().expect("temporary directory");
+    let config = Config::new(dir.path()).with_llm(LlmSettings {
+        base_url: "https://api.example.invalid/v1".to_string(),
+        model: "gpt-4o".to_string(),
+        api_key_env: None,
+        provider: "openai".to_string(),
+    });
+
+    let ids = build(&config).engine_ids().to_vec();
+    assert!(
+        ids.contains(&"llm:openai"),
+        "a configured OpenAI endpoint must be reachable: {ids:?}"
+    );
+}
+
+#[test]
+fn a_compatible_provider_does_not_claim_to_be_openai() {
+    let dir = TempDir::new().expect("temporary directory");
+    let config = Config::new(dir.path()).with_llm(LlmSettings {
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "local-model".to_string(),
+        api_key_env: None,
+        provider: "openai-compatible".to_string(),
+    });
+
+    let ids = build(&config).engine_ids().to_vec();
+    assert!(
+        ids.contains(&"llm:openai-compatible"),
+        "a compatible endpoint must be addressable as itself: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"llm:openai"),
+        "a compatible endpoint must not answer to the OpenAI id: {ids:?}"
     );
 }
