@@ -8,9 +8,12 @@
 
 - **Phase 0 已交付；Phase 1 进行中**：`crates/nature-core` 已有契约层（`contracts/`）、
   Task 状态机（`domain/task_fsm.rs`）、EffortRouter（`kernel/effort_router.rs`）、引擎路由策略
-  （`kernel/routing.rs`）、Engine 注册表与路由器（`adapters/engines/`）、配置加载
+  （`kernel/routing.rs`）、工具名归一化（`kernel/tool_name.rs`）、fail-closed 权限策略
+  （`kernel/permission.rs`）、Engine 注册表与路由器（`adapters/engines/`）、ACP Engine
+  （`adapters/engines/acp/`，含 `preset` 里的 Claude Code / Codex CLI）、配置加载
   （`bootstrap/config.rs`）、唯一装配点（`bootstrap/composition_root.rs`）与架构门禁二进制。
-  ACP Engine、ModelProviderEngine 尚未落地，注册表因此为空；仍没有持久化与调度器。
+  注册表当前登记 `acp:claude-code` 与 `acp:codex`；ModelProviderEngine 尚未落地，也没有审批流，
+  因此任何工具调用都会被拒（fail-closed）；仍没有持久化与调度器。
 - 不要声称某个未落地的 Phase 1+ 模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段，
   §18 定义 Phase 0 的交付物与验收命令。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
@@ -21,7 +24,7 @@
 
 - 根目录：`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
 - `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
-- `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
+- `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/acp/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
 - `reference/mate/`：**外部实现只读快照**，规则见下。

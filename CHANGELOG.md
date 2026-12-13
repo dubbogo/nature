@@ -6,6 +6,30 @@
 
 ### Added
 
+- **Phase 1：ACP Engine**（RFC 0012 §4）：
+  - 新增 `adapters/engines/acp/`：子进程由本项目启动（`env_clear()` + 显式白名单），只放开
+    `PATH` / `LANG` / `LC_ALL` / `TERM`，`HOME`、`XDG_*`、`TMPDIR` 全部重定向到
+    `${data_dir}/agents/<name>/`；stdin/stdout 交给 SDK 的 `ByteStreams`，不用 SDK 的
+    `AcpAgent`——它只会 `envs(...)` 追加而不清空，且没有 `current_dir`，会把宿主环境与用户档案
+    带进本该隔离的 agent。
+  - `preset`：`acp:claude-code`（`npx -y @agentclientprotocol/claude-agent-acp`）与
+    `acp:codex`（`npx -y @agentclientprotocol/codex-acp`）。旧名
+    `@zed-industries/claude-code-acp` 已弃用，不再使用。
+  - 失败可诊断：子进程秒退时错误里带 stderr（上限 8 KiB，超限标注）与退出状态；握手/`session/new`
+    超时报 `AgentError::Timeout` 而不是挂起；SDK 在连接闭包执行前就失败时，由驱动任务补齐同样的
+    stderr + 退出状态，不退回通用的「连接已关闭」。
+  - 回收：stdin EOF → `SIGTERM` → `SIGKILL`，每级有时限，且针对整个进程组（`rustix`，避免 `unsafe`），
+    `close()` 后不留孙进程。
+  - 工具名先归一化再判权限（`mcp__server__tool` 展开、段内 `__` 拒绝），无法归一化的名字直接
+    `HardDeny`，不询问权限处理器；权限选项只按 `PermissionOptionKind` 选，不看 name/id。
+  - `kernel/tool_name.rs`（归一化规则）、`kernel/permission.rs`（`DenyAllTools`）：Phase 1 尚无审批流，
+    权限策略取 fail-closed——agent 能跑、首个工具调用被拒且原因写明缺少策略。
+  - `bootstrap/composition_root.rs`：登记上述两个 ACP Engine；登记只构造配置，不启动任何进程。
+  - 根 `Cargo.toml` 的 `[workspace.metadata.nature] phase` 由 `0` 改为 `1`（引入
+    `agent-client-protocol`）。
+  - 测试：`tests/acp_process.rs`（真子进程：秒退带 stderr/退出码、静默超时、环境隔离、相对 workdir
+    拒绝、health_check、缺失环境变量）、`tests/tool_name.rs`，以及 `process.rs` 的终止升级单测。
+
 - **Phase 1：Engine 注册表与路由器**（RFC 0012）：
   - `adapters/engines/registry.rs`：按 id 注册与查找，重复注册返回 `EngineError::DuplicateId`，
     形态不合 `<acp|llm>:<name>` 的 id 在注册时即被拒绝（`EngineError::InvalidId`）。
@@ -15,7 +39,8 @@
     不掩盖原始失败。
   - `kernel/routing.rs`：`EngineRouting`（每 Lane 的 Engine id）与 `FallbackPolicy`（每 Lane 的
     可选替代，`None` 即关闭）。
-  - `bootstrap/composition_root.rs`：唯一装配点；当前注册表为空，ACP/LLM 适配器落地时在此登记。
+  - `bootstrap/composition_root.rs`：唯一装配点；ACP 适配器落地后在此登记两个 ACP preset，
+    LLM 适配器落地时同样在此登记。
   - `contracts/`：新增 `EngineKind`、`EngineBinding`、`DomainEvent::EngineFallback`、
     `EngineError::{DuplicateId, InvalidId}`、`AgentError::Engine`。
   - 配置：`NATURE_ENGINE_CHAT` / `NATURE_ENGINE_TASK` / `NATURE_ENGINE_FALLBACK_CHAT` /
