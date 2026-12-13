@@ -1,0 +1,41 @@
+# nature 文档
+
+本目录是 nature 项目文档的唯一存放位置。仓库根目录只放项目级元数据（README、许可证、协作规则等）。
+
+## 目录结构
+
+```
+docs/
+├── README.md        # 本索引
+├── PROJECT_SPEC.md  # 项目规格：唯一需求事实源
+├── MATE_REUSE.md    # 外部实现（reference/mate）的移植结论与落点
+├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
+└── rfcs/            # 重大设计提案（Request for Comments）
+    ├── README.md        # RFC 流程与规则
+    └── 0000_example.md  # RFC 模板
+```
+
+## 阅读顺序
+
+1. [项目规格](PROJECT_SPEC.md) —— 目标、架构、状态机、锁、审批、账本、恢复语义、阶段计划。**改代码前必读。**
+2. [仓库协作规则](../AGENTS.md) —— 依赖方向、Phase 门禁、验收命令、提交与评审要求。
+3. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
+4. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
+5. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+
+## 文档规则
+
+- 规格是**需求**的权威来源；RFC 是**设计意图**的记录；源码是**已实现行为**的权威来源。三者不一致时按这个顺序判断。
+- 规格里的安全不变量（状态机、锁、审批票据、副作用账本、恢复规则）不得被文档或 RFC 静默改写；确需变更时，规格修订与实现改动放在同一个 PR 里。
+- 本仓库是公开仓库，文档必须对外部读者可读：不写客户或合作方名称，不链需内网鉴权的文档，引用一律用公开 issue / PR / RFC / 上游文档。
+- 代码示例必须与规格一致；规格章节编号变动时，同步更新 [MATE_REUSE.md](MATE_REUSE.md) 里的交叉引用。
+- 提交文档改动时同步更新本索引。
+
+## 关于 `reference/mate/`
+
+`reference/mate/` 是外部项目的只读快照，**不是** nature 的文档。它自带 `docs/`、`.github/`、`AGENTS.md` 等文件，那些都属于快照内容，描述的是另一个项目，不要照它们的结构或规则修改本仓库。
+
+需要查阅快照里的设计文档时，直接读 `reference/mate/docs/rfcs/`：
+
+- `0010_rust_agent_harness.md` —— 上游的 Harness 分层与边界取舍，可作为对照阅读。
+- `19-codex-app-server-adapter.md` —— 上游的 App Server 子进程适配层设计（进程组围栏、协议指纹预检），与 nature 的 ACP Engine 安全要求（规格 §5）相关。

@@ -1,0 +1,1767 @@
+# nature — Native Rust Personal Agent Runtime
+
+## 1. 项目目标
+
+`nature` 是一个 Rust 原生的 Personal Agent Runtime，负责 Agent 执行过程中的调度、权限、安全、资源管理、审批、状态持久化和崩溃恢复。
+
+项目参考：
+
+- Kith Ep02：https://www.cnblogs.com/smilexmr/p/23950562
+- Kith Ep03：https://www.cnblogs.com/smilexmr/p/23954514
+
+`nature` 不只是模型 SDK，也不是某一个 Coding Agent 的包装器。具体 Agent 能力通过可插拔 Engine 提供，Runtime 管理执行生命周期和安全边界。
+
+核心能力：
+
+- ACP Engine 与 ModelProviderEngine 双引擎。
+- Chat Lane 与 Task Lane 双执行轨道。
+- MCP 工具接入和统一权限拦截。
+- 确定性资源锁和原子批量获取。
+- Human-in-the-loop 审批与安全恢复。
+- SQLite 事件账本、Outbox 和副作用操作账本。
+- Task 生命周期管理、取消和崩溃恢复。
+- 后续扩展 Context、Memory、Worktree 和 Sandbox。
+
+设计原则：
+
+1. Rust Stable，采用 Rust 原生架构。
+2. Hexagonal Architecture，核心领域不依赖具体基础设施。
+3. ACP/MCP 优先使用官方 Rust SDK，不重复实现协议。
+4. 安全约束必须落实为接口、状态机、事务和测试。
+5. 外部副作用结果不确定时，禁止自动重放。
+6. Phase 0～4 构成第一个 MVP。
+7. Phase 0～6 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+
+## 2. 总体架构
+
+### 2.1 逻辑架构
+
+```
+                         User / Client
+                               |
+                      Chat Interface / API
+                               |
+                       +---------------+
+                       |   Chat Lane   |
+                       |               |
+                       | ChatSession   |
+                       | EffortRouter  |
+                       | Task Dispatch |
+                       +-------+-------+
+                               |
+                               v
+                       +---------------+
+                       |   Task Lane   |
+                       |               |
+                       | Task Scheduler|
+                       | Resource Locks|
+                       | Approval Gate |
+                       | Recovery      |
+                       +-------+-------+
+                               |
+                               v
+                       +---------------+
+                       | Agent Runtime |
+                       |               |
+                       | Engine Router |
+                       | Permission    |
+                       | Tool Registry |
+                       | Event Handling|
+                       +-------+-------+
+                               |
+                 +-------------+-------------+
+                 |                           |
+                 v                           v
+          +-------------+             +-------------+
+          |  ACP Engine |             |  LLM Engine |
+          |             |             |             |
+          | Codex       |             | OpenAI API  |
+          | Claude Code |             | Tool Loop   |
+          | Gemini CLI  |             |             |
+          +------+------+             +------+------+
+                 |                           |
+                 +-------------+-------------+
+                               |
+                         MCP Tool Layer
+                               |
+                 +-------------+-------------+
+                 |                           |
+                 v                           v
+          Internal Tools               External MCP
+                 |                           |
+                 +-------------+-------------+
+                               |
+                      Permission Interceptor
+                               |
+                 +-------------+-------------+
+                 |                           |
+                 v                           v
+           Resource Manager             Sandbox Port
+                 |                           |
+                 +-------------+-------------+
+                               |
+                         Persistence
+                               |
+             +-----------------+------------------+
+             |                 |                  |
+             v                 v                  v
+          SQLite            Event Ledger       Outbox
+```
+
+### 2.2 双引擎
+
+**ACP Engine**
+
+通过官方 `agent-client-protocol` Rust SDK 接入外部 Agent CLI，例如 Codex、Claude Code、Gemini CLI。
+
+负责：
+
+- ACP 子进程启动和生命周期管理。
+- ACP 握手、Session 创建和 Prompt 转发。
+- ACP 事件转换为统一 `AgentEvent`。
+- Tool Call 归一化和权限请求转换。
+- Cancellation、超时和进程退出处理。
+
+**ModelProviderEngine**
+
+通过 OpenAI-compatible API 接入模型服务。
+
+负责：
+
+- Model API 请求与流式响应。
+- Tool Calling Loop。
+- Tool Registry 查询。
+- Permission Handler 调用。
+- 最大循环次数、超时和 Cancellation。
+- 模型供应商特有参数适配。
+
+**RouterEngine**
+
+在 Session 创建时根据 Lane 选择 Engine：
+
+```
+[engine.routing]
+chat = "llm"
+task = "acp"
+```
+
+约束：
+
+- Engine 在 Session 创建时确定。
+- 已创建的 Session 不允许静默切换 Engine。
+- Engine 不可用时，是否允许 fallback 必须由显式配置决定。
+- fallback 必须产生可观察事件和日志。
+
+### 2.3 EffortRouter
+
+`EffortRouter` 是本地规则路由器，根据任务类型、用户指令和运行策略选择推理档位：
+
+```
+pub enum EffortTier {
+    Low,
+    Medium,
+    High,
+}
+```
+
+`AgentSession::set_effort()` 是统一接口，但底层 Engine 不一定支持动态修改推理档位。
+
+行为约定：
+
+- Engine 支持动态修改时，执行对应适配逻辑。
+- Engine 不支持时，返回 `Ok(())`，忽略本次设置，并通过 `tracing::debug!` 记录 Engine、Session 和 EffortTier。
+- 不得因为底层不支持 `set_effort` 而中断会话。
+- ModelProviderEngine 只有在明确确认模型供应商支持时，才发送 `reasoning_effort` 等参数。
+- 不支持的模型参数不得盲目传递。
+- `Ok(())` 表示 Runtime 接受了设置请求，不代表底层模型一定执行了对应推理档位。
+
+## 3. 工程结构与数据隔离
+
+### 3.1 Cargo Workspace
+
+```
+nature/
+├── Cargo.toml
+├── Cargo.lock
+├── rust-toolchain.toml
+├── .gitignore
+├── .gitattributes       # 统一 LF；reference/ 标记为非文本以保持快照逐字节保真
+├── AGENTS.md
+├── ARCHITECTURE.md
+├── IMPLEMENTATION_PLAN.md
+│
+├── docs/
+│   ├── PROJECT_SPEC.md
+│   ├── MATE_REUSE.md
+│   └── MIGRATION.md
+│
+├── reference/
+│   └── mate/            # 外部实现只读快照，不参与编译
+│
+├── crates/
+│   └── nature-core/
+│       ├── Cargo.toml
+│       └── src/
+│           ├── main.rs
+│           ├── lib.rs
+│           ├── contracts/
+│           │   ├── mod.rs
+│           │   ├── ports.rs
+│           │   ├── models.rs
+│           │   ├── events.rs
+│           │   ├── permissions.rs
+│           │   └── errors.rs
+│           ├── kernel/
+│           │   ├── mod.rs
+│           │   ├── effort_router.rs
+│           │   ├── context_budget.rs
+│           │   ├── tool_registry.rs
+│           │   └── event_bus.rs
+│           ├── domain/
+│           │   ├── mod.rs
+│           │   ├── task_fsm.rs
+│           │   └── policy.rs
+│           ├── runtime/
+│           │   ├── mod.rs
+│           │   ├── chat_lane.rs
+│           │   ├── chat_pool.rs
+│           │   ├── task_lane.rs
+│           │   ├── resource_lock.rs
+│           │   ├── approval_gate.rs
+│           │   └── recovery.rs
+│           ├── adapters/
+│           │   ├── mod.rs
+│           │   ├── engines/
+│           │   │   ├── registry.rs
+│           │   │   ├── router.rs
+│           │   │   ├── acp/
+│           │   │   └── llm/
+│           │   ├── mcp/
+│           │   ├── storage/
+│           │   ├── sandbox/
+│           │   └── channels/
+│           └── bootstrap/
+│               ├── mod.rs
+│               ├── config.rs
+│               └── composition_root.rs
+│
+├── scripts/
+│   └── check_architecture.py
+│
+├── tests/
+│
+└── workspace/
+    └── .gitkeep
+```
+
+目录结构按阶段逐步实现。尚未进入的阶段不要求提前创建全部实现文件。
+
+### 3.2 架构依赖规则
+
+必须遵守以下依赖方向：
+
+1. `contracts/` 不得依赖具体基础设施 Crate。
+2. `kernel/` 和 `domain/` 不得依赖 `runtime/` 或 `adapters/`。
+3. `runtime/` 只能依赖 `contracts/`、`kernel/` 和 `domain/`。
+4. `adapters/` 实现 `contracts/` 定义的 Ports。
+5. SQLite 访问只能出现在 `adapters/storage/`。
+6. `bootstrap/composition_root.rs` 是唯一允许进行具体 Adapter 装配的地方。
+7. `main.rs` 只负责配置加载和启动，不承载业务逻辑。
+8. 禁止绕过 Permission Handler 直接调用高风险工具。
+9. 所有长时间运行的异步流程必须传播 `CancellationToken`。
+
+Phase 0 使用 `scripts/check_architecture.py` 检查源码依赖边界。不能只依赖开发者自觉遵守。
+
+### 3.3 数据目录配置
+
+必须严格区分程序目录和运行数据目录。
+
+运行数据统一通过 `data_dir` 配置：
+
+```
+[storage]
+data_dir = "~/.nature/workspace"
+```
+
+约定：
+
+- 默认数据目录为 `~/.nature/workspace`。
+- 支持通过配置文件或命令行参数显式指定。
+- `nature/workspace/` 仅作为本地开发占位目录，不是生产环境默认数据目录。
+- `.gitignore` 排除本地运行数据。
+- SQLite 数据库路径为 `${data_dir}/nature.db`。
+- Memory、Artifacts、Worktree 均位于配置的数据目录下。
+- 程序源码回滚或清理不得删除用户长期数据。
+
+测试隔离：
+
+- 所有涉及 SQLite、Worktree、Artifacts 的测试必须使用 `tempfile::TempDir`。
+- 不允许测试默认读写用户的 `~/.nature/workspace`。
+- 测试完成后由临时目录自动清理。
+- 测试不得依赖开发机器上已经存在的 Git 仓库、数据库或 Agent CLI 状态。
+
+## 4. 核心 Contracts
+
+### 4.1 AgentEvent
+
+`AgentEvent` 必须使用强类型枚举。禁止使用 `kind: String + payload: serde_json::Value` 作为核心事件契约。
+
+定义：
+
+```
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum AgentEvent {
+    TextDelta {
+        text: String,
+    },
+    ThoughtDelta {
+        text: String,
+    },
+    ToolStarted {
+        call_id: String,
+        normalized_name: String,
+    },
+    ToolCompleted {
+        call_id: String,
+        ok: bool,
+    },
+    Completed,
+    Failed {
+        message: String,
+    },
+}
+```
+
+要求：
+
+- 事件类型在编译期确定。
+- Adapter 负责将 ACP 或 Model API 的原始事件转换为统一事件。
+- 不允许将事件类型退化为自由字符串。
+- 附加字段按具体事件定义，不使用无约束的 `Value` 作为核心契约。
+- 持久化格式演进必须考虑兼容性。
+
+`AgentEvent` 表示 Agent Session 执行事件；`DomainEvent` 表示 Task、Approval、Operation 等领域状态变化。两者不能混用。
+
+### 4.2 基础模型
+
+```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Chat,
+    Task,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortTier {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Created,
+    Queued,
+    Running,
+    WaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+    NeedsHumanCheck,
+}
+```
+
+### 4.3 Session 与 Engine Ports
+
+```
+#[async_trait]
+pub trait AgentSession: Send + Sync {
+    fn session_id(&self) -> &str;
+
+    async fn prompt(
+        &self,
+        input: String,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<String, AgentError>;
+
+    async fn set_effort(
+        &self,
+        tier: EffortTier,
+    ) -> Result<(), AgentError>;
+
+    async fn cancel(&self) -> Result<(), AgentError>;
+
+    async fn close(&self) -> Result<(), AgentError>;
+}
+
+#[async_trait]
+pub trait AgentEnginePort: Send + Sync {
+    fn id(&self) -> &'static str;
+
+    async fn create_session(
+        &self,
+        options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError>;
+
+    async fn health_check(&self) -> Result<(), AgentError>;
+}
+```
+
+具体接口可根据官方 SDK 的实际 API 调整，但不得改变上述架构职责和行为契约。
+
+### 4.4 Permission Contracts
+
+```
+pub enum PermissionDecision {
+    AllowOnce,
+    Deny { reason: String },
+}
+
+pub enum PermissionLevel {
+    AutoAllow,
+    HardDeny,
+    AskHuman,
+}
+```
+
+`PermissionRequest` 至少包含：
+
+- session_id
+- task_id（Chat Lane 可以为空）
+- lane
+- normalized_tool_name
+- raw_input
+- workdir
+- 所属 MCP Server（如适用）
+
+权限判定必须使用归一化后的工具名称，不能使用未经验证的原始名称。
+
+### 4.5 错误模型
+
+定义分层错误：
+
+- `AgentError`
+- `EngineError`
+- `PermissionError`
+- `TaskError`
+- `StorageError`
+- `LockError`
+- `ApprovalError`
+
+核心 Contracts 不应直接暴露 SQLx（`sqlx::Error`、`SqlitePool`、`Transaction`）、Reqwest、RMCP 或 ACP SDK 的具体类型。Adapter 将底层错误映射为领域错误，并保留必要上下文。
+
+### 4.6 Ports 签名约束
+
+`contracts/` 中 trait 的参数与返回值只允许出现：
+
+- 基础类型：`String`、`u64`、`i64`、`bool`、`Option`、`Vec`、`BTreeMap`；
+- 领域枚举与 newtype：`TaskId`、`SessionId`、`OperationId`、`LaneKind`、`TaskState` 等；
+- §4.5 定义的领域错误，以及 `Result<T, E>`。
+
+禁止出现下列具体基础设施类型：
+
+```
+sqlx::Pool          sqlx::SqlitePool    sqlx::Transaction
+sqlx::Row           sqlx::Error         rusqlite::Connection
+reqwest::*          rmcp::*             agent_client_protocol::*
+```
+
+理由：Ports 是核心与基础设施之间唯一的边界。签名一旦出现具体驱动类型，换驱动（例如把
+`sqlx` 换回 `rusqlite`，或改为只在测试里用内存实现）就要动核心代码，§3.2 第 1 条也就形同虚设。
+
+事务边界同样不得外泄：
+
+- Ports 不得返回或在参数中传入事务句柄。
+- 需要「同一事务」语义时，用端口方法自身的原子语义表达，例如
+  `acquire_batch` 必须在实现内部使用单个 `BEGIN IMMEDIATE` 完成，而不是把 `Transaction` 交给调用方。
+- 需要调用方组合多个写操作时，由 Adapter 提供一个语义明确的高层方法（如
+  `commit_transition`），而不是暴露底层句柄。
+
+`scripts/check_architecture.py` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
+`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径。
+Phase 0 落地 `contracts/ports.rs` 时即适用。
+
+## 5. ACP Engine 安全要求
+
+使用官方 `agent-client-protocol` Rust SDK。
+
+必须实现：
+
+1. 子进程启动和生命周期管理。
+2. `env_clear()` 清空继承环境。
+3. 只注入显式白名单环境变量。
+4. 为不同 Agent 配置隔离的 HOME/profile。
+5. 握手必须有超时。
+6. 握手期间同时监控子进程是否提前退出。
+7. 子进程提前退出时收集并返回 stderr。
+8. 正确传播 Cancellation。
+9. Session 关闭时清理子进程及相关资源。
+
+### 5.1 MCP Tool Name 归一化
+
+ACP 可能通过包装工具暴露 MCP 工具，例如：
+
+```
+call_mcp_tool
+```
+
+权限系统不能直接将 `call_mcp_tool` 当作实际工具名。
+
+必须从 ACP 对应的结构化参数中解析：
+
+- ServerName
+- ToolName
+
+然后归一化：
+
+```
+mcp__<server>__<tool>
+```
+
+ServerName 和 ToolName 分别通过以下规则校验：
+
+```
+^[a-zA-Z0-9._-]+$
+```
+
+任何一段不合法：
+
+- 不得执行工具。
+- 直接 HardDeny。
+- 记录安全审计日志。
+- 不允许回退到原始工具名继续执行。
+
+禁止通过字符串拼接或未经校验的原始参数绕过权限判断。
+
+## 6. MCP Server 与 Scoped Token
+
+使用官方 Rust MCP SDK `rmcp`。
+
+### 6.1 传输与监听
+
+Phase 2 首先实现本地 MCP Server：
+
+- 默认监听 `127.0.0.1`。
+- 端口支持随机分配或显式配置。
+- 不默认监听 `0.0.0.0`。
+- 传输方式由 Adapter 封装，优先使用 SDK 已支持的成熟传输实现。
+- 不自行实现 MCP 协议帧和 JSON-RPC 解析。
+
+### 6.2 Token 生命周期与跨 Task 隔离
+
+每个 Task 签发独立 Bearer Token。
+
+服务端维护：
+
+```
+struct ScopedToken {
+    task_id: TaskId,
+    allowed_scopes: HashSet<String>,
+    expires_at: DateTime<Utc>,
+}
+```
+
+运行时维护：
+
+```
+token -> ScopedToken
+```
+
+要求：
+
+1. Token 使用密码学安全随机数生成。
+2. Token 不得使用 Task ID 或可预测字符串生成。
+3. 日志不得输出完整 Token。
+4. 每个 Task 的 Token 独立。
+5. Chat Token 与 Task Token 隔离。
+6. Task Token 绑定唯一 `task_id` 和明确的 `allowed_scopes`。
+7. Token 必须有过期时间。
+8. Task 进入 `Completed`、`Failed`、`Cancelled` 或 `NeedsHumanCheck` 时立即吊销 Token。
+9. 任务取消、恢复失败或被人工接管时，也必须撤销 Token。
+10. 任务恢复后签发新 Token，不复用已撤销 Token。
+
+### 6.3 每次工具调用的服务端校验
+
+MCP Server 必须在工具执行前校验：
+
+1. Bearer Token 是否存在。
+2. Token 是否过期。
+3. Token 绑定的 Task 是否与当前调用上下文一致。
+4. Task 是否仍允许执行。
+5. 当前工具是否属于 `allowed_scopes`。
+6. 当前工具的 `lane_scope` 是否与调用 Lane 匹配。
+7. Permission Handler 是否允许本次操作。
+
+Token 归属和 `lane_scope` 必须双重匹配。不能仅凭客户端传入的 Task ID 或工具参数建立身份。
+
+Token 认证失败时直接拒绝，不得降级为匿名访问。
+
+### 6.4 工具权限
+
+`InternalToolSpec` 是工具定义的单一事实源，至少包含：
+
+- name
+- description
+- lane_scope
+- permission_level
+- side_effect
+- required_scopes
+
+工具暴露阶段和实际执行阶段都必须进行权限检查，防止只在工具列表过滤时检查一次。
+
+## 7. Chat Lane 与 Task Lane
+
+### 7.1 Chat Lane
+
+职责：
+
+- 日常对话。
+- 低风险只读工具调用。
+- 预热 Session 管理。
+- EffortRouter。
+- 上下文管理。
+- 将需要副作用的任务派发到 Task Lane。
+
+约束：
+
+- 默认工作区为 L0 只读。
+- 不允许直接修改工作区。
+- 不允许直接执行高风险命令。
+- 高风险工具不仅要隐藏，还必须在执行层拒绝。
+- Chat Lane 不持有 Task 资源锁。
+- Chat Token 不得调用 Task 专属工具。
+
+### 7.2 ChatSessionPool
+
+负责：
+
+- 预热 Session。
+- Session 复用。
+- Session 轮换。
+- 异常 Session 清理。
+- Cancellation 传播。
+
+同一个 ACP Session 不允许无约束地并发执行多个 Prompt。默认一个 Session 同一时刻只允许一个活动 Prompt。
+
+### 7.3 Task Lane
+
+负责：
+
+- 后台任务执行。
+- 资源锁管理。
+- 审批。
+- 任务状态持久化。
+- 取消与恢复。
+
+队列分为三个等级：
+
+| Queue     | 默认并发 | 用途           |
+| --------- | -------- | -------------- |
+| Fast      | 4        | 轻量任务       |
+| Workspace | 2        | 工作区读写任务 |
+| Heavy     | 1        | 重型任务       |
+
+并发数必须可配置。
+
+调度策略：
+
+- 同一队列内 FIFO。
+- 资源锁冲突时允许跳过阻塞任务，调度其他不冲突任务。
+- 必须有防饥饿策略。
+- 锁获取必须原子完成。
+- 任务取消必须传播到 Engine、Tool Call 和子进程。
+- Task 进入终态后释放所有资源。
+
+## 8. Task State Machine
+
+### 8.1 状态定义
+
+```
+Created
+   |
+   v
+Queued
+   |
+   v
+Running
+   |
+   +-------> WaitingApproval
+   |                |
+   |                +-------> Running
+   |                |
+   |                +-------> Queued
+   |                |
+   |                +-------> NeedsHumanCheck
+   |
+   +-------> Completed
+   |
+   +-------> Failed
+   |
+   +-------> Cancelled
+   |
+   +-------> NeedsHumanCheck
+
+NeedsHumanCheck
+   |
+   +-------> Queued  (人工确认并完成重新规划/恢复校验)
+   |
+   +-------> Cancelled (人工决定取消)
+```
+
+### 8.2 状态转换规则
+
+| 当前状态                               | 目标状态        | 条件                                 |
+| -------------------------------------- | --------------- | ------------------------------------ |
+| Created                                | Queued          | Task 入队                            |
+| Queued                                 | Running         | 调度器成功获取资源                   |
+| Running                                | WaitingApproval | 需要人工审批                         |
+| WaitingApproval                        | Running         | 审批通过、锁获取成功、工作区校验通过 |
+| WaitingApproval                        | Queued          | 审批通过，但锁等待超时               |
+| WaitingApproval                        | NeedsHumanCheck | 工作区漂移或恢复条件不满足           |
+| Running                                | Completed       | 执行成功                             |
+| Running                                | Failed          | 执行失败                             |
+| Created/Queued/Running/WaitingApproval | Cancelled       | 用户取消且取消流程完成               |
+| Running/WaitingApproval                | NeedsHumanCheck | 无法安全自动恢复或需要人工判断                     |
+| NeedsHumanCheck                        | Queued          | 人工决定恢复，且重新校验通过         |
+| NeedsHumanCheck                        | Cancelled       | 人工决定取消                         |
+
+所有非法状态转换必须由 `domain/task_fsm.rs` 拒绝。
+
+`NeedsHumanCheck` 表示运行时无法证明可以安全自动继续，属于**等待人工介入的挂起检查态**，不是 Task 终态。Scheduler 不得自动重新入队；只有人工作出显式决策，并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。人工也可以显式决定取消并转入 `Cancelled`。
+
+### 8.3 终态、人工挂起态与资源清理
+
+以下状态为 Task 终态：
+
+- Completed
+- Failed
+- Cancelled
+
+`NeedsHumanCheck` 不是终态，而是停止自动执行并等待人工决策的挂起态。Task 进入该状态时：
+
+- 立即撤销 Task Token。
+- 释放所有资源锁。
+- 停止继续发起副作用操作。
+- 持久化挂起原因、相关 Operation/Approval 上下文及人工处理所需信息。
+- 等待人工明确决定重新规划/恢复或取消。
+- 人工决定恢复时，必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
+
+## 9. ResourceLockManager
+
+### 9.1 锁模型
+
+SQLite 表：
+
+```
+CREATE TABLE resource_locks (
+    resource_key TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+```
+
+资源锁使用租约机制：
+
+- TTL。
+- 续期。
+- 主动释放。
+- `release_all(task_id)`。
+- 过期锁清理。
+
+### 9.2 确定性排序
+
+输入资源键必须：
+
+1. Trim。
+2. 去重。
+3. 按 UTF-8 字节序排序。
+
+禁止依赖系统 Locale 排序。
+
+### 9.3 原子批量获取
+
+`LockRepository::acquire_batch` 必须在单个 `BEGIN IMMEDIATE` 事务内完成：
+
+1. 清理过期锁。
+2. 检查所有目标资源键。
+3. 任意资源已被其他 Task 持有时，整体返回冲突，不得留下部分锁。
+4. 全部可用时，一次性插入所有锁。
+5. 对同一 Task 重复获取时，定义幂等语义。
+6. 对已有锁的续期或重新获取，必须验证锁所有权。
+
+SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、busy_timeout 和事务竞争。
+
+锁表结构（过期锁靠同一事务内先删，而不是靠唯一索引表达「未过期」）：
+
+```sql
+CREATE TABLE resource_locks (
+    resource_key TEXT PRIMARY KEY,
+    task_id      TEXT NOT NULL,
+    acquired_at  INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+
+CREATE INDEX idx_resource_locks_task ON resource_locks(task_id);
+CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
+```
+
+`acquire_batch` 实现骨架：
+
+```rust
+// 写路径必须 IMMEDIATE：DEFERRED 会先以读者身份进入，检查后再升级写锁，
+// 并发下直接 SQLITE_BUSY 且 busy_timeout 无法等待。
+let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+// 1. 清理过期锁（同一事务内，避免与检查之间产生窗口）。
+sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+// 2. 查出已存在的持有者（已持有键不算冲突）。
+let rows = sqlx::query_as::<_, (String, String)>(
+    "SELECT resource_key, task_id FROM resource_locks WHERE resource_key IN (SELECT value FROM json_each(?))",
+)
+.bind(serde_json::to_string(&keys)?)
+.fetch_all(&mut *tx)
+.await?;
+
+// 3. 任一目标键被其他 task_id 占用 → 整体回滚，不留部分锁、也不刷新已有键租约。
+if rows.iter().any(|(_, owner)| owner != task_id) {
+    tx.rollback().await?;
+    return Err(LockError::Conflict { /* 带上被占用的键 */ });
+}
+
+// 4. 全部可用：新增键归属当前 Task，已有键只刷新租约（幂等）。
+for key in keys {
+    sqlx::query(
+        "INSERT INTO resource_locks (resource_key, task_id, acquired_at, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(resource_key) DO UPDATE SET expires_at = excluded.expires_at
+         WHERE resource_locks.task_id = excluded.task_id",
+    )
+    .bind(key.as_str())
+    .bind(task_id.as_str())
+    .bind(now)
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await?;
+}
+
+tx.commit().await?;
+```
+
+要点：
+
+- 第 4 步的 `ON CONFLICT ... WHERE resource_locks.task_id = excluded.task_id` 是关键：
+  所有权不匹配时不更新任何行，而第 3 步已经拦下了这种情况；即使判断有遗漏，
+  这里也不会静默抢走别人的锁。
+- 释放锁与续期必须带 `AND task_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
+- 不要在 `SELECT` 之后依赖 `busy_timeout` 兜住写锁升级；`IMMEDIATE` 才是正确做法。
+
+### 9.4 租约续期
+
+- 任务执行期间定期续期。
+- 续期必须验证 Task 对锁的所有权。
+- 续期失败后，Task 不得继续发起新的副作用操作。
+- 必须取消或停止当前可安全停止的执行流程。
+- 不得仅依靠 TTL 过期后自动恢复任务。
+
+## 10. ApprovalGate：审批、释锁与恢复
+
+### 10.1 AskHuman 流程
+
+触发 `AskHuman` 时：
+
+1. 在一个数据库事务中：
+   - 更新 Task 为 `WaitingApproval`。
+   - 插入 Approval 记录。
+   - 插入对应 `task_events`。
+   - 插入 Outbox 事件。
+2. 事务提交后执行 `release_all(task_id)`。
+3. 撤销或暂停当前 Task 的 MCP Token，防止审批等待期间继续调用工具。
+4. 唤醒 Scheduler。
+5. 通知用户等待审批。
+
+必须先确保 Task 状态和 Approval 记录持久化，再释放锁。释放锁失败必须产生可观测错误并进入恢复处理。
+
+### 10.2 审批时的工作区快照
+
+创建 Approval 时记录：
+
+- `base_head`：Worktree 当前 Git HEAD。
+- `workdir`。
+- 与本次操作相关的工作区状态摘要。
+- 工具名称。
+- 参数摘要或 `args_hash`。
+- `allow_network`。
+- Approval 创建时间。
+
+仅比较 Git HEAD 不足以发现所有工作区变化。
+
+还必须考虑：
+
+- 已跟踪文件的未提交修改。
+- 未跟踪文件。
+- 与本次操作相关的文件内容变化。
+
+通过 Worktree 状态快照和相关文件摘要实现。快照范围必须明确，不能以 HEAD 相同推断工作区完全未变。
+
+### 10.3 Approved 后的恢复流程
+
+审批通过后，严格按以下顺序执行：
+
+1. 校验 Task 当前状态仍为 `WaitingApproval`。
+2. 校验 Approval 属于该 Task，且尚未失效或处理。
+3. 校验 Worktree 当前 HEAD 与 `base_head` 一致。
+4. 校验审批时记录的相关工作区状态摘要未发生冲突。
+5. 重新竞争该 Task 所需的全部资源锁。
+6. 成功获取全部锁后，再次确认锁所有权。
+7. 原子更新 Task 状态为 `Running`，写入 `task_events` 和 Outbox。
+8. 恢复执行，并为该 Task 签发新的 Scoped MCP Token。
+9. **在即将发起原敏感工具调用之前**，再次校验 Task 仍为 `Running`、资源锁仍属于该 Task、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致；随后在单个数据库事务中签发并原子消费 30 秒一次性执行票据。
+10. 只有上述校验和票据消费成功后，才允许立即调用外部工具。票据不得在 Task 刚切回 `Running` 时提前签发或消费，也不得用于恢复流程中的其他准备步骤。
+
+失败动作必须遵守：
+
+- HEAD 漂移：拒绝恢复，Task 进入 `NeedsHumanCheck`。
+- 相关工作区状态摘要不一致：拒绝恢复，Task 进入 `NeedsHumanCheck`。
+- 发现未预期的未提交修改或未跟踪文件：拒绝恢复，Task 进入 `NeedsHumanCheck`。
+- 不能确认工作区是否安全：拒绝恢复，Task 进入 `NeedsHumanCheck`。
+- 进入 `NeedsHumanCheck` 时记录具体原因，撤销 Token，释放资源锁，并写入 Task Event 和 Outbox。
+- 不得自动覆盖他人的修改，不得静默重新执行。
+
+### 10.4 批准后重新抢锁失败、超时与取消
+
+批准后重新抢锁是可取消的等待过程。
+
+配置项：
+
+```
+[task.approval]
+lock_wait_timeout_seconds = 60
+```
+
+规则：
+
+- 默认等待超时为 60 秒。
+- 采用有上限的退避重试。
+- 必须支持 CancellationToken。
+- 等待期间不持有任何部分资源锁。
+- 只有全部资源锁一次性获取成功，才允许进入恢复阶段。
+
+若锁竞争超时：
+
+1. 不消费执行票据。
+2. 不执行原工具调用。
+3. Task 从 `WaitingApproval` 回退到 `Queued`。
+4. Approval 保留为已批准状态，记录授权上下文和有效性。
+5. Scheduler 后续重新调度时，必须重新校验 Worktree 快照、锁所有权和 Approval 有效性。
+6. 只有满足全部条件后才能签发新的短期执行票据。
+
+若等待期间 Task 已进入 `Cancelled` 或 `Failed`：
+
+1. 立即停止锁竞争。
+2. 终止恢复流程。
+3. 释放该 Task 已获取的全部资源锁。
+4. 撤销 Task Token。
+5. 不得消费执行票据。
+6. 不得调用原工具。
+7. 记录恢复终止事件。
+
+用户主动取消时，Task 状态为 `Cancelled`。若其他流程已经将 Task 标记为 `Failed`，则保留 `Failed`，不得回退到 `Queued` 或 `Running`。
+
+### 10.5 一次性执行票据
+
+票据绑定：
+
+```
+task_id
+approval_id
+tool_name
+args_hash
+workdir
+allow_network
+expires_at
+consumed_at
+```
+
+要求：
+
+- 有效期 30 秒。
+- 一次性使用。
+- `consumed_at IS NULL` 才可消费。
+- `expires_at > now` 才可消费。
+- 工具名、参数摘要和工作目录必须与实际调用一致。
+- 票据签发与消费必须原子化。
+- 票据应在敏感工具调用即将发生、所有前置校验完成后才签发并消费；不得在 Task 恢复为 `Running` 时提前启动 30 秒有效期。
+- 票据消费成功后应立即调用对应工具；若调用前仍需执行可能耗时的准备步骤，应将这些步骤前移到签发票据之前。
+- 票据必须绑定单次具体工具调用；调用失败或进程中断后不得复用已消费票据。
+
+`args_hash` 必须基于 Canonical JSON 的 SHA-256，不得直接对任意 JSON 序列化结果计算摘要。Canonical JSON 必须明确对象键排序、数值和字符串编码规则。
+
+## 11. SQLite、Event Ledger 与 Outbox
+
+### 11.1 数据库
+
+采用 SQLite WAL + `sqlx`（异步、纯 Rust 查询层，静态链接 bundled SQLite）。
+
+依赖声明（Phase 4 引入，Phase 0 不得提前）：
+
+```toml
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite-bundled",
+    "macros",
+    "migrate",
+] }
+```
+
+- 必须写 `default-features = false`：默认启用的 `any` 多数据库抽象对本项目无用。
+- 必须用 `sqlite-bundled`，**不要**用 `sqlite`。后者会连带开启 `sqlite-deserialize`、
+  `sqlite-unlock-notify` 与 `sqlite-load-extension`；而 0.9 起扩展加载是 `unsafe` API，
+  既扩大攻击面又引入不必要的编译产物体积。
+- `sqlite-bundled` 静态链接 SQLite，不依赖系统版本，避免宿主环境差异。
+
+连接配置必须在代码中显式设置，不得依赖默认值：
+
+```rust
+use std::path::Path;
+use std::time::Duration;
+
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::SqlitePool;
+
+pub async fn open(path: &Path) -> Result<SqlitePool, StorageError> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        // SQLx 默认不改 journal_mode（官方原因是避免无意切换 WAL），必须显式设置。
+        .journal_mode(SqliteJournalMode::Wal)
+        // 账本依赖「提交即持久」。WAL 下 FULL 仍有组提交，不得为吞吐降级为 NORMAL：
+        // NORMAL 在掉电时可能丢失最后若干已提交事务，与 §11.2 的不变量冲突。
+        .synchronous(SqliteSynchronous::Full)
+        .busy_timeout(Duration::from_secs(5))
+        .foreign_keys(true);
+
+    SqlitePoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
+        .await
+        .map_err(StorageError::from)
+}
+```
+
+事务规则：
+
+- **写事务必须 `pool.begin_with("BEGIN IMMEDIATE")`，禁止 `pool.begin()`。**
+  `Pool::begin()` 发出的是 `BEGIN`（DEFERRED）：事务以读者身份开始，首次写入时才申请写锁；
+  若期间其他连接提交过，SQLite 无法升级并立即返回 `SQLITE_BUSY`（busy_timeout 不会等待，
+  因为等待可能死锁）。§9.3 的「先查后写」正是这种模式。
+- 只读查询可直接用 `&pool` 或 `&mut *conn` 执行，不需要事务。
+- SQLite 只有一个写者，提高 `max_connections` 不会提高写吞吐；写路径靠 `BEGIN IMMEDIATE`
+  串行化，连接数保持在 2～4 即可。
+- `sqlx::query*` 的 SQL 参数需要 `&'static str`（`SqlSafeStr`）。动态拼接必须显式
+  `AssertSqlSafe`，且仅限表名/列名等无法参数化的位置；业务值一律 `bind`。
+- 表结构必须通过 `migrations/` 下的编号迁移脚本管理，启动时执行
+  `sqlx::migrate!("./migrations").run(&pool)`。禁止在运行时用 `PRAGMA table_info` 探测后
+  就地加列（那是 mate 的历史做法，不可复刻）。
+- 使用 `sqlx::query!` 编译期校验时，CI 必须设置 `SQLX_OFFLINE=true` 并提交 `cargo sqlx prepare`
+  生成的 `.sqlx/` 目录，否则离线环境与 Phase 4 验收会因缺少数据库连接而失败。
+
+数据库至少包含：
+
+```
+sessions
+tasks
+task_events
+outbox
+resource_locks
+approvals
+sandbox_tickets
+operations
+idempotency_keys
+engine_configs
+```
+
+所有数据库访问必须通过 `adapters/storage/`。
+
+### 11.2 Task 状态事务不变量
+
+所有重要 Task 状态变化必须在一个数据库事务中完成，且该事务必须是 `BEGIN IMMEDIATE`：
+
+```sql
+BEGIN IMMEDIATE;
+  UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?;
+  INSERT INTO task_events (task_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?);
+  INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?);
+COMMIT;
+```
+
+```rust
+let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+// 乐观并发：状态迁移必须带上前置状态，影响行数不为 1 说明已被并发修改。
+let moved = sqlx::query(
+    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+)
+.bind(next.as_str())
+.bind(now)
+.bind(task_id.as_str())
+.bind(current.as_str())
+.execute(&mut *tx)
+.await?
+.rows_affected();
+
+if moved != 1 {
+    tx.rollback().await?;
+    return Err(StorageError::ConcurrentStateChange { task_id: task_id.to_owned() });
+}
+
+sqlx::query("INSERT INTO task_events (task_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(task_id.as_str())
+    .bind(seq)
+    .bind(kind.as_str())
+    .bind(&payload_json)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+sqlx::query("INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)")
+    .bind(event_id.as_str())
+    .bind(topic)
+    .bind(&event_json)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+tx.commit().await?;
+```
+
+要求：
+
+- Task 状态更新与事件记录不能分开提交。
+- Outbox 记录必须与对应状态变更处于同一事务。
+- 事务失败时三者全部回滚。
+- 不允许先更新 Task，再异步补写事件或 Outbox。
+- 状态迁移必须使用「带前置状态的条件更新 + 校验影响行数」，不得先 `SELECT` 校验再无条件 `UPDATE`。
+- `task_events.seq` 在单个 Task 内单调递增，由事务内 `MAX(seq)+1` 或专用计数列产生，并配合唯一索引 `(task_id, seq)` 防重。
+
+### 11.3 Outbox 语义
+
+Outbox 采用至少一次投递语义：
+
+- Outbox Publisher 负责发布未处理事件。
+- 发布成功后标记为已处理。
+- 崩溃后允许重复发布。
+- Consumer 必须根据 event_id 实现幂等。
+- 不得宣称 Exactly Once。
+
+### 11.4 Operations 副作用账本
+
+`operations` 是外部副作用执行的权威账本。
+
+建议字段：
+
+```
+operation_id
+task_id
+tool_name
+args_hash
+idempotency_key
+status
+started_at
+finished_at
+result_summary
+error_summary
+created_at
+updated_at
+```
+
+状态：
+
+```
+Pending
+Executing
+Succeeded
+Failed
+Unknown
+```
+
+表结构（状态由数据库约束兜底，避免代码写错状态字符串）：
+
+```sql
+CREATE TABLE operations (
+    operation_id    TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL,
+    tool_name       TEXT NOT NULL,
+    args_hash       TEXT NOT NULL,
+    idempotency_key TEXT,
+    status          TEXT NOT NULL CHECK (status IN
+                      ('Pending','Executing','Succeeded','Failed','Unknown')),
+    started_at      INTEGER,
+    finished_at     INTEGER,
+    result_summary  TEXT,
+    error_summary   TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE INDEX idx_operations_task ON operations(task_id, status);
+CREATE UNIQUE INDEX idx_operations_idempotency
+    ON operations(task_id, tool_name, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+```
+
+`Executing` 是恢复时的判据：启动对账发现任何仍处于 `Executing` 的行，说明进程在调用外部工具期间退出，结果不可知，必须转 `Unknown`（§12.1）。
+
+### 11.5 外部工具调用的持久化顺序
+
+每次可能产生外部副作用的工具调用必须遵循以下顺序。
+
+**步骤 A：执行前准备**
+
+在数据库事务内：
+
+1. 校验 Task 状态。
+2. 校验资源锁仍属于当前 Task。
+3. 校验 Permission Decision。
+4. 校验必要的审批票据。
+5. 插入 `operations`，状态为 `Pending`。
+6. 将 Operation 状态更新为 `Executing`。
+7. 写入相应操作事件；需要对外发布时，在同一事务写入 Outbox。
+8. 提交事务。
+
+`Pending` 到 `Executing` 的状态变化必须持久化后，才能调用外部工具。实现上用条件更新完成，
+不得先查后改：
+
+```rust
+let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+sqlx::query(
+    "INSERT INTO operations (operation_id, task_id, tool_name, args_hash, idempotency_key,
+                             status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'Pending', ?, ?)",
+)
+.bind(operation_id.as_str())
+.bind(task_id.as_str())
+.bind(tool_name)
+.bind(args_hash.as_str())
+.bind(idempotency_key)
+.bind(now)
+.bind(now)
+.execute(&mut *tx)
+.await?;
+
+// 只有本条语句提交成功，才允许发起外部调用。
+let claimed = sqlx::query(
+    "UPDATE operations SET status = 'Executing', started_at = ?, updated_at = ?
+     WHERE operation_id = ? AND status = 'Pending'",
+)
+.bind(now)
+.bind(now)
+.bind(operation_id.as_str())
+.execute(&mut *tx)
+.await?
+.rows_affected();
+
+if claimed != 1 {
+    tx.rollback().await?;
+    return Err(OperationError::NotClaimable { operation_id: operation_id.to_owned() });
+}
+
+sqlx::query("INSERT INTO task_events (task_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)")
+    /* ... */ .execute(&mut *tx).await?;
+
+tx.commit().await?;
+// 到这里才允许调用外部工具。
+```
+
+**步骤 B：执行外部工具**
+
+事务提交后，才允许调用实际工具。
+
+**步骤 C：记录结果**
+
+工具返回后，在事务内：
+
+1. 更新 Operation 为 `Succeeded` 或 `Failed`。
+2. 写入 Operation 对应事件。
+3. 如需发布事件，在同一事务写入 Outbox。
+4. 提交事务。
+
+工具返回失败不必然意味着没有产生副作用。对于无法确定外部操作是否已生效的情况，必须记录为 `Unknown`，不能简单归类为 `Failed` 后自动重放。
+
+### 11.6 幂等性
+
+- 每次 Operation 有独立 `operation_id`。
+- 外部工具支持幂等键时，传递 `idempotency_key`。
+- 相同逻辑操作不能因重启被重复派发。
+- 对不支持幂等的外部工具，Runtime 不能伪造 Exactly Once 保证。
+- 无法确认执行结果时进入 `Unknown`，由恢复流程决定是否需要人工检查。
+
+## 12. 崩溃恢复与启动对账
+
+启动时执行 `reconcile_on_startup`。
+
+### 12.1 Operation 优先对账
+
+首先扫描所有未决 Operation：
+
+- `Pending`：只有能证明外部工具尚未被调用时，才允许按安全策略重新调度。
+- `Executing`：统一标记为 `Unknown`。
+- `Succeeded`：保持原状态。
+- `Failed`：保持原状态。
+- `Unknown`：不得自动重放。
+
+`Executing` 表示 Runtime 已持久化执行意图，但不能证明外部工具是否实际执行。
+
+因此，禁止将 `Executing` 自动改回 `Pending`。
+
+`Executing → Unknown` 必须持久化，并记录恢复事件。
+
+### 12.2 Task 恢复规则
+
+| Task 情况                                   | 恢复策略        |
+| ------------------------------------------- | --------------- |
+| Running，且没有不确定副作用                 | Queued          |
+| Running，存在 Executing / Unknown Operation | NeedsHumanCheck |
+| Running，存在已成功副作用且后续状态不确定   | NeedsHumanCheck |
+| WaitingApproval                             | NeedsHumanCheck |
+| Completed                                   | 保持            |
+| Failed                                      | 保持            |
+| Cancelled                                   | 保持            |
+| NeedsHumanCheck                             | 保持            |
+
+只要 Task 存在 `Executing` Operation 在重启对账时被标记为 `Unknown`，所属 Task 必须进入 `NeedsHumanCheck`。
+
+不能仅通过 `side_effect: bool` 判断恢复安全性，必须以 Operation 级别账本为准。
+
+### 12.3 清理
+
+启动对账还必须：
+
+- 清理过期资源锁。
+- 清理所属 Task 已非 Running 的孤儿资源锁。
+- 关闭或标记孤儿 Approval。
+- 撤销所有无法确认归属或生命周期的旧 Task Token。
+- 对未完成 Outbox 继续至少一次投递。
+- 对账过程必须幂等，多次启动执行结果应一致。
+
+## 13. Context 与 Memory（Phase 5）
+
+Phase 5 才实现，不阻塞 MVP。
+
+初期采用：
+
+- Markdown 文件。
+- Git 版本审计。
+- SQLite FTS5 检索。
+- 不急于引入 Vector DB。
+
+Memory 分类：
+
+```
+workspace/
+  memory/
+    core.md
+    projects/
+    lessons/
+    archive/
+```
+
+设计要求：
+
+- 记忆记录来源、更新时间和确认状态。
+- 不将 Agent 推测直接当作用户长期事实。
+- Memory 与程序源码、Task 账本物理隔离。
+- 程序版本回滚不影响用户记忆。
+- ContextManager 负责固定槽位预算、历史压缩、Artifact Offloading 和 Session Rotation。
+
+参考 Token 预算：
+
+| Context Slot  | 参考预算    |
+| ------------- | ----------- |
+| Identity      | 500 tokens  |
+| Core Memory   | 1500 tokens |
+| Dynamic Scope | 2000 tokens |
+
+Session Rotation 的轮数和字符数不能作为唯一阈值，最终应基于 Token 预算和模型上下文窗口决定。
+
+## 14. Sandbox 与 Worktree（Phase 5～6）
+
+### 14.1 分层隔离
+
+**L1：Git Worktree**
+
+- 每个 Task 一个独立 Worktree。
+- 隔离文件修改。
+- 便于 Diff、Review、回滚和 HEAD 校验。
+
+L1 是版本与工作区隔离，不是安全沙箱。
+
+**L2：受限子进程**
+
+- 最小环境变量。
+- 工作目录限制。
+- 命令白名单或策略检查。
+- 超时和 Cancellation。
+
+**L3：Docker Sandbox**
+
+- 文件系统隔离。
+- 网络访问策略。
+- CPU、内存和进程数限制。
+- 容器生命周期管理。
+
+### 14.2 Worktree 生命周期
+
+- Task 创建或准备执行时创建/分配 Worktree。
+- Task 之间默认不共享可写 Worktree。
+- Approval 创建时记录 Worktree 状态快照。
+- Approval 恢复前校验 HEAD 和工作区变化。
+- Task 完成后保留必要 Artifact 和 Diff。
+- Worktree 清理不得删除用户源仓库中的未提交修改。
+
+## 15. 技术栈与依赖分阶段引入
+
+### 15.1 基础技术栈
+
+| 用途           | 技术               |
+| -------------- | ------------------ |
+| Async Runtime  | Tokio              |
+| Cancellation   | tokio-util         |
+| Async Traits   | async-trait        |
+| Serialization  | Serde              |
+| Error          | thiserror + anyhow |
+| Logging        | tracing            |
+| ID             | UUID                |
+| Hash           | SHA-256             |
+| Test Isolation | tempfile           |
+
+### 15.2 后续阶段依赖
+
+| 用途        | 技术                  | 引入阶段          |
+| ----------- | --------------------- | ----------------- |
+| ACP         | agent-client-protocol | Phase 1           |
+| MCP         | rmcp                  | Phase 2           |
+| HTTP Client | Reqwest               | Phase 1（需要时） |
+| Database    | sqlx 0.9 + SQLite     | Phase 4           |
+| HTTP Server | Axum                  | Phase 6           |
+
+依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
+
+### 15.3 SDK 使用规则
+
+- 使用官方 Rust SDK，不自行实现 ACP/MCP 协议。
+- 开始对应阶段前，检查所选 SDK 当前版本、Rust 版本要求、API 和示例。
+- 依赖版本写入 Cargo.toml 和 Cargo.lock。
+- 对尚未确认的 API，先做最小 Spike，再进入正式 Adapter 实现。
+- 不得根据文档印象猜测 SDK API。
+
+## 16. 分阶段交付计划
+
+必须严格按阶段实施。当前阶段测试和架构检查未通过，不得进入下一阶段。
+
+### Phase 0：项目骨架与核心契约
+
+交付：
+
+- Cargo Workspace。
+- `ARCHITECTURE.md`。
+- `IMPLEMENTATION_PLAN.md`。
+- `AGENTS.md`。
+- `docs/PROJECT_SPEC.md`（保持在本文件所在位置，不挪动）。
+- Contracts 类型和 Traits。
+- 强类型 `AgentEvent`。
+- `TaskStatus` 和 `task_fsm.rs`。
+- `EffortRouter`。
+- `scripts/check_architecture.py`。
+- 基础单元测试。
+
+Phase 0 允许的直接依赖：
+
+- `tokio`
+- `tokio-util`
+- `async-trait`
+- `serde`
+- `serde_json`
+- `thiserror`
+- `anyhow`
+- `tracing`
+- `uuid`：**仅当 Phase 0 的领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入**。如果 Phase 0 使用字符串 ID 或尚不需要生成 ID，则不得为了预先占位而引入。
+
+测试依赖：
+
+- `tempfile`
+
+Phase 0 **不得引入 `sha2`**。Canonical JSON 摘要及其 SHA-256 计算属于 Phase 4 的审批票据/副作用安全实现；届时再引入 `sha2`，并与 Canonical JSON 规范及测试一起实现。
+
+除上述明确列出的依赖外，只有在 Phase 0 的实际代码确实需要时才增加其他依赖，并必须在交付报告中说明原因。不得提前引入 Phase 1～6 才使用的 Crate，也不得为了“基础技术栈完整”而提前添加尚未使用的依赖。
+
+Phase 0 禁止引入：
+
+- `agent-client-protocol`
+- `rmcp`
+- `sqlx`
+- `axum`
+- `reqwest`
+
+不实现：
+
+- ACP Adapter。
+- MCP Server。
+- SQLite Repository。
+- Scheduler。
+- ResourceLockManager。
+- ApprovalGate。
+
+### Phase 1：双引擎
+
+交付：
+
+- EngineRegistry。
+- RouterEngine。
+- AcpEngine。
+- ModelProviderEngine。
+- ACP 环境隔离。
+- ACP 握手超时和秒退处理。
+- ACP Tool Name 归一化。
+- Engine Event 转换。
+- Effort 不支持时的降级行为。
+
+引入 ACP SDK；仅在 ModelProviderEngine 实际需要时引入 Reqwest。
+
+### Phase 2：MCP 与权限
+
+交付：
+
+- InternalToolSpec Registry。
+- RMCP Server。
+- Scoped Token。
+- Task Token 生命周期管理。
+- Lane Scope 校验。
+- Permission Interceptor。
+- AutoAllow / HardDeny / AskHuman。
+
+引入 RMCP SDK。
+
+### Phase 3：双 Lane 与调度
+
+交付：
+
+- ChatLane。
+- ChatSessionPool。
+- TaskLane。
+- Fast / Workspace / Heavy 队列。
+- FIFO + 冲突感知调度。
+- Cancellation 传播。
+- Session 并发约束。
+
+### Phase 4：持久化与安全恢复
+
+交付：
+
+- SQLite WAL。
+- Task Repository。
+- Task Events。
+- Outbox。
+- Operations Ledger。
+- Idempotency。
+- ResourceLockManager。
+- ApprovalGate。
+- 30 秒一次性执行票据。
+- Worktree 状态校验接口。
+- `reconcile_on_startup`。
+- 100 Task 锁竞争压力测试。
+- 崩溃注入测试。
+
+引入 `sqlx` 0.9（`sqlite-bundled`，见 §11.1）+ SQLite，以及用于 Canonical JSON 摘要计算的 `sha2`。`sha2` 仅在 Phase 4 的摘要实现实际开始时加入依赖，不得提前放入 Phase 0。
+
+**Phase 4 完成后，nature 达到第一个 MVP。**
+
+### Phase 5：Context、Memory 与 Worktree
+
+交付：
+
+- ContextManager。
+- Session Rotation。
+- Markdown Memory。
+- Git 审计。
+- SQLite FTS5。
+- Git Worktree Adapter。
+
+### Phase 6：服务化与 Sandbox
+
+交付：
+
+- Axum HTTP/SSE。
+- Watchdog。
+- Docker Sandbox。
+- 运行状态监控。
+- 任务管理 API。
+
+## 17. 测试矩阵与验收标准
+
+### 17.1 Phase 0
+
+- Task FSM 合法状态转换测试。
+- Task FSM 非法状态转换测试。
+- EffortRouter 路由测试。
+- `set_effort` 降级语义测试，通过 Mock Engine 验证。
+- 强类型 AgentEvent 编译和序列化测试。
+- 架构依赖检查。
+- Phase 0 依赖范围检查。
+
+### 17.2 Phase 1～2
+
+- ACP 子进程秒退测试。
+- ACP 握手超时测试。
+- ACP stderr 捕获测试。
+- ACP Tool Name 归一化测试。
+- 非法 ServerName / ToolName HardDeny 测试。
+- ModelProvider Tool Loop 测试。
+- 不支持 reasoning_effort 的模型降级测试。
+- MCP Token 过期测试。
+- Task A Token 调用 Task B 工具必须拒绝。
+- Chat Token 调用 Task 专属工具必须拒绝。
+- Task 进入终止执行状态后 Token 立即撤销。
+- 工具暴露和执行阶段双重权限测试。
+
+### 17.3 Phase 3
+
+- Chat Lane 写操作拒绝测试。
+- Chat 到 Task 派单测试。
+- 同一 Session 并发 Prompt 限制测试。
+- Cancellation 传播测试。
+- 三类队列并发上限测试。
+- 冲突任务跳过测试。
+- 防饥饿测试。
+
+### 17.4 Phase 4
+
+- 两个 Task 竞争同一资源锁。
+- AB / BA 多资源锁竞争。
+- 原子批量锁：冲突时不得留下部分锁。
+- 锁续期失败后停止新副作用操作。
+- 锁 TTL 过期清理。
+- Approval 进入 WaitingApproval 后释放锁。
+- 批准后重新获取锁成功。
+- 批准后锁竞争超时回退 Queued。
+- 锁等待期间 Cancellation。
+- 锁等待期间 Task 已 Cancelled 或 Failed 时终止恢复。
+- HEAD 漂移进入 NeedsHumanCheck。
+- 未提交修改或未跟踪文件变化进入 NeedsHumanCheck。
+- 30 秒票据过期测试。
+- 票据一次性消费测试。
+- args_hash 不匹配拒绝测试。
+- workdir 不匹配拒绝测试。
+- Operation 幂等测试。
+- Outbox 重复发布与 Consumer 幂等测试。
+- Executing Operation 崩溃后标记 Unknown。
+- Unknown Operation 对应 Task 进入 NeedsHumanCheck。
+- Running 且没有不确定副作用的 Task 恢复为 Queued。
+- WaitingApproval 重启后进入 NeedsHumanCheck。
+- 100 Task 锁竞争压力测试。
+- 迁移脚本在空库与已有库上均可重复执行，重复启动不报错。
+- 并发冲突方收到 `Conflict` 而不是透出的 `SQLITE_BUSY`（写事务走 `BEGIN IMMEDIATE`）。
+- 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test`，验证 `.sqlx/` 已完整提交。
+
+### 17.5 Failure Injection
+
+必须覆盖以下崩溃点：
+
+1. Task 状态事务提交前。
+2. Task 状态事务提交后、Outbox 发布前。
+3. Operation 从 Pending 更新为 Executing 后、调用外部工具前。
+4. 外部工具执行成功后、Operation 结果落库前。
+5. Approval 批准后、重新获取资源锁前。
+6. 获取资源锁后、票据消费前。
+7. 票据消费后、外部工具执行前。
+8. 外部工具返回后、Succeeded 落库前。
+
+验收原则：
+
+- 不丢失已经提交的 Task 状态和事件。
+- 不因 Outbox 重试产生不可控重复副作用。
+- 不确定的外部操作不得自动重放。
+- 资源锁最终能够清理。
+- Token 不会在 Task 终止执行后继续有效。
+- 无法证明安全恢复时进入 NeedsHumanCheck。
+
+## 18. Phase 0 执行任务
+
+当前只执行 Phase 0，不得提前实现 Phase 1～6。
+
+### 18.1 执行前检查
+
+1. 检查当前工作目录及仓库状态，确认目标项目根目录。
+2. 若当前工作目录已经是目标项目根目录（例如其中已有 `.git`，或它是用户指定的空项目目录），**直接在当前目录初始化 Cargo Workspace**；不得再创建一层 `nature/` 子目录，避免形成 `nature/nature/` 等多余嵌套。
+3. 只有当用户明确指定的父目录确实用于容纳项目子目录，且当前目录并非项目根目录时，才在该父目录下创建 `nature/`。
+4. 检查是否存在已有用户文件和未提交修改。
+5. 不得覆盖已有用户文件。
+6. 不得擅自重构无关代码。
+7. 如仓库结构与本规格冲突，先说明冲突并给出处理方案，不得直接删除或覆盖。
+
+### 18.2 实施任务
+
+1. 在确认后的目标项目根目录创建 Cargo Workspace 和 `crates/nature-core`；不得盲目嵌套项目目录。
+2. 创建根目录 `rust-toolchain.toml`，固定使用明确的 Rust Stable 工具链版本，并显式包含 `clippy`、`rustfmt` 两个组件。工具链版本应选择实施时已发布且团队可用的稳定版本，不使用 `nightly` 或浮动的 `stable` 作为不可复现的固定版本。
+3. 创建 `AGENTS.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`。
+4. 保留本文件 `docs/PROJECT_SPEC.md` 作为项目规格，不得改写其安全不变量。
+5. 创建 `contracts/` 模块。
+6. 实现强类型 `AgentEvent`。
+7. 实现基础模型和 Ports。
+8. 实现 `domain/task_fsm.rs` 和完整状态转换单元测试。
+9. 实现 `kernel/effort_router.rs` 和单元测试。
+10. 定义 `set_effort` 的降级行为，并用 Mock Engine 测试。
+11. 实现 `scripts/check_architecture.py`。
+12. 创建 `workspace/.gitkeep`，并正确配置 `.gitignore`。
+13. 测试不得访问用户默认数据目录。
+14. 严格遵守 Phase 0 依赖范围；`uuid` 仅在本阶段实际需要时引入，禁止引入 `sha2`。
+15. 确认 `rust-toolchain.toml` 位于项目根目录，固定 Rust Stable 版本并包含 `clippy`、`rustfmt` 组件。
+
+### 18.3 验收命令
+
+```
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 scripts/check_architecture.py
+```
+
+全部命令必须真实执行并通过。
+
+### 18.4 交付报告
+
+完成后输出：
+
+- 本阶段新增和修改的文件列表（包含根目录 `rust-toolchain.toml`）。
+- 实际初始化的项目根目录及 Workspace 落位说明，确认没有产生多余的嵌套目录。
+- 固定的 Rust Stable 工具链版本及安装组件（`clippy`、`rustfmt`）。
+- 核心接口说明。
+- Task FSM 状态转换表。
+- EffortRouter 规则。
+- `set_effort` 降级行为及测试结果。
+- Phase 0 实际引入的依赖及原因。
+- 架构检查覆盖的依赖边界。
+- 测试执行结果。
+- 尚未实现的内容及原因。
+
+### 18.5 禁止事项
+
+- 不要提前实现 ACP/MCP。
+- 不要提前实现 SQLite Repository。
+- 不要提前实现 Scheduler。
+- 不要提前实现 ResourceLockManager。
+- 不要提前实现 ApprovalGate。
+- 不要提前引入 Phase 1～6 的重型 SDK。
+- 不要为了通过测试而删除或弱化架构约束。
+- 不要伪造测试通过结果。
+- 不要擅自修改本规格中定义的核心状态和安全不变量。
+
+Phase 0 完成并通过 Review 后，等待下一阶段指令。

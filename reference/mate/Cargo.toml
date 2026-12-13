@@ -1,0 +1,30 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mate 工作区根。当前只有一个成员：迁入的应用 crate `pc-mate`。
+#
+# `pc-mate` 目前既是应用二进制也是 Harness Core 的验证载体；在 P0 结论出来之前，
+# 不按架构分层拆 crate（见 AGENTS.md「Architecture Invariants」与 RFC 0010）。
+# 锁文件位于本目录（`Cargo.lock`），由工作区统一维护；成员目录不再单独持有锁文件。
+
+[workspace]
+resolver = "2"
+members = ["pc-mate"]
+
+# 发布构建配置集中在工作区根：Cargo 只读取根 manifest 的 profile，成员 manifest 里的
+# `[profile.*]` 会被忽略并告警。这里的值来自迁移时的上游 `pc-mate/Cargo.toml`，逐项一致，
+# 保证迁移前后 release 产物等价（见 docs/MIGRATION.md「记录在案的差异」）。
+[profile.release]
+lto = "thin"
+strip = "symbols"
