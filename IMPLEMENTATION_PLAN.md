@@ -23,6 +23,8 @@
 未实现（按规格 §18.5 明确排除）：ACP Adapter、MCP Server、SQLite Repository、Scheduler、
 ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
+逐项交付内容、接口、依赖与验收结果见 [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)（§18.4）。
+
 ## Phase 1 — 双引擎
 
 目标：ACP Engine（外部 Agent 进程）与 ModelProviderEngine（直接调模型）通过同一组 Ports 可用。

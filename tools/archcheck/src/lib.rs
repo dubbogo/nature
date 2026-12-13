@@ -25,7 +25,9 @@
 //! Rust accepts `mod λόγος { … }` as readily as `mod nested { … }`.
 //!
 //! Raw identifiers are normalised first (`crate::r#adapters` is `crate::adapters`), because they
-//! are a legal spelling and must not be a cheaper one.
+//! are a legal spelling and must not be a cheaper one. Root aliases are normalised the same way:
+//! after `use crate as k;` (or `extern crate self as k;`, `use crate::{self as k}`), `k::adapters`
+//! is `crate::adapters`, and a `self` / `super` alias resolves against the `use` site.
 //!
 //! Macro token trees are skipped as a unit. A `mod` written inside `macro_rules!` only becomes a
 //! module where the macro is expanded, and a `super` there resolves against the expansion site, so
@@ -179,6 +181,11 @@ static PATH_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static USE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\buse\s+([^;]+);").expect("use regex is valid"));
 
+/// `extern crate self as name;`, the other spelling that renames the crate root.
+static EXTERN_SELF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bextern\s+crate\s+self\s+as\s+([^;]+);").expect("extern self regex is valid")
+});
+
 /// First identifier of a `use` item. A raw identifier (`use r#serde_json::json;`) captures the
 /// name without the `r#` prefix, so the two spellings are judged identically.
 static IDENT_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -274,16 +281,153 @@ fn package_name(manifest: &Path) -> Option<String> {
     Some(name.replace('-', "_"))
 }
 
-/// Keywords that start a crate-relative path: `crate`, the crate's own name, `super` and `self`.
+/// Keywords that start a crate-relative path: `crate`, the crate's own name, `super` and `self`,
+/// plus every alias declared in the file that the regex is built for.
 ///
 /// The own name is included because `future_crate::domain::…` is the same dependency as
-/// `crate::domain::…`; leaving it out would make the alias a bypass.
-fn path_root_regex(own_name: &str) -> Regex {
-    Regex::new(&format!(
-        r"\b(?:crate|{}|super|self)\b",
-        regex::escape(own_name)
-    ))
-    .expect("path root regex")
+/// `crate::domain::…`; leaving it out would make the alias a bypass. An alias name is included
+/// for the same reason: `use crate as k;` makes `k::domain::…` the third spelling.
+fn path_root_regex(own_name: &str, aliases: &[RootAlias]) -> Regex {
+    let mut heads = vec![
+        "crate".to_string(),
+        regex::escape(own_name),
+        "super".to_string(),
+        "self".to_string(),
+    ];
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for alias in aliases {
+        if alias.name == own_name || BUILTIN_ROOTS.contains(&alias.name.as_str()) {
+            continue;
+        }
+        if seen.insert(alias.name.as_str()) {
+            heads.push(regex::escape(&alias.name));
+        }
+    }
+    Regex::new(&format!(r"\b(?:{})\b", heads.join("|"))).expect("path root regex")
+}
+
+/// What a `use … as …` alias points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasBase {
+    /// `use crate as k;` and `extern crate self as k;`: the crate root.
+    CrateRoot,
+    /// `use self as k;`: the module that holds the `use`.
+    Module,
+    /// `use super as k;`: that module's parent.
+    Parent,
+}
+
+/// One alias that renames a path root.
+///
+/// `use crate as k;` makes `k::adapters::…` the same dependency as `crate::adapters::…`. `k` is
+/// not a built-in root, so without this record the path resolves to nothing and the dependency
+/// disappears, which would make the alias a cheaper spelling of the violation than the plain one.
+struct RootAlias {
+    /// Alias name, without any `r#` prefix.
+    name: String,
+    /// What the alias points at.
+    base: AliasBase,
+    /// Byte offset of the `use` (or `extern crate`) keyword, so a `self` / `super` alias resolves
+    /// against the module where it is written.
+    offset: usize,
+}
+
+/// Aliases in `code` that rename `crate`, `self` or `super`.
+///
+/// Scope is approximated per file: an alias counts as visible throughout the file it appears in,
+/// including sibling inline `mod` blocks. That can only add a finding, never drop one, and
+/// under-reporting is the failure mode a gate cannot afford.
+fn root_aliases(code: &str) -> Vec<RootAlias> {
+    let mut aliases = Vec::new();
+
+    for caps in USE_RE.captures_iter(code) {
+        let Some(statement) = caps.get(0) else {
+            continue;
+        };
+        let Some((name, base)) = root_alias_of(&caps[1]) else {
+            continue;
+        };
+        aliases.push(RootAlias {
+            name,
+            base,
+            offset: statement.start(),
+        });
+    }
+
+    // `extern crate self as k;` renames the crate root without starting with `use`.
+    for caps in EXTERN_SELF_RE.captures_iter(code) {
+        let Some(alias) = caps
+            .get(1)
+            .and_then(|rest| parse_ident(rest.as_str().trim(), 0))
+        else {
+            continue;
+        };
+        aliases.push(RootAlias {
+            name: alias.0,
+            base: AliasBase::CrateRoot,
+            offset: caps.get(0).map_or(0, |mat| mat.start()),
+        });
+    }
+
+    aliases
+}
+
+/// Reads the body of one `use` statement as a root alias, when it is one.
+///
+/// Covers `use crate as k;`, `use self as k;`, `use super as k;` and the grouped form
+/// `use crate::{self as k, …}`. Any other `use` is a plain path, not an alias.
+fn root_alias_of(text: &str) -> Option<(String, AliasBase)> {
+    let (base, rest) = strip_root_keyword(text.trim())?;
+    let rest = rest.trim_start();
+
+    if let Some(group) = rest.strip_prefix("::") {
+        let group = group.trim_start().strip_prefix('{')?.strip_suffix('}')?;
+        return split_top_level(group).into_iter().find_map(|item| {
+            let item = item.trim().strip_prefix("self")?;
+            let (name, _) = parse_ident(strip_as(item)?, 0)?;
+            Some((name, base))
+        });
+    }
+
+    let (name, _) = parse_ident(strip_as(rest)?, 0)?;
+    Some((name, base))
+}
+
+/// Splits the leading `crate` / `self` / `super` off a `use` body.
+fn strip_root_keyword(text: &str) -> Option<(AliasBase, &str)> {
+    const HEADS: [(&str, AliasBase); 3] = [
+        ("crate", AliasBase::CrateRoot),
+        ("self", AliasBase::Module),
+        ("super", AliasBase::Parent),
+    ];
+    for (keyword, base) in HEADS {
+        let Some(rest) = text.strip_prefix(keyword) else {
+            continue;
+        };
+        if rest.chars().next().is_some_and(is_ident_continue_char) {
+            continue;
+        }
+        return Some((base, rest));
+    }
+    None
+}
+
+/// Splits the `as` keyword off the remainder of an alias item.
+fn strip_as(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("as")?;
+    if rest.chars().next().is_some_and(is_ident_continue_char) {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+/// Whether the token at `offset` is a path segment rather than a path root.
+///
+/// `crate::k::adapters` mentions `k` as a segment; only a root position starts a path. Treating
+/// the segment as the alias would invent a dependency on whatever follows it.
+fn preceded_by_path_separator(code: &str, offset: usize) -> bool {
+    code.get(..offset)
+        .is_some_and(|before| before.trim_end().ends_with("::"))
 }
 
 /// Dependency names declared by the product crate, normalized for use as path roots
@@ -372,7 +516,6 @@ pub fn run(root: &Path) -> Outcome {
             declared.insert(name);
         }
 
-        let path_root_re = path_root_regex(&product.name);
         for path in rust_files(&product.src) {
             report.files += 1;
             let text = match std::fs::read_to_string(&path) {
@@ -386,15 +529,7 @@ pub fn run(root: &Path) -> Outcome {
                 }
             };
             let code = strip_non_code(&text);
-            check_layer_direction(
-                &mut report,
-                root,
-                &product.src,
-                &path,
-                &code,
-                &path_root_re,
-                &product.name,
-            );
+            check_layer_direction(&mut report, root, &product.src, &path, &code, &product.name);
             check_contracts_purity(
                 &mut report,
                 root,
@@ -1108,6 +1243,7 @@ fn layer_references(
     macro_trees: &[(usize, usize)],
     path_root_re: &Regex,
     own_name: &str,
+    aliases: &[RootAlias],
 ) -> Vec<LayerReference> {
     let mut references = Vec::new();
 
@@ -1149,7 +1285,33 @@ fn layer_references(
                         &segments[pops - 1..],
                     )
                 }
-                _ => continue,
+                _ => {
+                    // An alias is a legal spelling of the root it names, so it resolves the same
+                    // way. A mention that follows `::` is a segment, not a root: `crate::k::…`
+                    // stays a path through `k`, not a path through the alias.
+                    if preceded_by_path_separator(code, mat.start()) {
+                        continue;
+                    }
+                    let Some(alias) = aliases.iter().find(|alias| alias.name == keyword) else {
+                        continue;
+                    };
+                    match alias.base {
+                        // `crate` is judged inside a macro as well, because expansion does not
+                        // change what the crate root means.
+                        AliasBase::CrateRoot => (Vec::new(), segments.as_slice()),
+                        AliasBase::Module | AliasBase::Parent => {
+                            if inside_macro(macro_trees, mat.start()) {
+                                continue;
+                            }
+                            let module = module_at(module, inline, alias.offset);
+                            let pops = usize::from(alias.base == AliasBase::Parent);
+                            if pops > module.len() {
+                                continue;
+                            }
+                            (module[..module.len() - pops].to_vec(), segments.as_slice())
+                        }
+                    }
+                }
             };
 
             // A bare glob names the module itself rather than a segment below it. It therefore
@@ -1264,7 +1426,6 @@ fn check_layer_direction(
     src: &Path,
     path: &Path,
     code: &str,
-    path_root_re: &Regex,
     own_name: &str,
 ) {
     let layer = layer_of(src, path);
@@ -1279,8 +1440,17 @@ fn check_layer_direction(
     let module = module_path(src, path);
     let macro_trees = macro_trees(code);
     let inline = inline_modules(code, &macro_trees);
-    for reference in layer_references(code, &module, &inline, &macro_trees, path_root_re, own_name)
-    {
+    let aliases = root_aliases(code);
+    let path_root_re = path_root_regex(own_name, &aliases);
+    for reference in layer_references(
+        code,
+        &module,
+        &inline,
+        &macro_trees,
+        &path_root_re,
+        own_name,
+        &aliases,
+    ) {
         let target = reference.layer;
         // Registered layers are checked even before their directory exists: Phase 0 has only
         // some layers, and skipping on "directory exists" would let a reverse dependency written
@@ -1847,6 +2017,116 @@ mod tests {
             "stderr: {}",
             outcome.stderr
         );
+    }
+
+    /// `use crate as k;` makes `k::adapters::…` the same dependency as `crate::adapters::…`.
+    /// Without the alias in the root set the path resolves to nothing and a legal spelling
+    /// becomes cheaper than the plain one.
+    #[test]
+    fn crate_alias_is_the_same_dependency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use crate as k;\n\npub use k::adapters::storage::SqliteRepo;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// `extern crate self as k;` is the other spelling of the same rename, and the grouped form
+    /// `use crate::{self as k};` is a third.
+    #[test]
+    fn every_root_alias_spelling_is_the_same_dependency() {
+        for declaration in [
+            "extern crate self as k;",
+            "use crate::{self as k};",
+            "pub use crate as k;",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            minimal_tree(dir.path());
+            write(
+                &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+                &format!("{declaration}\n\npub use k::adapters::storage::SqliteRepo;\n"),
+            );
+            let outcome = run(dir.path());
+            assert_eq!(
+                outcome.exit_code, 1,
+                "{declaration}: stderr: {}",
+                outcome.stderr
+            );
+            assert!(
+                outcome
+                    .stderr
+                    .contains("`domain` must not depend on `adapters`"),
+                "{declaration}: stderr: {}",
+                outcome.stderr
+            );
+        }
+    }
+
+    /// An alias of the crate root carries its globs too: `k::*` reaches every registered layer,
+    /// exactly like `crate::*`.
+    #[test]
+    fn crate_alias_glob_covers_every_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use crate as k;\nuse k::*;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        for layer in ["kernel", "runtime", "adapters"] {
+            assert!(
+                outcome
+                    .stderr
+                    .contains(&format!("`domain` must not depend on `{layer}`")),
+                "missing {layer}; stderr: {}",
+                outcome.stderr
+            );
+        }
+    }
+
+    /// `use super as k;` names the parent module, not the crate root, so `k::adapters` from
+    /// `domain/nested/` is `domain::adapters`: a module inside `domain`, not the `adapters` layer.
+    /// Reporting it would be a false positive invented by treating every alias as the root.
+    #[test]
+    fn parent_alias_stays_in_the_layer_it_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "pub mod nested;\n",
+        );
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/domain/nested/mod.rs"),
+            "use super as k;\n\npub use k::adapters::storage::SqliteRepo;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// A mention that is a path *segment* is not an alias use: `crate::k::adapters` is a path
+    /// through the module `k`, so reading `k` as the root would invent a dependency.
+    #[test]
+    fn alias_mentioned_as_a_segment_is_not_a_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use crate as k;\n\npub use crate::k::adapters::storage::SqliteRepo;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
     }
 
     /// The same dependency written as an expression path instead of a `use` statement. A gate

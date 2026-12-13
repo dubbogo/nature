@@ -34,7 +34,10 @@ crates/nature-core/src/
 `crate::adapters::storage::SqliteRepo::new()`、`super::super::adapters` 与
 `use crate::adapters::storage;` 被同等对待（`super` 按**书写位置**的模块路径解析，
 内联 `mod name { … }` 块算作一个层级，所以块内的 `super` 从块出发计数，模块名按 Unicode
-标识符读取）；raw identifier 先归一再判定（`crate::r#adapters` 就是 `crate::adapters`）。
+标识符读取）；raw identifier 先归一再判定（`crate::r#adapters` 就是 `crate::adapters`）；
+根别名同样归一：`use crate as k;` / `extern crate self as k;` / `use crate::{self as k}` 之后，
+`k::adapters::…` 就是 `crate::adapters::…`（`k::*` 按所有已注册层展开），指向 `self` / `super` 的
+别名按书写处的模块解析——否则换个写法就能绕过依赖方向。
 宏 token tree 是例外：`macro_rules!` 定义体与 `name!( … )` 调用体里的 `mod` 只在展开处成立，
 其中的 `super` 因展开点未定而不判定（门禁不展开宏，属已知覆盖缺口），但 `crate::` 路径仍判定。
 脚本同时检查：
