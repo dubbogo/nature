@@ -133,7 +133,7 @@ const LAYER_HINT: &[(&str, &str)] = &[
     ),
     (
         "",
-        "main.rs only loads configuration and starts up; it carries no business logic.",
+        "the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.",
     ),
 ];
 
