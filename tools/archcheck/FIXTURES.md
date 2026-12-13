@@ -71,11 +71,12 @@ tests/fixtures/<case>/
 | `v17_nested_block_comment` | spec | `crate::adapters` between an inner and the outer comment terminator |
 | `v18_raw_identifier` | spec | `crate::r#adapters::storage` — a raw identifier is the same dependency as `crate::adapters` |
 | `v19_second_crate` | spec | A second product crate whose `domain/` imports `sqlx` and whose manifest declares `sha2`: both are found |
+| `v20_inline_mod_super` | spec | `super::super::adapters` inside `mod nested { … }` stays in `domain` (not reported), while a real `crate::adapters` in a sibling file is (1 finding, not 2) |
 
 ## Deltas from the oracle
 
 The port keeps the oracle's rules, message wording and finding order, and deliberately differs in
-four places. Each difference is pinned by a case, so reverting one breaks the corpus:
+seven places. Each difference is pinned by a case, so reverting one breaks the corpus:
 
 1. **One-pass lexing.** The oracle removed line comments before string literals, so a `//` inside
    a string truncated the line. Code after such a string became invisible (`v11` used to pass
@@ -95,6 +96,11 @@ four places. Each difference is pinned by a case, so reverting one breaks the co
 6. **Scan scope.** The oracle scanned `crates/nature-core/src` and read that one manifest. A second
    product crate was therefore outside every check, with no warning: `v19` keeps both its
    dependency and its storage-driver violation visible. Crates are now discovered from `crates/`.
+7. **Inline `mod` blocks.** `super` is counted from where it is written, so a `mod name { … }` block
+   adds a level. Reading only the file path popped one level too many and reported a dependency on
+   `adapters` that was really the current layer (`v20`). The fix removes false positives only: a
+   chain long enough to reach the crate root is still reported either way, because every `super`
+   token is also parsed as its own chain head.
 
 Two smaller consequences:
 
@@ -121,9 +127,11 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Read no paths at all | `c0_pass` (edge count 2 → 0) |
 | Stop stripping the `r#` prefix in path segments | `v18_raw_identifier` (exit 1 → 0) |
 | Discover only `crates/nature-core` | `v19_second_crate` (exit 1 → 0) |
+| Resolve `super` against the file path instead of the enclosing inline `mod` | `v20_inline_mod_super` (1 finding → 2) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
-`super` chains, the composition-root split, the inline-path scan and word boundaries.
+`super` chains, inline `mod` resolution, the composition-root split, the inline-path scan and word
+boundaries.
 
 ## Why the tests need no Python
 

@@ -32,7 +32,8 @@ crates/nature-core/src/
 这些规则不是约定，而是由 `tools/archcheck`（`cargo run --locked --quiet -p nature-archcheck`）校验。
 它读取的不是 `use` 语句，而是剥离注释与字面量之后的整份代码：表达式里的
 `crate::adapters::storage::SqliteRepo::new()`、`super::super::adapters` 与
-`use crate::adapters::storage;` 被同等对待（`super` 按文件所在模块路径解析）；
+`use crate::adapters::storage;` 被同等对待（`super` 按**书写位置**的模块路径解析，
+内联 `mod name { … }` 块算作一个层级，所以块内的 `super` 从块出发计数）；
 raw identifier 先归一再判定（`crate::r#adapters` 就是 `crate::adapters`）。
 脚本同时检查：
 

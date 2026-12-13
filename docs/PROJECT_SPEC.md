@@ -276,8 +276,9 @@ Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查
 门禁的判定口径必须与本节一致，不得弱化：
 
 - **按代码判定，不按 `use` 判定**：注释与字符串之外，凡是以 `crate::`、`nature_core::`
-  （`super` 链按文件所在模块路径解析）出现的路径都算依赖。表达式里的
-  `crate::adapters::storage::SqliteRepo::new()` 与 `use crate::adapters::storage;` 等价。
+  （`super` 链按**书写位置**的模块路径解析，内联 `mod name { … }` 块算作一个层级）出现的路径
+  都算依赖。表达式里的 `crate::adapters::storage::SqliteRepo::new()` 与
+  `use crate::adapters::storage;` 等价。
 - **按文件判定装配点**：第 6 条限制落在文件粒度上，`bootstrap/` 中只有
   `composition_root.rs` 可以引用 `adapters/`；`bootstrap/` 的其他文件只允许
   `contracts`、`kernel`、`domain`、`runtime` 与自身。

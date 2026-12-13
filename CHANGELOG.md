@@ -38,13 +38,19 @@
   硬编码 `crates/nature-core`），新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate
   目录直接失败；路径段中的 raw identifier 先归一再判定（`crate::r#adapters` 等同
   `crate::adapters`）。语料扩到 21 组（新增 `v18_raw_identifier`、`v19_second_crate`）。
+- 架构门禁的 `super` 解析改为**按书写位置**：内联 `mod name { … }` 块算作一级，块内的
+  `super` 从块出发计数，而不是从文件路径出发。原先按文件路径解析会多弹一级，把块内的
+  `super::super::adapters`（实际是 `crate::domain::adapters`，即自身层级）误报成
+  `crate::adapters`。语料扩到 22 组（新增 `v20_inline_mod_super`，同一棵树内同时放入被误报的
+  写法与一条真实违规，断言只有一个 finding）；单测新增 4 条。注意这次只收敛假阳性：链长足以
+  触顶的 `super` 在两种解析下都会命中，因为链中每个 `super` 也各自作为链头解析。
 - `AGENTS.md` 的语言自查命令补 `close ARGV if eof`：`perl` 的 `$.` 在多个文件间不归零，
   缺这一步时第二个文件起报的是累积行号。
 - CI 的 sqlx 离线元数据检测现在也识别 `[dependencies.sqlx]` 表头声明；步骤内加入三种合法
   TOML 写法与注释行的回归断言，避免 Phase 4 漏提交 `.sqlx/` 时被静默跳过。
   `IMPLEMENTATION_PLAN.md` 与 `.gitattributes` 中的验收命令同步为规格 §18.3 的完整形式。
 - 架构门禁改为按代码判定：`tools/archcheck` 现在从剥离注释与字面量后的整份源码读取分层引用，
-  表达式里的 `crate::adapters::…`、`super` 链（按文件模块路径解析）与 `use` 语句同等对待；
+  表达式里的 `crate::adapters::…`、`super` 链与 `use` 语句同等对待；
   `bootstrap/` 只有 `composition_root.rs` 可以引用 `adapters/`（§3.2 第 6 条落到文件粒度）；
   `contracts/` 的外部 crate 白名单同时检查 `use` 与内联路径。
 - 修正字面量与注释扫描：注释、字符串、字符与 `r##"…"##` 原始字符串单遍扫描，解决原实现中

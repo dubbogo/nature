@@ -19,12 +19,13 @@
 //!
 //! Layer references are read from the whole file, not only from `use` statements: inline paths
 //! such as `crate::adapters::storage::SqliteRepo::new()` are dependencies too. Paths are resolved
-//! against the module path of the file, so `super::super::adapters` is checked exactly like
-//! `crate::adapters`. Raw identifiers are normalised first (`crate::r#adapters` is
-//! `crate::adapters`), because they are a legal spelling and must not be a cheaper one. The one
-//! assumption is one module per file: a `super` written inside a nested `mod { … }` block is
-//! resolved from the file's own module path, not from the block's. `crate::` and own-name paths
-//! do not depend on that assumption.
+//! against the module path of the file plus every inline `mod name { … }` block that surrounds
+//! them, so `super` is counted from where it is written: inside `mod nested { … }` one `super`
+//! reaches the file's module, not its parent. Raw identifiers are normalised first
+//! (`crate::r#adapters` is `crate::adapters`), because they are a legal spelling and must not be a
+//! cheaper one. The one assumption left is that a module has a written name: a module generated
+//! by a macro (`mod $name { … }`) is not tracked, and `crate::` / own-name paths do not depend on
+//! it either way.
 //!
 //! Product crates are discovered from the filesystem rather than from a fixed path: every
 //! directory under `crates/` that declares a `Cargo.toml` is scanned, so a crate added in a later
@@ -741,13 +742,136 @@ fn parse_segments(code: &str, position: usize) -> Vec<String> {
     segments
 }
 
+/// One inline `mod name { … }` block: the byte range of its body and the level it adds.
+struct InlineMod {
+    /// Index of the first byte inside the braces.
+    start: usize,
+    /// Index of the closing brace, or the end of the text when it is missing.
+    end: usize,
+    name: String,
+}
+
+/// Every inline `mod name { … }` block in `code`, in source order.
+///
+/// `super` is counted from where it is written, so a block's name belongs to the module path of
+/// everything inside it. A declaration without a body (`mod name;`) adds no level here: its
+/// contents live in a different file, which is resolved from its own path.
+///
+/// Comments and literals are already blanked out, so a brace inside them cannot disturb the depth
+/// count. A module whose name is produced by a macro (`mod $name { … }`) has nothing to read and
+/// is not tracked; such a module would need `crate::` paths to hide a dependency anyway, and those
+/// are resolved without the module path.
+fn inline_modules(code: &str) -> Vec<InlineMod> {
+    let bytes = code.as_bytes();
+    let mut blocks: Vec<InlineMod> = Vec::new();
+    // Index into `blocks` plus the brace depth of the body that opened it.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' => {
+                depth += 1;
+                if let Some(name) = pending.take() {
+                    blocks.push(InlineMod {
+                        start: index + 1,
+                        end: code.len(),
+                        name,
+                    });
+                    open.push((blocks.len() - 1, depth));
+                }
+                index += 1;
+            }
+            b'}' => {
+                if open
+                    .last()
+                    .is_some_and(|(_, open_depth)| *open_depth == depth)
+                {
+                    let (block, _) = open.pop().expect("checked by is_some_and");
+                    blocks[block].end = index;
+                }
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => match parse_mod_head(code, index) {
+                Some((name, body)) => {
+                    pending = Some(name);
+                    index = body;
+                }
+                None => index += char_len(bytes, index),
+            },
+        }
+    }
+
+    blocks
+}
+
+/// The name of an inline module whose header starts at `position`, plus the index of its `{`.
+///
+/// `None` when `position` is not the start of a `mod name {` header, which is the common case.
+fn parse_mod_head(code: &str, position: usize) -> Option<(String, usize)> {
+    let bytes = code.as_bytes();
+    // `r#mod` is an identifier spelled `mod`, not the keyword: the name starts two bytes earlier.
+    if position >= 2 && bytes[position - 2] == b'r' && bytes[position - 1] == b'#' {
+        return None;
+    }
+    // Left boundary: `smod` / `my_mod` are identifiers, not the keyword.
+    if position > 0 {
+        let previous = bytes[position - 1];
+        if previous == b'_' || previous.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    if code.get(position..position + 3) != Some("mod") {
+        return None;
+    }
+    // Right boundary: `module` / `mod_` continue the identifier.
+    let after = position + 3;
+    if after < bytes.len() && (bytes[after] == b'_' || bytes[after].is_ascii_alphanumeric()) {
+        return None;
+    }
+
+    let mut cursor = skip_whitespace(bytes, after);
+    let (name, end) = parse_ident(code, cursor)?;
+    cursor = skip_whitespace(bytes, end);
+    (bytes.get(cursor) == Some(&b'{')).then_some((name, cursor))
+}
+
+fn skip_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+/// Module path in effect at `offset`: the file's own path plus every inline block containing it.
+///
+/// Blocks are collected when their `{` is reached, so source order is also nesting order and the
+/// names append from the outermost inwards.
+fn module_at(base: &[String], inline: &[InlineMod], offset: usize) -> Vec<String> {
+    let mut module = base.to_vec();
+    for block in inline {
+        if block.start <= offset && offset < block.end {
+            module.push(block.name.clone());
+        }
+    }
+    module
+}
+
 /// Every layer reference in `code`, with `super` chains resolved against `module`.
+///
+/// `module` is the path of the file; `inline` holds the `mod name { … }` blocks inside it, so a
+/// `super` is counted from the block it is written in rather than from the file. A chain that pops
+/// past the crate root cannot compile, and is skipped rather than treated as the root.
 ///
 /// `path_root_re` is built per crate because the crate's own name starts a crate-relative path
 /// just like `crate` does.
 fn layer_references(
     code: &str,
     module: &[String],
+    inline: &[InlineMod],
     path_root_re: &Regex,
     own_name: &str,
 ) -> Vec<LayerReference> {
@@ -764,6 +888,7 @@ fn layer_references(
             "crate" => (Vec::new(), segments.as_slice()),
             name if name == own_name => (Vec::new(), segments.as_slice()),
             "super" => {
+                let module = module_at(module, inline, mat.start());
                 // The keyword itself pops one level, and every `super` segment pops one more.
                 let pops = 1 + segments
                     .iter()
@@ -867,7 +992,8 @@ fn check_layer_direction(
     };
 
     let module = module_path(src, path);
-    for reference in layer_references(code, &module, path_root_re, own_name) {
+    let inline = inline_modules(code);
+    for reference in layer_references(code, &module, &inline, path_root_re, own_name) {
         let target = reference.layer;
         // Registered layers are checked even before their directory exists: Phase 0 has only
         // some layers, and skipping on "directory exists" would let a reverse dependency written
@@ -1200,6 +1326,76 @@ mod tests {
             "stderr: {}",
             outcome.stderr
         );
+    }
+
+    /// A chain long enough to reach the crate root is reported even from inside nested inline
+    /// blocks. This direction is not what block tracking adds — every `super` token in the chain
+    /// is also parsed as its own head, so a chain reaching the root is caught under either reading
+    /// — but it must not regress: the deeper path must not make the gate silent.
+    #[test]
+    fn deep_super_chain_inside_inline_mods_still_reaches_adapters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod nested {\n    mod deeper {\n        \
+             use super::super::super::super::adapters::storage;\n    }\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains(
+                "crates/nature-core/src/domain/task_fsm.rs:3: `domain` must not depend on \
+                 `adapters`"
+            ),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// What block tracking actually fixes: `super::super::adapters` written one block in resolves
+    /// to `crate::domain::adapters`, which is the layer it is already in. Reading the file path
+    /// instead of the block path pops one level too many and invents a dependency on `adapters` —
+    /// a false positive that trains reviewers to ignore the gate.
+    #[test]
+    fn super_inside_inline_mod_is_not_over_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod nested {\n    use super::super::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// A module named with a raw identifier is the same module: `mod r#nested { … }` adds one
+    /// level, and the name is read as `nested`. Same shape as the over-report case, so a name that
+    /// is not tracked shows up as an invented violation.
+    #[test]
+    fn raw_identifier_mod_name_adds_one_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod r#nested {\n    use super::super::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// `crate::` paths do not depend on the module path at all, so an inline `mod` must not shift
+    /// them: the reverse dependency is still reported from inside the block.
+    #[test]
+    fn crate_path_inside_inline_mod_is_still_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod nested {\n    use crate::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
     }
 
     /// Spec §3.2 item 6: bootstrap may wire adapters only in the composition root.
