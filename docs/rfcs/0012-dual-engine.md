@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: 双引擎适配器（EngineRegistry、RouterEngine、AcpEngine、ModelProviderEngine）"
+title: "RFC 0012: 双引擎适配器（EngineRegistry、RouterEngine、AcpEngine、ModelProviderEngine）"
 description: "RFC 双引擎适配器：Engine 注册与路由绑定语义、ACP SDK 选型与进程隔离、工具名归一化、模型供应商能力降级。"
 ---
 
-简体中文 | [English](0000-dual-engine.en.md)
+简体中文 | [English](0012-dual-engine.en.md)
 
 - Proposal Name: `dual_engine_adapters`
 - Start Date: 2026-12-14
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#12](https://github.com/dubbogo/nature/pull/12)
 
 # Summary
 

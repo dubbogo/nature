@@ -15,8 +15,13 @@ docs/
     ├── README.md        # RFC 流程与规则
     ├── README.en.md     # 同上，英文版
     ├── 0000_example.md  # RFC 模板（中文）
-    └── 0000_example.en.md  # RFC 模板（英文）
+    ├── 0000_example.en.md  # RFC 模板（英文）
+    ├── 0012-dual-engine.md     # Phase 1 双引擎适配器（中文）
+    └── 0012-dual-engine.en.md  # 同上，英文版
 ```
+
+RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/nature/pull/12) 为 Phase 1
+双引擎设计的提案）。
 
 仓库根目录另有 `README.md`（中文）与 `README.en.md`（英文），两份同步维护。
 
