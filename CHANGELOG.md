@@ -29,9 +29,12 @@
 - 建立 `.github/`：`ci.yml`（fmt / clippy / test + 架构检查，workspace 落地前自动跳过构建类步骤）、`CODEOWNERS`、issue / PR 模板、`dependabot.yml`、`workflows/AGENTS.md`。
 - 新增 `.gitattributes`：仓库文本统一 LF，`reference/**` 标记为非文本以保证快照逐字节保真。
 - 引入 [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
+- 新增 [README.en.md](README.en.md)：英文版 README，与 `README.md` 同步维护，两版顶部带语言切换链接。
+- RFC 改为中英双语：[docs/rfcs/README.en.md](docs/rfcs/README.en.md) 与 [docs/rfcs/0000_example.en.md](docs/rfcs/0000_example.en.md)，流程文档新增「语言要求」一节。
 
 ### Changed
 
+- 代码语言统一为英文：`crates/` 的注释、文档注释、日志与断言消息，`scripts/check_architecture.py` 的说明与告警，以及 `Cargo.toml`、`rust-toolchain.toml`、`.gitattributes`、CI 与 issue 模板中的中文文本全部改为英文。语言规则写入 [AGENTS.md](AGENTS.md)「语言规则」。
 - 存储驱动定为 **`sqlx 0.9`**（`sqlite-bundled`），写事务统一 `BEGIN IMMEDIATE`；规格 §11.1 给出连接配置、迁移与 `SQLX_OFFLINE` 要求。
 - `PROJECT_SPEC.md` 移入 `docs/`，规格 §3.1 目录树同步更新。
 - 根许可证落款改为 `nature Authors`；`NOTICE` 记录快照归属与移植清单。

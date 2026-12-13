@@ -1,5 +1,7 @@
 # nature
 
+简体中文 | [English](README.en.md)
+
 > Rust 原生的 **Personal Agent Runtime**：管执行生命周期、权限、资源、审批、状态持久化与崩溃恢复，Agent 能力由可插拔 Engine 提供。
 
 nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「Agent 执行过程中的安全与恢复」当成第一等问题：状态机、资源锁、审批票据、副作用账本、崩溃对账都必须能被检查和测试，而不是只写在文档里的承诺。
@@ -75,6 +77,9 @@ python3 scripts/check_architecture.py
 - [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
 - [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
+- [README.en.md](README.en.md)：英文版 README，与本文同步维护。
+
+文档语言规则（详见 [AGENTS.md](AGENTS.md)「语言规则」）：代码与代码注释一律英文；README 中英文各一份；RFC 中英文各一份；PR 标题与正文一律英文。
 
 ## 许可与归属
 

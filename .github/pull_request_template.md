@@ -1,3 +1,8 @@
+<!--
+PR titles and bodies are written in English, including the checklist below and the commit
+messages in the branch. See the language rules in AGENTS.md.
+-->
+
 # Which issue, spec section or RFC does this PR close?
 
 <!--
