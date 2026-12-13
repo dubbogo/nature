@@ -22,7 +22,7 @@
 //! against the module path of the file plus every inline `mod name { … }` block that surrounds
 //! them, so `super` is counted from where it is written: inside `mod nested { … }` one `super`
 //! reaches the file's module, not its parent. Module names are read as Unicode identifiers, since
-//! Rust accepts `mod 日本語 { … }` as readily as `mod nested { … }`.
+//! Rust accepts `mod λόγος { … }` as readily as `mod nested { … }`.
 //!
 //! Raw identifiers are normalised first (`crate::r#adapters` is `crate::adapters`), because they
 //! are a legal spelling and must not be a cheaper one.
@@ -710,7 +710,7 @@ fn strip_non_code(text: &str) -> String {
 /// A raw identifier is read as the name it spells: `r#adapters` yields `adapters`. Rust accepts
 /// both spellings, so a checker that knows only the plain one has a free bypass.
 ///
-/// The name is read as chars, not bytes: `mod 日本語 { … }` is a module like any other, and an
+/// The name is read as chars, not bytes: `mod λόγος { … }` is a module like any other, and an
 /// ASCII-only rule would leave it out of the module path.
 fn parse_ident(code: &str, position: usize) -> Option<(String, usize)> {
     let start = if code.get(position..position + 2) == Some("r#") {
@@ -1048,7 +1048,7 @@ fn parse_mod_head(code: &str, position: usize) -> Option<(String, usize)> {
     if code.get(position..position + 3) != Some("mod") {
         return None;
     }
-    // Right boundary: `module` / `mod_` continue the identifier, and so would `mod本`.
+    // Right boundary: `module` / `mod_` continue the identifier, and so would `modλ`.
     let after = position + 3;
     if code
         .get(after..)
@@ -2028,7 +2028,7 @@ mod tests {
         assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
     }
 
-    /// Rust identifiers are Unicode, so `mod 日本語 { … }` adds a level like any other module.
+    /// Rust identifiers are Unicode, so `mod λόγος { … }` adds a level like any other module.
     /// An ASCII-only rule drops it and invents a dependency.
     #[test]
     fn unicode_mod_name_adds_one_level() {
@@ -2036,7 +2036,7 @@ mod tests {
         minimal_tree(dir.path());
         write(
             &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
-            "mod 日本語 {\n    use super::super::adapters::storage;\n}\n",
+            "mod λόγος {\n    use super::super::adapters::storage;\n}\n",
         );
         let outcome = run(dir.path());
         assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);

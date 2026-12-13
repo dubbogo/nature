@@ -54,7 +54,7 @@
   `crate::adapters`；② **新增检出**——`src/lib.rs` / `src/main.rs` 的模块路径为空，旧实现里
   任何 `super` 链都因 `pops > module.len()` 被跳过，crate 根文件里的反向依赖从来不会被报出，
   现在会。同时：宏 token tree 里的 `mod` 不再按定义处当成模块，宏体内的 `super` 因展开点未定
-  不做判定（`crate::` 路径仍判定）；模块名按 Unicode 标识符读取（`mod 日本語` 与 `mod nested`
+  不做判定（`crate::` 路径仍判定）；模块名按 Unicode 标识符读取（`mod λόγος` 与 `mod nested`
   同等）。语料扩到 25 组（新增 `v20_inline_mod_super`、`v21_crate_root_inline_mod`、
   `v22_macro_mod_def_site`、`v23_unicode_mod_name`），单测新增 8 条。链长足以触顶的 `super`
   在两种解析下都会命中，因为链中每个 `super` 也各自作为链头解析。

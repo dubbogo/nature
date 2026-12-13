@@ -74,7 +74,7 @@ tests/fixtures/<case>/
 | `v20_inline_mod_super` | spec | `super::super::adapters` inside `mod nested { … }` stays in `domain` (not reported), while a real `crate::adapters` in a sibling file is (1 finding, not 2) |
 | `v21_crate_root_inline_mod` | spec | `src/lib.rs` holds `mod outer { mod inner { … } }`: the chain now reaches `crate::adapters`, a reverse dependency from the root layer that the file-path-only reading skipped |
 | `v22_macro_mod_def_site` | spec | A `mod` declared inside `macro_rules!` in `lib.rs` is not resolved at its definition site (1 finding from the real violation in `domain/`, not 2) |
-| `v23_unicode_mod_name` | spec | `mod 日本語 { … }` adds a level like any other module, so the block's `super` chain stays in `domain` (1 finding, not 2) |
+| `v23_unicode_mod_name` | spec | `mod λόγος { … }` adds a level like any other module, so the block's `super` chain stays in `domain` (1 finding, not 2) |
 | `v24_brace_group` | spec | A reverse dependency hidden in `crate::{contracts::Lane, adapters::storage}`: the group is expanded and `adapters` is found |
 | `v25_self_path` | spec | `use self::adapters::storage;` in `src/lib.rs` is `crate::adapters` and is reported; the same spelling inside `domain/mod.rs` stays in `domain` |
 | `v26_root_glob` | spec | `use crate::{*};` has no first segment; it expands to every registered product layer, so the root layer is reported against `domain`, `kernel`, `runtime` and `adapters` |
@@ -120,7 +120,7 @@ eleven places. Each difference is pinned by a case, so reverting one breaks the 
    wherever the expansion happens. This is a deliberate coverage gap: the gate does not expand
    macros, so it cannot know the call site.
 9. **Unicode module names.** Rust identifiers are Unicode. Reading module names as ASCII dropped
-   `mod 日本語 { … }` from the module path and reported an invented dependency (`v23`).
+   `mod λόγος { … }` from the module path and reported an invented dependency (`v23`).
 10. **`self` paths.** The oracle and the first Rust port only recognised `crate`, the crate's own
     name and `super`; `self` fell through and the dependency vanished. `self::…` now resolves
     against the module where it is written (`v25`). Inside a macro token tree it stays unjudged,
