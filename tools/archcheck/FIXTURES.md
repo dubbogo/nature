@@ -11,7 +11,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Oracle | `scripts/check_architecture.py` at commit `a94a097` (deleted by the port; recover with `git show a94a097:scripts/check_architecture.py`) |
 | Interpreter used to record the oracle cases | CPython 3.13.12 |
 | Recorded on | 2026-12-13 |
-| Spec-derived cases reviewed on | 2026-12-13 (review rounds `PR #2`, first and second pass) |
+| Spec-derived cases reviewed on | 2026-12-13 (review rounds `PR #2`, `PR #7`, and the self/glob follow-up) |
 
 A case's `expected/` files come from one of two sources, marked in the table below:
 
@@ -76,11 +76,13 @@ tests/fixtures/<case>/
 | `v22_macro_mod_def_site` | spec | A `mod` declared inside `macro_rules!` in `lib.rs` is not resolved at its definition site (1 finding from the real violation in `domain/`, not 2) |
 | `v23_unicode_mod_name` | spec | `mod 日本語 { … }` adds a level like any other module, so the block's `super` chain stays in `domain` (1 finding, not 2) |
 | `v24_brace_group` | spec | A reverse dependency hidden in `crate::{contracts::Lane, adapters::storage}`: the group is expanded and `adapters` is found |
+| `v25_self_path` | spec | `use self::adapters::storage;` in `src/lib.rs` is `crate::adapters` and is reported; the same spelling inside `domain/mod.rs` stays in `domain` |
+| `v26_root_glob` | spec | `use crate::{*};` has no first segment; it expands to every registered product layer, so the root layer is reported against `domain`, `kernel`, `runtime` and `adapters` |
 
 ## Deltas from the oracle
 
 The port keeps the oracle's rules, message wording and finding order, and deliberately differs in
-nine places. Each difference is pinned by a case, so reverting one breaks the corpus:
+eleven places. Each difference is pinned by a case, so reverting one breaks the corpus:
 
 1. **One-pass lexing.** The oracle removed line comments before string literals, so a `//` inside
    a string truncated the line. Code after such a string became invisible (`v11` used to pass
@@ -112,13 +114,22 @@ nine places. Each difference is pinned by a case, so reverting one breaks the co
    A chain long enough to touch the crate root is otherwise caught under either reading, because
    every `super` token in a chain is also parsed as its own head.
 8. **Macro token trees.** A `mod` inside `macro_rules!` is a module where the macro is expanded, not
-   where it is written, and a `super` there resolves against the expansion site. Treating the
+   where it is written, and a `super` / `self` there resolves against the expansion site. Treating the
    definition site as the module path invented a root-layer dependency for `v22`; such chains are now
    unjudged. `crate::` paths inside a macro body are still judged, because they resolve the same way
    wherever the expansion happens. This is a deliberate coverage gap: the gate does not expand
    macros, so it cannot know the call site.
 9. **Unicode module names.** Rust identifiers are Unicode. Reading module names as ASCII dropped
    `mod 日本語 { … }` from the module path and reported an invented dependency (`v23`).
+10. **`self` paths.** The oracle and the first Rust port only recognised `crate`, the crate's own
+    name and `super`; `self` fell through and the dependency vanished. `self::…` now resolves
+    against the module where it is written (`v25`). Inside a macro token tree it stays unjudged,
+    because the expansion site decides the module.
+11. **Root globs.** A bare `*` after a root (`crate::*`, `self::*`, `super::*`, and `{*}` groups)
+    has no first segment and used to produce no reference. It now expands to the module it globs:
+    the crate root yields every registered product layer (`v26`), a layer's own module yields that
+    layer, and an inline `mod` under the crate root stays in the root layer. `crate::*` is still
+    judged inside a macro; `self` / `super` token trees are not.
 
 Two smaller consequences:
 
@@ -150,10 +161,13 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Parse `mod` inside macro token trees as a module at the definition site | `v22_macro_mod_def_site` (1 finding → 2) |
 | Read module names as ASCII only | `v23_unicode_mod_name` (1 finding → 2) |
 | Ignore brace groups in a path root | `v24_brace_group` (exit 1 → 0) |
+| Treat `self` as an unrecognised root | `v25_self_path` (exit 1 → 0) |
+| Drop a bare root glob | `v26_root_glob` (exit 1 → 0) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
 `super` chains, inline `mod` resolution, macro token trees, Unicode module names, brace-group
-expansion, the composition-root split, the inline-path scan and word boundaries.
+expansion, `self` paths, root globs, the composition-root split, the inline-path scan and word
+boundaries.
 
 ## Why the tests need no Python
 

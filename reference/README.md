@@ -38,8 +38,8 @@ Apache-2.0 允许商用与修改，但**不允许去掉版权声明**，也不�
    `reference/mate/Cargo.toml` 被 cargo 当成游离 package 而报 workspace 归属错误。
 2. **不修改**：快照只读。需要改造时复制到 `crates/` 再改，不要就地编辑快照。
 3. **不纳入验收**：`cargo fmt --all`、`cargo clippy --workspace`、`cargo test --workspace`
-   只作用于 workspace 成员；`tools/archcheck` 只扫描 `crates/nature-core/src`，天然跳过
-   `reference/`，不要为了让它扫描这里而放宽扫描范围。
+   只作用于 workspace 成员；`tools/archcheck` 只扫描 `crates/` 下每个产品 crate 的
+   `src/`，天然跳过 `reference/`，不要为了让它扫描这里而放宽扫描范围。
 4. **不当作事实来源**：mate 的架构与本项目规格不同（单 crate、工单领域、`rusqlite`）。
    能否借鉴以 [../docs/MATE_REUSE.md](../docs/MATE_REUSE.md) 的逐文件结论为准。
 
