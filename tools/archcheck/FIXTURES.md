@@ -71,11 +71,15 @@ tests/fixtures/<case>/
 | `v17_nested_block_comment` | spec | `crate::adapters` between an inner and the outer comment terminator |
 | `v18_raw_identifier` | spec | `crate::r#adapters::storage` — a raw identifier is the same dependency as `crate::adapters` |
 | `v19_second_crate` | spec | A second product crate whose `domain/` imports `sqlx` and whose manifest declares `sha2`: both are found |
+| `v20_inline_mod_super` | spec | `super::super::adapters` inside `mod nested { … }` stays in `domain` (not reported), while a real `crate::adapters` in a sibling file is (1 finding, not 2) |
+| `v21_crate_root_inline_mod` | spec | `src/lib.rs` holds `mod outer { mod inner { … } }`: the chain now reaches `crate::adapters`, a reverse dependency from the root layer that the file-path-only reading skipped |
+| `v22_macro_mod_def_site` | spec | A `mod` declared inside `macro_rules!` in `lib.rs` is not resolved at its definition site (1 finding from the real violation in `domain/`, not 2) |
+| `v23_unicode_mod_name` | spec | `mod 日本語 { … }` adds a level like any other module, so the block's `super` chain stays in `domain` (1 finding, not 2) |
 
 ## Deltas from the oracle
 
 The port keeps the oracle's rules, message wording and finding order, and deliberately differs in
-four places. Each difference is pinned by a case, so reverting one breaks the corpus:
+nine places. Each difference is pinned by a case, so reverting one breaks the corpus:
 
 1. **One-pass lexing.** The oracle removed line comments before string literals, so a `//` inside
    a string truncated the line. Code after such a string became invisible (`v11` used to pass
@@ -95,6 +99,25 @@ four places. Each difference is pinned by a case, so reverting one breaks the co
 6. **Scan scope.** The oracle scanned `crates/nature-core/src` and read that one manifest. A second
    product crate was therefore outside every check, with no warning: `v19` keeps both its
    dependency and its storage-driver violation visible. Crates are now discovered from `crates/`.
+7. **Inline `mod` blocks.** `super` is counted from where it is written, so a `mod name { … }` block
+   adds a level. Two consequences, in opposite directions, both pinned:
+
+   - removed false positive: reading only the file path popped one level too many and reported a
+     dependency on `adapters` that was really the current layer (`v20`);
+   - added detection: in `src/lib.rs` / `src/main.rs` the module path is empty, so the old reading
+     skipped every `super` chain (`pops > module.len()` with `len == 0`) and never reported a
+     reverse dependency from the root layer. With blocks counted, `v21` is reachable and reported.
+
+   A chain long enough to touch the crate root is otherwise caught under either reading, because
+   every `super` token in a chain is also parsed as its own head.
+8. **Macro token trees.** A `mod` inside `macro_rules!` is a module where the macro is expanded, not
+   where it is written, and a `super` there resolves against the expansion site. Treating the
+   definition site as the module path invented a root-layer dependency for `v22`; such chains are now
+   unjudged. `crate::` paths inside a macro body are still judged, because they resolve the same way
+   wherever the expansion happens. This is a deliberate coverage gap: the gate does not expand
+   macros, so it cannot know the call site.
+9. **Unicode module names.** Rust identifiers are Unicode. Reading module names as ASCII dropped
+   `mod 日本語 { … }` from the module path and reported an invented dependency (`v23`).
 
 Two smaller consequences:
 
@@ -121,9 +144,14 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Read no paths at all | `c0_pass` (edge count 2 → 0) |
 | Stop stripping the `r#` prefix in path segments | `v18_raw_identifier` (exit 1 → 0) |
 | Discover only `crates/nature-core` | `v19_second_crate` (exit 1 → 0) |
+| Resolve `super` against the file path instead of the enclosing inline `mod` | `v20_inline_mod_super` (1 finding → 2) |
+| Skip inline blocks entirely, i.e. the old file-path reading | `v21_crate_root_inline_mod` (exit 1 → 0) |
+| Parse `mod` inside macro token trees as a module at the definition site | `v22_macro_mod_def_site` (1 finding → 2) |
+| Read module names as ASCII only | `v23_unicode_mod_name` (1 finding → 2) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
-`super` chains, the composition-root split, the inline-path scan and word boundaries.
+`super` chains, inline `mod` resolution, macro token trees, Unicode module names, the
+composition-root split, the inline-path scan and word boundaries.
 
 ## Why the tests need no Python
 

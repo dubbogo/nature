@@ -32,8 +32,11 @@ crates/nature-core/src/
 这些规则不是约定，而是由 `tools/archcheck`（`cargo run --locked --quiet -p nature-archcheck`）校验。
 它读取的不是 `use` 语句，而是剥离注释与字面量之后的整份代码：表达式里的
 `crate::adapters::storage::SqliteRepo::new()`、`super::super::adapters` 与
-`use crate::adapters::storage;` 被同等对待（`super` 按文件所在模块路径解析）；
-raw identifier 先归一再判定（`crate::r#adapters` 就是 `crate::adapters`）。
+`use crate::adapters::storage;` 被同等对待（`super` 按**书写位置**的模块路径解析，
+内联 `mod name { … }` 块算作一个层级，所以块内的 `super` 从块出发计数，模块名按 Unicode
+标识符读取）；raw identifier 先归一再判定（`crate::r#adapters` 就是 `crate::adapters`）。
+宏 token tree 是例外：`macro_rules!` 定义体与 `name!( … )` 调用体里的 `mod` 只在展开处成立，
+其中的 `super` 因展开点未定而不判定（门禁不展开宏，属已知覆盖缺口），但 `crate::` 路径仍判定。
 脚本同时检查：
 
 - `contracts/` 中不出现 `sqlx` / `rusqlite` / `reqwest` / `rmcp` / `agent_client_protocol`、

@@ -19,6 +19,10 @@
 //! A third kind pins rules the Python gate could not express at all (raw identifiers as path
 //! segments, every product crate under `crates/` rather than only `nature-core`).
 //!
+//! A fourth kind pins defects this port introduced on its own, found in review: `super` resolved
+//! against the file path instead of the enclosing inline `mod` block, `mod` inside a macro body
+//! treated as a module at its definition site, and module names read as ASCII only.
+//!
 //! These tests need no Python interpreter: the expectations are committed artefacts.
 
 use std::path::{Path, PathBuf};
@@ -27,7 +31,7 @@ use std::process::Command;
 use nature_archcheck::{Outcome, run};
 
 /// Number of cases the corpus must contain. A shrunk corpus is a failure, not a smaller run.
-const EXPECTED_CASES: usize = 21;
+const EXPECTED_CASES: usize = 25;
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

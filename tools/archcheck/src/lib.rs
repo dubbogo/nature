@@ -19,12 +19,25 @@
 //!
 //! Layer references are read from the whole file, not only from `use` statements: inline paths
 //! such as `crate::adapters::storage::SqliteRepo::new()` are dependencies too. Paths are resolved
-//! against the module path of the file, so `super::super::adapters` is checked exactly like
-//! `crate::adapters`. Raw identifiers are normalised first (`crate::r#adapters` is
-//! `crate::adapters`), because they are a legal spelling and must not be a cheaper one. The one
-//! assumption is one module per file: a `super` written inside a nested `mod { … }` block is
-//! resolved from the file's own module path, not from the block's. `crate::` and own-name paths
-//! do not depend on that assumption.
+//! against the module path of the file plus every inline `mod name { … }` block that surrounds
+//! them, so `super` is counted from where it is written: inside `mod nested { … }` one `super`
+//! reaches the file's module, not its parent. Module names are read as Unicode identifiers, since
+//! Rust accepts `mod 日本語 { … }` as readily as `mod nested { … }`.
+//!
+//! Raw identifiers are normalised first (`crate::r#adapters` is `crate::adapters`), because they
+//! are a legal spelling and must not be a cheaper one.
+//!
+//! Macro token trees are skipped as a unit. A `mod` written inside `macro_rules!` only becomes a
+//! module where the macro is expanded, and a `super` there resolves against the expansion site, so
+//! neither belongs to the file it is written in. Those `super` chains are left unjudged rather than
+//! guessed from the definition site — a wrong module path reports a dependency that does not exist,
+//! and reporting nothing is the honest answer for code the checker cannot see through. `crate::` and
+//! own-name paths are still judged inside a macro body, because they mean the same thing wherever
+//! the macro expands.
+//!
+//! Counting a `super` chain from the written position also reaches the root of a file that *is* the
+//! root (`src/lib.rs`, `src/main.rs`), which the earlier file-path-only reading skipped entirely.
+//! So this rule both removes invented dependencies and adds real ones at the crate root.
 //!
 //! Product crates are discovered from the filesystem rather than from a fixed path: every
 //! directory under `crates/` that declares a `Cargo.toml` is scanned, so a crate added in a later
@@ -120,7 +133,7 @@ const LAYER_HINT: &[(&str, &str)] = &[
     ),
     (
         "",
-        "main.rs only loads configuration and starts up; it carries no business logic.",
+        "the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.",
     ),
 ];
 
@@ -696,21 +709,52 @@ fn strip_non_code(text: &str) -> String {
 ///
 /// A raw identifier is read as the name it spells: `r#adapters` yields `adapters`. Rust accepts
 /// both spellings, so a checker that knows only the plain one has a free bypass.
+///
+/// The name is read as chars, not bytes: `mod 日本語 { … }` is a module like any other, and an
+/// ASCII-only rule would leave it out of the module path.
 fn parse_ident(code: &str, position: usize) -> Option<(String, usize)> {
-    let bytes = code.as_bytes();
     let start = if code.get(position..position + 2) == Some("r#") {
         position + 2
     } else {
         position
     };
-    if start >= bytes.len() || !(bytes[start] == b'_' || bytes[start].is_ascii_alphabetic()) {
+    let mut chars = code.get(start..)?.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_ident_start_char(first) {
         return None;
     }
-    let mut end = start + 1;
-    while end < bytes.len() && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric()) {
-        end += 1;
+    let mut end = start + first.len_utf8();
+    for (offset, ch) in chars {
+        if !is_ident_continue_char(ch) {
+            break;
+        }
+        end = start + offset + ch.len_utf8();
     }
     Some((code[start..end].to_string(), end))
+}
+
+/// Whether `ch` may start an identifier.
+///
+/// `is_alphabetic` is not exactly the Unicode `XID_Start` table Rust uses, but it is the right
+/// side of the line to err on: a name this accepts but Rust rejects cannot appear in compiled code,
+/// while a name this rejects would silently drop a module level and invent a dependency.
+fn is_ident_start_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+/// Whether `position` starts a token, i.e. the character before it cannot continue an identifier.
+fn ident_start_at(code: &str, position: usize) -> bool {
+    match code
+        .get(..position)
+        .and_then(|prefix| prefix.chars().next_back())
+    {
+        Some(previous) => !is_ident_continue_char(previous),
+        None => true,
+    }
 }
 
 /// Reads `::name` segments starting at `position`, allowing whitespace around `::`.
@@ -741,13 +785,237 @@ fn parse_segments(code: &str, position: usize) -> Vec<String> {
     segments
 }
 
+/// One inline `mod name { … }` block: the byte range of its body and the level it adds.
+struct InlineMod {
+    /// Index of the first byte inside the braces.
+    start: usize,
+    /// Index of the closing brace, or the end of the text when it is missing.
+    end: usize,
+    name: String,
+}
+
+/// Every inline `mod name { … }` block in `code`, in source order.
+///
+/// `super` is counted from where it is written, so a block's name belongs to the module path of
+/// everything inside it. A declaration without a body (`mod name;`) adds no level here: its
+/// contents live in a different file, which is resolved from its own path.
+///
+/// Comments and literals are already blanked out, so a brace inside them cannot disturb the depth
+/// count. `macro_trees` covers the other way a `mod` token can appear without being a module at
+/// this position: a token tree is skipped whole, because it is only a module where it is expanded.
+fn inline_modules(code: &str, macro_trees: &[(usize, usize)]) -> Vec<InlineMod> {
+    let bytes = code.as_bytes();
+    let mut blocks: Vec<InlineMod> = Vec::new();
+    // Index into `blocks` plus the brace depth of the body that opened it.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    let mut tree = 0usize;
+
+    while index < bytes.len() {
+        if let Some(&(start, end)) = macro_trees.get(tree)
+            && index >= start
+            && index < end
+        {
+            index = end;
+            tree += 1;
+            continue;
+        }
+
+        match bytes[index] {
+            b'{' => {
+                depth += 1;
+                if let Some(name) = pending.take() {
+                    blocks.push(InlineMod {
+                        start: index + 1,
+                        end: code.len(),
+                        name,
+                    });
+                    open.push((blocks.len() - 1, depth));
+                }
+                index += 1;
+            }
+            b'}' => {
+                if open
+                    .last()
+                    .is_some_and(|(_, open_depth)| *open_depth == depth)
+                {
+                    let (block, _) = open.pop().expect("checked by is_some_and");
+                    blocks[block].end = index;
+                }
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => match parse_mod_head(code, index) {
+                Some((name, body)) => {
+                    pending = Some(name);
+                    index = body;
+                }
+                None => index += char_len(bytes, index),
+            },
+        }
+    }
+
+    blocks
+}
+
+/// Byte ranges of the token trees that a macro takes as input.
+///
+/// Both sides are covered: a `macro_rules! name { … }` definition and a `name! { … }` /
+/// `name!( … )` / `name![ … ]` invocation. What is inside such a range is not parsed Rust at this
+/// position — it becomes code only where the macro is expanded — so treating a `mod` or a `super`
+/// there as if it belonged to this file is wrong in both directions: it invents modules that are
+/// declared elsewhere and resolves paths against a module path the expansion site decides.
+///
+/// A `macro_rules!` body is a token tree like any other, so one rule covers both: an identifier
+/// followed by `!` followed by a delimiter. `a != b` does not qualify, because `=` is not a
+/// delimiter, and `#![…]` does not, because no identifier precedes the `!`.
+fn macro_trees(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        if !ident_start_at(code, index) {
+            index += char_len(bytes, index);
+            continue;
+        }
+        let Some((name, after_name)) = parse_ident(code, index) else {
+            index += char_len(bytes, index);
+            continue;
+        };
+
+        let mut cursor = skip_whitespace(bytes, after_name);
+        if bytes.get(cursor) != Some(&b'!') {
+            index = after_name;
+            continue;
+        }
+        cursor = skip_whitespace(bytes, cursor + 1);
+        // `macro_rules! name { … }` names the macro before its body.
+        if name == "macro_rules"
+            && let Some((_, after_macro_name)) = parse_ident(code, cursor)
+        {
+            cursor = skip_whitespace(bytes, after_macro_name);
+        }
+        if !matches!(bytes.get(cursor), Some(b'{') | Some(b'(') | Some(b'[')) {
+            index = after_name;
+            continue;
+        }
+
+        let Some(end) = matching_delimiter(code, cursor) else {
+            // Unbalanced input: the rest cannot be judged by position, so treat it as macro input.
+            ranges.push((cursor, code.len()));
+            break;
+        };
+        ranges.push((cursor, end));
+        index = end;
+    }
+
+    ranges
+}
+
+/// Index just past the delimiter pair that opens at `open`, or `None` when it never closes.
+///
+/// Delimiter kinds are counted together rather than matched pairwise: the goal is to find the end
+/// of a balanced token tree, and any mismatch that survives this count is not valid Rust either
+/// way.
+fn matching_delimiter(code: &str, open: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    if !matches!(bytes.get(open), Some(b'{') | Some(b'(') | Some(b'[')) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+        index += char_len(bytes, index);
+    }
+    None
+}
+
+/// Whether `offset` lies inside one of the macro token trees, i.e. is not code at this position.
+fn inside_macro(macro_trees: &[(usize, usize)], offset: usize) -> bool {
+    macro_trees
+        .iter()
+        .any(|&(start, end)| start <= offset && offset < end)
+}
+
+/// The name of an inline module whose header starts at `position`, plus the index of its `{`.
+///
+/// `None` when `position` is not the start of a `mod name {` header, which is the common case.
+fn parse_mod_head(code: &str, position: usize) -> Option<(String, usize)> {
+    let bytes = code.as_bytes();
+    // `r#mod` is an identifier spelled `mod`, not the keyword: the name starts two bytes earlier.
+    if position >= 2 && bytes[position - 2] == b'r' && bytes[position - 1] == b'#' {
+        return None;
+    }
+    // Left boundary: `smod` / `my_mod` are identifiers, not the keyword.
+    if !ident_start_at(code, position) {
+        return None;
+    }
+    if code.get(position..position + 3) != Some("mod") {
+        return None;
+    }
+    // Right boundary: `module` / `mod_` continue the identifier, and so would `mod本`.
+    let after = position + 3;
+    if code
+        .get(after..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(is_ident_continue_char)
+    {
+        return None;
+    }
+
+    let mut cursor = skip_whitespace(bytes, after);
+    let (name, end) = parse_ident(code, cursor)?;
+    cursor = skip_whitespace(bytes, end);
+    (bytes.get(cursor) == Some(&b'{')).then_some((name, cursor))
+}
+
+fn skip_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+/// Module path in effect at `offset`: the file's own path plus every inline block containing it.
+///
+/// Blocks are collected when their `{` is reached, so source order is also nesting order and the
+/// names append from the outermost inwards.
+fn module_at(base: &[String], inline: &[InlineMod], offset: usize) -> Vec<String> {
+    let mut module = base.to_vec();
+    for block in inline {
+        if block.start <= offset && offset < block.end {
+            module.push(block.name.clone());
+        }
+    }
+    module
+}
+
 /// Every layer reference in `code`, with `super` chains resolved against `module`.
+///
+/// `module` is the path of the file; `inline` holds the `mod name { … }` blocks inside it, so a
+/// `super` is counted from the block it is written in rather than from the file. A chain that pops
+/// past the crate root cannot compile, and is skipped rather than treated as the root.
 ///
 /// `path_root_re` is built per crate because the crate's own name starts a crate-relative path
 /// just like `crate` does.
 fn layer_references(
     code: &str,
     module: &[String],
+    inline: &[InlineMod],
+    macro_trees: &[(usize, usize)],
     path_root_re: &Regex,
     own_name: &str,
 ) -> Vec<LayerReference> {
@@ -764,6 +1032,13 @@ fn layer_references(
             "crate" => (Vec::new(), segments.as_slice()),
             name if name == own_name => (Vec::new(), segments.as_slice()),
             "super" => {
+                // Where a macro is expanded decides what `super` means, and expansion is not part
+                // of this text. Guessing the definition site is wrong in both directions, so the
+                // chain is left unjudged instead of being reported from the wrong module.
+                if inside_macro(macro_trees, mat.start()) {
+                    continue;
+                }
+                let module = module_at(module, inline, mat.start());
                 // The keyword itself pops one level, and every `super` segment pops one more.
                 let pops = 1 + segments
                     .iter()
@@ -867,7 +1142,10 @@ fn check_layer_direction(
     };
 
     let module = module_path(src, path);
-    for reference in layer_references(code, &module, path_root_re, own_name) {
+    let macro_trees = macro_trees(code);
+    let inline = inline_modules(code, &macro_trees);
+    for reference in layer_references(code, &module, &inline, &macro_trees, path_root_re, own_name)
+    {
         let target = reference.layer;
         // Registered layers are checked even before their directory exists: Phase 0 has only
         // some layers, and skipping on "directory exists" would let a reverse dependency written
@@ -1200,6 +1478,156 @@ mod tests {
             "stderr: {}",
             outcome.stderr
         );
+    }
+
+    /// A chain long enough to reach the crate root is reported even from inside nested inline
+    /// blocks. This direction is not what block tracking adds — every `super` token in the chain
+    /// is also parsed as its own head, so a chain reaching the root is caught under either reading
+    /// — but it must not regress: the deeper path must not make the gate silent.
+    #[test]
+    fn deep_super_chain_inside_inline_mods_still_reaches_adapters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod nested {\n    mod deeper {\n        \
+             use super::super::super::super::adapters::storage;\n    }\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains(
+                "crates/nature-core/src/domain/task_fsm.rs:3: `domain` must not depend on \
+                 `adapters`"
+            ),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// What block tracking actually fixes: `super::super::adapters` written one block in resolves
+    /// to `crate::domain::adapters`, which is the layer it is already in. Reading the file path
+    /// instead of the block path pops one level too many and invents a dependency on `adapters` —
+    /// a false positive that trains reviewers to ignore the gate.
+    #[test]
+    fn super_inside_inline_mod_is_not_over_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod nested {\n    use super::super::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// A module named with a raw identifier is the same module: `mod r#nested { … }` adds one
+    /// level, and the name is read as `nested`. Same shape as the over-report case, so a name that
+    /// is not tracked shows up as an invented violation.
+    #[test]
+    fn raw_identifier_mod_name_adds_one_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod r#nested {\n    use super::super::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// `crate::` paths do not depend on the module path at all, so an inline `mod` must not shift
+    /// them: the reverse dependency is still reported from inside the block.
+    #[test]
+    fn crate_path_inside_inline_mod_is_still_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod nested {\n    use crate::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+    }
+
+    /// A crate-root file has an empty module path, so under the old reading every `super` chain
+    /// was skipped (`pops > module.len()` with `len == 0`). Two inline blocks put the chain back
+    /// in reach of `crate::adapters`, which is a reverse dependency from the root layer — a new
+    /// detection, not a removed false positive.
+    #[test]
+    fn crate_root_inline_mod_super_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "pub mod contracts;\n\nmod outer {\n    mod inner {\n        \
+             use super::super::adapters::storage;\n    }\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`src root` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// A `mod` inside a macro body is a module where the macro is expanded, not where it is
+    /// written. Judging it at the definition site turns a call from a submodule into a dependency
+    /// the root layer does not have.
+    #[test]
+    fn macro_body_mod_is_not_resolved_at_the_definition_site() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "pub mod contracts;\npub mod domain;\n\nmacro_rules! make {\n    () => {\n        \
+             mod nested {\n            use super::super::adapters::storage;\n        }\n    };\n}\n",
+        );
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "pub mod adapters;\npub mod task_fsm;\n",
+        );
+        write(
+            &dir.path().join("crates/nature-core/src/domain/adapters.rs"),
+            "pub struct Storage;\n",
+        );
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "make!();\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// Skipping macro token trees must not silence `crate::` paths inside them: a macro that
+    /// names `crate::adapters` depends on `adapters` wherever it is expanded.
+    #[test]
+    fn crate_path_inside_macro_body_is_still_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "macro_rules! bad {\n    () => {\n        use crate::adapters::storage;\n    };\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+    }
+
+    /// Rust identifiers are Unicode, so `mod 日本語 { … }` adds a level like any other module.
+    /// An ASCII-only rule drops it and invents a dependency.
+    #[test]
+    fn unicode_mod_name_adds_one_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/task_fsm.rs"),
+            "mod 日本語 {\n    use super::super::adapters::storage;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
     }
 
     /// Spec §3.2 item 6: bootstrap may wire adapters only in the composition root.
