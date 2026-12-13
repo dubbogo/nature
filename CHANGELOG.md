@@ -34,6 +34,9 @@
 
 ### Changed
 
+- CI 的 sqlx 离线元数据检测现在也识别 `[dependencies.sqlx]` 表头声明；步骤内加入三种合法
+  TOML 写法与注释行的回归断言，避免 Phase 4 漏提交 `.sqlx/` 时被静默跳过。
+  `IMPLEMENTATION_PLAN.md` 与 `.gitattributes` 中的验收命令同步为规格 §18.3 的完整形式。
 - 架构门禁改为按代码判定：`tools/archcheck` 现在从剥离注释与字面量后的整份源码读取分层引用，
   表达式里的 `crate::adapters::…`、`super` 链（按文件模块路径解析）与 `use` 语句同等对待；
   `bootstrap/` 只有 `composition_root.rs` 可以引用 `adapters/`（§3.2 第 6 条落到文件粒度）；

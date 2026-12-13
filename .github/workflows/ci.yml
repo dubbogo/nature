@@ -93,7 +93,26 @@ jobs:
       - name: Verify sqlx offline metadata
         if: matrix.check == 'test'
         run: |
-          if grep -R -q -E --include=Cargo.toml '^[[:space:]]*sqlx([[:space:]]*=|\.)' crates; then
+          sqlx_dep_pattern='^[[:space:]]*(\[[^]]*sqlx[^]]*\]|sqlx([[:space:]]*=|\.))'
+          # Keep the detector honest: all valid Cargo.toml spellings must be found,
+          # and a commented-out dependency must not trip the gate.
+          if ! printf '%s\n' '[dependencies.sqlx]' 'version = "0.9"' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector missed a [dependencies.sqlx] table header"
+            exit 1
+          fi
+          if ! printf '%s\n' '[dependencies]' 'sqlx = "0.9"' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector missed an inline sqlx dependency"
+            exit 1
+          fi
+          if ! printf '%s\n' '[dependencies]' 'sqlx.workspace = true' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector missed an inherited sqlx dependency"
+            exit 1
+          fi
+          if printf '%s\n' '[dependencies]' '# sqlx = "0.9"' 'tokio = "1"' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector matched a commented-out dependency"
+            exit 1
+          fi
+          if grep -R -q -E --include=Cargo.toml "$sqlx_dep_pattern" crates; then
             if [ ! -d .sqlx ]; then
               echo "::error::sqlx is used but .sqlx/ is missing; run cargo sqlx prepare and commit the metadata."
               exit 1
