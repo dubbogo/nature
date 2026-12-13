@@ -55,6 +55,38 @@ Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；Phase 0 的完整允许清单见规格 §16。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 
+## 架构门禁（固定门禁）
+
+`tools/archcheck`（二进制 `nature-archcheck`）是 Phase 0 交付的强制门禁，**后续每个阶段都必须保持绿色**；它不是可选的辅助脚本，也不允许用 `if:`、`continue-on-error` 或注释放宽。
+
+**运行方式**
+
+- 根目录：`cargo run --locked --quiet -p nature-archcheck`
+- 任意目录或子树：`nature-archcheck [--root <dir> | --root=<dir>]`；不带 `--root` 时从当前目录向上找到 workspace 根。
+- 退出码：`0` 无违规；`1` 有违规（逐条输出 `文件:行:原因`）；`2` 参数错误。判定只看 exit code，输出用于定位。
+- 只读：不写任何文件，可安全地在只读工作区、CI 与一次性副本中运行。
+
+**边界规则（扫描范围）**
+
+- 扫描 `crates/` 下每个声明了 `Cargo.toml` 的产品 crate，按目录发现，不硬编码 crate 名；新增产品 crate 自动纳入。
+- 不扫描 `tools/`、`reference/`、`target/`：`tools/` 是工具 crate，`reference/` 是只读快照。
+- 产品 crate 缺 `src/` 直接失败，不会退化成「扫描 0 个文件」；`crates/` 下没有任何产品 crate 时同样失败。
+- 根 `Cargo.toml` 必须声明 `exclude = ["reference"]`。
+
+**判定内容**
+
+1. 依赖方向（规格 §3.2），包含 `main.rs` 作为根层的限制（只允许 `contracts`、`bootstrap`）。
+2. `contracts/` 的 Ports 纯度与外部 crate 白名单（规格 §4.6）；注释与字面量里的同名词不算，代码中以任何路径形式出现的都算。
+3. 存储驱动只出现在 `adapters/storage/`（规格 §11.1）。
+4. `bootstrap/` 中只有 `composition_root.rs` 可以引用 `adapters/`。
+5. 每个产品 crate 的直接依赖落在当前阶段的允许清单内（Phase 0 见规格 §16）。`tools/` 下的工具 crate 不受该清单限制，但不得被 `crates/` 引用。
+
+**扩展契约（改门禁时必须同时做到）**
+
+- 每条新规则或行为变化都要有对应语料：新增或修改 `tools/archcheck/tests/fixtures/vNN_*/{tree,expected}`，同步 `FIXTURES.md` 的用例行与「把这项检查改坏时哪个用例会失败」的负控行，并让 `EXPECTED_CASES` 等于实际用例目录数。
+- 语料经公开入口 `run()` 逐字节比较 exit code / stdout / stderr，不测内部 helper；期望输出必须由真实二进制生成，不得手写猜测。
+- 进入新阶段、引入该阶段依赖时，必须在**同一个 PR** 内把门禁的依赖允许清单相位化，并同步规格 §16；否则 architecture job 会直接失败。
+
 ## 技术约束
 
 - **工具链**：`rust-toolchain.toml` 固定 `1.95.0`，含 `rustfmt`、`clippy`。缺组件先 `rustup component add`，不得跳过检查。
@@ -74,6 +106,8 @@ cargo run --locked --quiet -p nature-archcheck
 ```
 
 新增命令先确认在本地可复现，再写入本文件与 CI。
+
+CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `crates/` 下出现 `sqlx` 依赖时要求提交与 `SQLX_OFFLINE=true` 一致的 `.sqlx/`，当前 Phase 0 走 not-applicable 分支。它是 CI 附加门禁，不属于本地 Phase 0 验收命令。
 
 ## 语言规则
 
