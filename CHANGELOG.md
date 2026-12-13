@@ -34,6 +34,11 @@
 
 ### Changed
 
+- 架构门禁补齐 `self::` 与根 glob 判定：`self::…` 按书写处模块解析，宏 token tree 内仍因
+  展开点未定不判定；`crate::*` / `self::*` / `super::*` 及 `{*}` 分组形式不再被静默跳过，
+  根 glob 按所有已注册产品层展开。回归语料增至 28 组（新增 `v25_self_path`、`v26_root_glob`）。
+- 修正文档中“`tools/archcheck` 只扫描 `crates/nature-core/src`”的过期描述，并同步
+  `reference/README.md`、`docs/MIGRATION.md` 与 `tools/archcheck/FIXTURES.md` 的语料来源。
 - 架构门禁展开花括号分组路径：`crate::{adapters::storage}`、嵌套分组与分组内的 `super` 链
   现在等同于逐条平铺写法，分组中每一项都会被判定，同一根下重复的目标层只报一次；回归语料
   增至 26 组（新增 `v24_brace_group`）。此前分组路径被静默跳过，可绕过 §3.2 依赖方向。

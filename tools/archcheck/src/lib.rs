@@ -781,13 +781,25 @@ fn matching_brace(code: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// One `::`-separated path alternative.
+///
+/// `glob` records a trailing `*`. A bare glob has no segments, so the caller must decide whether
+/// it names the crate root, the current module or a parent module. A glob after a named segment
+/// keeps that segment; the leading layer is still the first one.
+#[derive(Debug, Eq, PartialEq)]
+struct PathChain {
+    segments: Vec<String>,
+    glob: bool,
+}
+
 /// Every `::`-separated segment chain starting at `position`.
 ///
 /// Brace groups multiply the alternatives: `::adapters::{storage, mcp}` yields
 /// `[["adapters", "storage"], ["adapters", "mcp"]]`, and `::{adapters::storage, contracts::Lane}`
-/// yields `[["adapters", "storage"], ["contracts", "Lane"]]`. Groups nest. A trailing glob or
-/// alias is ignored because neither changes the leading layer.
-fn parse_paths(code: &str, position: usize) -> Vec<Vec<String>> {
+/// yields `[["adapters", "storage"], ["contracts", "Lane"]]`. Groups nest. A trailing alias is
+/// ignored because it does not change the leading layer; a trailing glob is kept so a bare `*`
+/// can be resolved by the caller instead of vanishing.
+fn parse_paths(code: &str, position: usize) -> Vec<PathChain> {
     let bytes = code.as_bytes();
     let cursor = skip_whitespace(bytes, position);
     if code.get(cursor..cursor + 2) != Some("::") {
@@ -797,12 +809,18 @@ fn parse_paths(code: &str, position: usize) -> Vec<Vec<String>> {
 }
 
 /// Parses one or more chains beginning at `position` with either an identifier or a brace group.
-fn parse_chain(code: &str, position: usize) -> Vec<Vec<String>> {
+fn parse_chain(code: &str, position: usize) -> Vec<PathChain> {
     let bytes = code.as_bytes();
     let cursor = skip_whitespace(bytes, position);
 
     if bytes.get(cursor) == Some(&b'{') {
         return parse_group(code, cursor);
+    }
+    if bytes.get(cursor) == Some(&b'*') {
+        return vec![PathChain {
+            segments: Vec::new(),
+            glob: true,
+        }];
     }
     let Some((segment, end)) = parse_ident(code, cursor) else {
         return Vec::new();
@@ -810,26 +828,35 @@ fn parse_chain(code: &str, position: usize) -> Vec<Vec<String>> {
 
     let probe = skip_whitespace(bytes, end);
     if code.get(probe..probe + 2) != Some("::") {
-        return vec![vec![segment]];
+        return vec![PathChain {
+            segments: vec![segment],
+            glob: false,
+        }];
     }
 
     let tails = parse_chain(code, probe + 2);
     if tails.is_empty() {
-        return vec![vec![segment]];
+        return vec![PathChain {
+            segments: vec![segment],
+            glob: false,
+        }];
     }
     tails
         .into_iter()
         .map(|mut tail| {
-            let mut chain = Vec::with_capacity(tail.len() + 1);
-            chain.push(segment.clone());
-            chain.append(&mut tail);
-            chain
+            let mut segments = Vec::with_capacity(tail.segments.len() + 1);
+            segments.push(segment.clone());
+            segments.append(&mut tail.segments);
+            PathChain {
+                segments,
+                glob: tail.glob,
+            }
         })
         .collect()
 }
 
 /// Expands a `{ item, item, ... }` group whose opening brace is at `open`.
-fn parse_group(code: &str, open: usize) -> Vec<Vec<String>> {
+fn parse_group(code: &str, open: usize) -> Vec<PathChain> {
     let Some(close) = matching_brace(code, open) else {
         return Vec::new();
     };
@@ -1058,15 +1085,22 @@ fn module_at(base: &[String], inline: &[InlineMod], offset: usize) -> Vec<String
     module
 }
 
-/// Every layer reference in `code`, with `super` chains resolved against `module`.
+/// Every layer reference in `code`, with `self` and `super` resolved against `module`.
 ///
 /// `module` is the path of the file; `inline` holds the `mod name { … }` blocks inside it, so a
-/// `super` is counted from the block it is written in rather than from the file. A chain that pops
-/// past the crate root cannot compile, and is skipped rather than treated as the root.
+/// relative path is counted from the block it is written in rather than from the file. A `super`
+/// chain that pops past the crate root cannot compile, and is skipped rather than treated as the
+/// root. `self` and `super` inside a macro token tree are unjudged because the expansion site
+/// decides their module; `crate` / own-name paths stay judgeable because the expansion cannot
+/// change their meaning.
 ///
 /// `path_root_re` is built per crate because the crate's own name starts a crate-relative path
 /// just like `crate` does. Brace-grouped paths are expanded into one reference per item, so a
 /// dependency hidden inside `crate::{adapters::…}` is judged exactly like `crate::adapters::…`.
+/// A bare glob (`crate::*`, `self::*`, `super::*`, or a `{*}` group) has no first segment. It is
+/// expanded to the module it globs: the crate root yields every registered product layer, a
+/// layer's own module yields that layer, and an inline module under the crate root stays in the
+/// root layer.
 fn layer_references(
     code: &str,
     module: &[String],
@@ -1082,10 +1116,18 @@ fn layer_references(
         // A group can mention the same layer twice (`adapters::{storage, mcp}`). One reference
         // per layer keeps the finding list as short as the oracle's set of referenced layers.
         let mut seen = BTreeSet::new();
-        for segments in parse_paths(code, mat.end()) {
+        for chain in parse_paths(code, mat.end()) {
+            let PathChain { segments, glob } = chain;
             let (base, rest) = match keyword {
                 "crate" => (Vec::new(), segments.as_slice()),
                 name if name == own_name => (Vec::new(), segments.as_slice()),
+                "self" => {
+                    // A macro expands somewhere else, so `self` there is not this module.
+                    if inside_macro(macro_trees, mat.start()) {
+                        continue;
+                    }
+                    (module_at(module, inline, mat.start()), segments.as_slice())
+                }
                 "super" => {
                     // Where a macro is expanded decides what `super` means, and expansion is not part
                     // of this text. Guessing the definition site is wrong in both directions, so the
@@ -1110,6 +1152,20 @@ fn layer_references(
                 _ => continue,
             };
 
+            // A bare glob names the module itself rather than a segment below it. It therefore
+            // has no leading layer to resolve; expand it to the layers that module can contain.
+            if glob && rest.is_empty() {
+                for layer in glob_layers(&base, module.first()) {
+                    if seen.insert(layer.clone()) {
+                        references.push(LayerReference {
+                            offset: mat.start(),
+                            layer,
+                        });
+                    }
+                }
+                continue;
+            }
+
             let mut resolved = base;
             resolved.extend(rest.iter().cloned());
             let Some(layer) = resolved.first() else {
@@ -1126,6 +1182,26 @@ fn layer_references(
     }
 
     references
+}
+
+/// Layers a bare glob can reach.
+///
+/// A glob of the crate root (`crate::*`, `self::*` at `lib.rs` / `main.rs`, `super::*` from a
+/// layer root) can import every product layer, so each registered non-root layer is a target.
+/// A glob inside a layer's own module stays in that layer. An inline `mod` under the crate root
+/// is part of the root layer, so it has no non-root layer to report.
+fn glob_layers(base: &[String], file_layer: Option<&String>) -> Vec<String> {
+    if base.is_empty() {
+        return LAYER_DEPS
+            .iter()
+            .map(|(name, _)| (*name).to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+    }
+    if file_layer.is_none() {
+        return Vec::new();
+    }
+    vec![base[0].clone()]
 }
 
 /// Splits the items of a `use` brace group on top-level commas.
@@ -1573,10 +1649,203 @@ mod tests {
         assert_eq!(
             paths,
             vec![
-                vec!["contracts".to_string(), "Lane".to_string()],
-                vec!["adapters".to_string(), "storage".to_string()],
-                vec!["adapters".to_string(), "mcp".to_string()],
+                PathChain {
+                    segments: vec!["contracts".to_string(), "Lane".to_string()],
+                    glob: false,
+                },
+                PathChain {
+                    segments: vec!["adapters".to_string(), "storage".to_string()],
+                    glob: false,
+                },
+                PathChain {
+                    segments: vec!["adapters".to_string(), "mcp".to_string()],
+                    glob: false,
+                },
             ]
+        );
+    }
+
+    /// A bare glob must survive parsing: dropping it would silently accept an unanalysable
+    /// dependency. A glob after a named segment keeps that segment and therefore its layer.
+    #[test]
+    fn parse_paths_keeps_bare_and_trailing_globs() {
+        assert_eq!(
+            parse_paths("::{*}", 0),
+            vec![PathChain {
+                segments: Vec::new(),
+                glob: true,
+            }]
+        );
+        assert_eq!(
+            parse_paths("::{adapters::*, contracts}", 0),
+            vec![
+                PathChain {
+                    segments: vec!["adapters".to_string()],
+                    glob: true,
+                },
+                PathChain {
+                    segments: vec!["contracts".to_string()],
+                    glob: false,
+                },
+            ]
+        );
+    }
+
+    /// `self::…` is the module where it is written, not a generic root. From `domain/mod.rs`,
+    /// `self::adapters` is `domain::adapters` and must stay inside the `domain` layer.
+    #[test]
+    fn self_path_in_layer_root_stays_in_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use self::adapters::storage;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// A macro expands somewhere else, so `self` in its token tree is not this file's module.
+    /// Treating it as the definition site would invent a dependency the expanded code may not have.
+    #[test]
+    fn self_path_inside_macro_is_not_resolved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "macro_rules! m {\n    () => {\n        use self::adapters::storage;\n    };\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// A glob of the current module does not leave the file's layer.
+    #[test]
+    fn self_glob_in_layer_root_stays_in_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use self::*;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// A glob of the parent module stays in the parent's layer when that module is not the root.
+    #[test]
+    fn super_glob_in_nested_module_stays_in_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/domain/nested/mod.rs"),
+            "use super::*;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// An inline module under `src/lib.rs` belongs to the crate-root layer. A glob of it must not
+    /// be mistaken for a top-level layer named after the inline module.
+    #[test]
+    fn self_glob_inside_inline_root_mod_stays_in_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "mod adapters {\n    use self::*;\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    }
+
+    /// `crate::*` imports every crate-root item, so every registered product layer is a possible
+    /// target. A gate that drops the bare glob accepts an unanalysable reverse dependency.
+    #[test]
+    fn crate_root_glob_covers_every_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "use crate::*;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`src root` must not depend on `domain`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("`src root` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// `self::*` at the crate root is the same glob of crate-root items as `crate::*`.
+    #[test]
+    fn self_glob_from_crate_root_covers_every_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "use self::*;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`src root` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// `super::*` from a layer root globs the crate root, so the same all-layer rule applies.
+    #[test]
+    fn super_glob_from_layer_root_covers_every_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use super::*;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// A crate-root glob inside a macro is still judged: expansion cannot change what `crate::`
+    /// means. Only relative `self` / `super` paths are unjudged there.
+    #[test]
+    fn crate_glob_inside_macro_is_still_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/lib.rs"),
+            "macro_rules! m {\n    () => {\n        use crate::*;\n    };\n}\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`src root` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
         );
     }
 

@@ -85,6 +85,6 @@ find reference/mate -name '*.rs' -exec cat {} + | wc -l   # 36348
 
 - **不编译**：`reference/` 不在 Cargo workspace 成员内；Phase 0 创建根 `Cargo.toml` 时必须写 `exclude = ["reference"]`。
 - **不修改**：需要改造时复制到 `crates/` 再改，不要就地编辑快照。
-- **不纳入验收**：`cargo fmt --all`、`cargo clippy --workspace`、`cargo test --workspace` 只作用于 workspace 成员；`tools/archcheck` 只扫描 `crates/nature-core/src`，天然跳过 `reference/`。
+- **不纳入验收**：`cargo fmt --all`、`cargo clippy --workspace`、`cargo test --workspace` 只作用于 workspace 成员；`tools/archcheck` 只扫描 `crates/` 下每个产品 crate 的 `src/`，天然跳过 `reference/`。
 - **不作为需求来源**：mate 的架构与 nature 不同（单 crate、工单领域、`rusqlite`）。能否借用、落到哪个模块、属于哪个 Phase，以 [MATE_REUSE.md](MATE_REUSE.md) 为准。
 - **许可**：移植进 `crates/` 的文件必须保留原版权头、注明 `derived from Mate pc-mate/src/<path>`，并在根 `NOTICE` 登记。
