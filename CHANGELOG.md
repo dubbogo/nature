@@ -34,6 +34,11 @@
 
 ### Changed
 
+- 架构门禁展开花括号分组路径：`crate::{adapters::storage}`、嵌套分组与分组内的 `super` 链
+  现在等同于逐条平铺写法，分组中每一项都会被判定，同一根下重复的目标层只报一次；回归语料
+  增至 26 组（新增 `v24_brace_group`）。此前分组路径被静默跳过，可绕过 §3.2 依赖方向。
+- 修正过期文档：`docs/MIGRATION.md` 不再声称 CI 在 workspace 出现前自动跳过构建检查，
+  `reference/README.md` 的 workspace `members` 示例补齐 `tools/archcheck`。
 - 架构门禁改为按产品 crate 判定范围：扫描 `crates/` 下每个声明了 `Cargo.toml` 的目录（不再
   硬编码 `crates/nature-core`），新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate
   目录直接失败；路径段中的 raw identifier 先归一再判定（`crate::r#adapters` 等同

@@ -757,32 +757,87 @@ fn ident_start_at(code: &str, position: usize) -> bool {
     }
 }
 
-/// Reads `::name` segments starting at `position`, allowing whitespace around `::`.
-fn parse_segments(code: &str, position: usize) -> Vec<String> {
+/// Index of the `}` matching the `{` at `open`, or `None` when the group is unclosed.
+///
+/// `code` is comment- and literal-free, so braces inside a string cannot disturb the depth.
+fn matching_brace(code: &str, open: usize) -> Option<usize> {
     let bytes = code.as_bytes();
-    let mut segments = Vec::new();
-    let mut cursor = position;
+    let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
-    loop {
-        let mut probe = cursor;
-        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
-            probe += 1;
-        }
-        if code.get(probe..probe + 2) != Some("::") {
-            break;
-        }
-        probe += 2;
-        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
-            probe += 1;
-        }
-        let Some((segment, end)) = parse_ident(code, probe) else {
-            break;
-        };
-        segments.push(segment);
-        cursor = end;
+/// Every `::`-separated segment chain starting at `position`.
+///
+/// Brace groups multiply the alternatives: `::adapters::{storage, mcp}` yields
+/// `[["adapters", "storage"], ["adapters", "mcp"]]`, and `::{adapters::storage, contracts::Lane}`
+/// yields `[["adapters", "storage"], ["contracts", "Lane"]]`. Groups nest. A trailing glob or
+/// alias is ignored because neither changes the leading layer.
+fn parse_paths(code: &str, position: usize) -> Vec<Vec<String>> {
+    let bytes = code.as_bytes();
+    let cursor = skip_whitespace(bytes, position);
+    if code.get(cursor..cursor + 2) != Some("::") {
+        return Vec::new();
+    }
+    parse_chain(code, skip_whitespace(bytes, cursor + 2))
+}
+
+/// Parses one or more chains beginning at `position` with either an identifier or a brace group.
+fn parse_chain(code: &str, position: usize) -> Vec<Vec<String>> {
+    let bytes = code.as_bytes();
+    let cursor = skip_whitespace(bytes, position);
+
+    if bytes.get(cursor) == Some(&b'{') {
+        return parse_group(code, cursor);
+    }
+    let Some((segment, end)) = parse_ident(code, cursor) else {
+        return Vec::new();
+    };
+
+    let probe = skip_whitespace(bytes, end);
+    if code.get(probe..probe + 2) != Some("::") {
+        return vec![vec![segment]];
     }
 
-    segments
+    let tails = parse_chain(code, probe + 2);
+    if tails.is_empty() {
+        return vec![vec![segment]];
+    }
+    tails
+        .into_iter()
+        .map(|mut tail| {
+            let mut chain = Vec::with_capacity(tail.len() + 1);
+            chain.push(segment.clone());
+            chain.append(&mut tail);
+            chain
+        })
+        .collect()
+}
+
+/// Expands a `{ item, item, ... }` group whose opening brace is at `open`.
+fn parse_group(code: &str, open: usize) -> Vec<Vec<String>> {
+    let Some(close) = matching_brace(code, open) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for item in split_top_level(&code[open + 1..close]) {
+        paths.extend(parse_chain(&item, 0));
+    }
+    paths
 }
 
 /// One inline `mod name { … }` block: the byte range of its body and the level it adds.
@@ -1010,7 +1065,8 @@ fn module_at(base: &[String], inline: &[InlineMod], offset: usize) -> Vec<String
 /// past the crate root cannot compile, and is skipped rather than treated as the root.
 ///
 /// `path_root_re` is built per crate because the crate's own name starts a crate-relative path
-/// just like `crate` does.
+/// just like `crate` does. Brace-grouped paths are expanded into one reference per item, so a
+/// dependency hidden inside `crate::{adapters::…}` is judged exactly like `crate::adapters::…`.
 fn layer_references(
     code: &str,
     module: &[String],
@@ -1023,47 +1079,50 @@ fn layer_references(
 
     for mat in path_root_re.find_iter(code) {
         let keyword = mat.as_str();
-        let segments = parse_segments(code, mat.end());
-        if segments.is_empty() {
-            continue;
-        }
+        // A group can mention the same layer twice (`adapters::{storage, mcp}`). One reference
+        // per layer keeps the finding list as short as the oracle's set of referenced layers.
+        let mut seen = BTreeSet::new();
+        for segments in parse_paths(code, mat.end()) {
+            let (base, rest) = match keyword {
+                "crate" => (Vec::new(), segments.as_slice()),
+                name if name == own_name => (Vec::new(), segments.as_slice()),
+                "super" => {
+                    // Where a macro is expanded decides what `super` means, and expansion is not part
+                    // of this text. Guessing the definition site is wrong in both directions, so the
+                    // chain is left unjudged instead of being reported from the wrong module.
+                    if inside_macro(macro_trees, mat.start()) {
+                        continue;
+                    }
+                    let module = module_at(module, inline, mat.start());
+                    // The keyword itself pops one level, and every `super` segment pops one more.
+                    let pops = 1 + segments
+                        .iter()
+                        .take_while(|part| part.as_str() == "super")
+                        .count();
+                    if pops > module.len() {
+                        continue;
+                    }
+                    (
+                        module[..module.len() - pops].to_vec(),
+                        &segments[pops - 1..],
+                    )
+                }
+                _ => continue,
+            };
 
-        let (base, rest) = match keyword {
-            "crate" => (Vec::new(), segments.as_slice()),
-            name if name == own_name => (Vec::new(), segments.as_slice()),
-            "super" => {
-                // Where a macro is expanded decides what `super` means, and expansion is not part
-                // of this text. Guessing the definition site is wrong in both directions, so the
-                // chain is left unjudged instead of being reported from the wrong module.
-                if inside_macro(macro_trees, mat.start()) {
-                    continue;
-                }
-                let module = module_at(module, inline, mat.start());
-                // The keyword itself pops one level, and every `super` segment pops one more.
-                let pops = 1 + segments
-                    .iter()
-                    .take_while(|part| part.as_str() == "super")
-                    .count();
-                if pops > module.len() {
-                    continue;
-                }
-                (
-                    module[..module.len() - pops].to_vec(),
-                    &segments[pops - 1..],
-                )
+            let mut resolved = base;
+            resolved.extend(rest.iter().cloned());
+            let Some(layer) = resolved.first() else {
+                continue;
+            };
+            if !seen.insert(layer.clone()) {
+                continue;
             }
-            _ => continue,
-        };
-
-        let mut resolved = base;
-        resolved.extend(rest.iter().cloned());
-        let Some(layer) = resolved.first() else {
-            continue;
-        };
-        references.push(LayerReference {
-            offset: mat.start(),
-            layer: layer.clone(),
-        });
+            references.push(LayerReference {
+                offset: mat.start(),
+                layer: layer.clone(),
+            });
+        }
     }
 
     references
@@ -1434,6 +1493,90 @@ mod tests {
             outcome.stderr.contains("must not depend on `adapters`"),
             "stderr: {}",
             outcome.stderr
+        );
+    }
+
+    /// A brace-grouped path is the same dependency as its flat spelling: expanding the group is
+    /// not optional, otherwise `crate::{adapters::…}` is a cheaper way to write a forbidden edge.
+    #[test]
+    fn brace_grouped_layer_path_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use crate::{adapters::storage};\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// Every item of a group is judged, not just the first. One benign item must not hide a
+    /// reverse dependency that shares the group.
+    #[test]
+    fn every_item_of_brace_group_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use crate::{contracts::Lane, adapters::storage, kernel::Effort};\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `kernel`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// A `super` root that starts inside a brace group resolves exactly like its flat spelling.
+    #[test]
+    fn brace_grouped_super_chain_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path()
+                .join("crates/nature-core/src/domain/nested/mod.rs"),
+            "use super::{super::adapters::storage};\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// The parse helper itself: prefix before a group is kept and nested groups are expanded.
+    #[test]
+    fn parse_paths_expands_nested_brace_groups() {
+        let paths = parse_paths("::{contracts::Lane, adapters::{storage, mcp}}", 0);
+        assert_eq!(
+            paths,
+            vec![
+                vec!["contracts".to_string(), "Lane".to_string()],
+                vec!["adapters".to_string(), "storage".to_string()],
+                vec!["adapters".to_string(), "mcp".to_string()],
+            ]
         );
     }
 

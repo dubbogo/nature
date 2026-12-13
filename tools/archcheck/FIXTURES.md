@@ -75,6 +75,7 @@ tests/fixtures/<case>/
 | `v21_crate_root_inline_mod` | spec | `src/lib.rs` holds `mod outer { mod inner { … } }`: the chain now reaches `crate::adapters`, a reverse dependency from the root layer that the file-path-only reading skipped |
 | `v22_macro_mod_def_site` | spec | A `mod` declared inside `macro_rules!` in `lib.rs` is not resolved at its definition site (1 finding from the real violation in `domain/`, not 2) |
 | `v23_unicode_mod_name` | spec | `mod 日本語 { … }` adds a level like any other module, so the block's `super` chain stays in `domain` (1 finding, not 2) |
+| `v24_brace_group` | spec | A reverse dependency hidden in `crate::{contracts::Lane, adapters::storage}`: the group is expanded and `adapters` is found |
 
 ## Deltas from the oracle
 
@@ -148,10 +149,11 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Skip inline blocks entirely, i.e. the old file-path reading | `v21_crate_root_inline_mod` (exit 1 → 0) |
 | Parse `mod` inside macro token trees as a module at the definition site | `v22_macro_mod_def_site` (1 finding → 2) |
 | Read module names as ASCII only | `v23_unicode_mod_name` (1 finding → 2) |
+| Ignore brace groups in a path root | `v24_brace_group` (exit 1 → 0) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
-`super` chains, inline `mod` resolution, macro token trees, Unicode module names, the
-composition-root split, the inline-path scan and word boundaries.
+`super` chains, inline `mod` resolution, macro token trees, Unicode module names, brace-group
+expansion, the composition-root split, the inline-path scan and word boundaries.
 
 ## Why the tests need no Python
 

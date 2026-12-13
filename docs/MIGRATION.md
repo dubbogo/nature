@@ -65,7 +65,7 @@ rsync -a --exclude 'target/' --exclude '.git/' --exclude '.workbuddy/' \
 
 上游工作区声明 `members = ["pc-mate"]`，而 nature 没有也不会有 `pc-mate/` 目录——保留会让 `cargo metadata` / `cargo clippy` 直接报错（空虚拟工作区同样会报 "workspace has no members"）。同时上游锁文件锁定 `rusqlite`、`reqwest`、`jsonwebtoken` 等依赖，与规格 §11.1 选定的 `sqlx 0.9` 冲突，留着会误导依赖解析。
 
-两者由 **Phase 0** 按规格 §3.1 重新创建（`crates/nature-core` 为成员，`exclude = ["reference"]`）。CI 在 `Cargo.toml` 出现前自动跳过构建类检查，不需要额外改动。
+两者由 **Phase 0** 按规格 §3.1 重新创建（`crates/nature-core` 与 `tools/archcheck` 为成员，`exclude = ["reference"]`）。CI 现在是 fail-closed：workspace 清单、架构门禁或 sqlx 离线元数据缺失时直接失败，不再自动跳过构建类检查。
 
 ## 校验
 

@@ -23,6 +23,9 @@
 //! against the file path instead of the enclosing inline `mod` block, `mod` inside a macro body
 //! treated as a module at its definition site, and module names read as ASCII only.
 //!
+//! A fifth kind pins a rule the oracle had and the port dropped: a brace-grouped path such as
+//! `crate::{adapters::storage}` is the same dependency as its flat spelling.
+//!
 //! These tests need no Python interpreter: the expectations are committed artefacts.
 
 use std::path::{Path, PathBuf};
@@ -31,7 +34,7 @@ use std::process::Command;
 use nature_archcheck::{Outcome, run};
 
 /// Number of cases the corpus must contain. A shrunk corpus is a failure, not a smaller run.
-const EXPECTED_CASES: usize = 25;
+const EXPECTED_CASES: usize = 26;
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
