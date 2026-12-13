@@ -245,8 +245,8 @@ nature/
 │               ├── config.rs
 │               └── composition_root.rs
 │
-├── scripts/
-│   └── check_architecture.py
+├── tools/
+│   └── archcheck/          # 架构门禁：Rust 二进制 nature-archcheck（见 §3.2）
 │
 ├── tests/
 │
@@ -270,7 +270,28 @@ nature/
 8. 禁止绕过 Permission Handler 直接调用高风险工具。
 9. 所有长时间运行的异步流程必须传播 `CancellationToken`。
 
-Phase 0 使用 `scripts/check_architecture.py` 检查源码依赖边界。不能只依赖开发者自觉遵守。
+Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查源码依赖边界
+（`cargo run --locked --quiet -p nature-archcheck`）。不能只依赖开发者自觉遵守。
+
+门禁的判定口径必须与本节一致，不得弱化：
+
+- **按代码判定，不按 `use` 判定**：注释与字符串之外，凡是以 `crate::`、`nature_core::`
+  （`super` 链按文件所在模块路径解析）出现的路径都算依赖。表达式里的
+  `crate::adapters::storage::SqliteRepo::new()` 与 `use crate::adapters::storage;` 等价。
+- **按文件判定装配点**：第 6 条限制落在文件粒度上，`bootstrap/` 中只有
+  `composition_root.rs` 可以引用 `adapters/`；`bootstrap/` 的其他文件只允许
+  `contracts`、`kernel`、`domain`、`runtime` 与自身。
+- **字面量不算依赖**：任何形式的字符串/字符字面量（含 `r##"…"##` 原始字符串）与嵌套块注释
+  里的文本都不参与判定，既不得漏报代码，也不得把文档示例当违规。
+- **按产品 crate 判定范围**：`crates/` 下每个声明了 `Cargo.toml` 的目录都是一个产品 crate，
+  门禁逐个扫描其 `src/` 并对各自的 manifest 跑依赖清单检查；不得把扫描路径硬编码成
+  `crates/nature-core`。新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate 目录必须
+  直接失败。`tools/` 下是工具 crate，不属于产品，不参与扫描。
+- **raw identifier 归一**：`crate::r#adapters` 与 `crate::adapters` 是同一依赖，
+  `use r#serde_json::json;` 与 `use serde_json::json;` 也是同一外部 crate。判定前必须先剥离
+  `r#` 前缀，否则这种合法写法会比普通写法更容易绕过门禁。
+
+以上各条都必须在 `tools/archcheck/tests/` 中有对应用例；改坏任一条时该用例必须失败。
 
 ### 3.3 数据目录配置
 
@@ -477,8 +498,11 @@ reqwest::*          rmcp::*             agent_client_protocol::*
 - 需要调用方组合多个写操作时，由 Adapter 提供一个语义明确的高层方法（如
   `commit_transition`），而不是暴露底层句柄。
 
-`scripts/check_architecture.py` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
-`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径。
+`tools/archcheck` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
+`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径
+（`sqlx::query!`、`SqlitePool::connect` 这类内联路径与 `use sqlx::…` 同样对待）。
+`contracts/` 引用的外部 crate 还必须落在 §16 允许清单内的白名单里，`use` 与内联路径同时检查；
+注释、字符串与块注释里的同名词不算引用。
 Phase 0 落地 `contracts/ports.rs` 时即适用。
 
 ## 5. ACP Engine 安全要求
@@ -1480,7 +1504,10 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - 强类型 `AgentEvent`。
 - `TaskStatus` 和 `task_fsm.rs`。
 - `EffortRouter`。
-- `scripts/check_architecture.py`。
+- `tools/archcheck`（`nature-archcheck` 二进制）：对 `crates/` 下每个产品 crate 逐个检查——
+  全量代码路径扫描下的分层依赖方向（含内联路径、raw identifier 与 `super` 链）、
+  `bootstrap/` 装配点文件级限制、`contracts/` 纯度、存储驱动位置、
+  Phase 0 依赖范围与 workspace `exclude` 检查，附录制语料与负控测试。
 - 基础单元测试。
 
 Phase 0 允许的直接依赖：
@@ -1502,6 +1529,8 @@ Phase 0 允许的直接依赖：
 Phase 0 **不得引入 `sha2`**。Canonical JSON 摘要及其 SHA-256 计算属于 Phase 4 的审批票据/副作用安全实现；届时再引入 `sha2`，并与 Canonical JSON 规范及测试一起实现。
 
 除上述明确列出的依赖外，只有在 Phase 0 的实际代码确实需要时才增加其他依赖，并必须在交付报告中说明原因。不得提前引入 Phase 1～6 才使用的 Crate，也不得为了“基础技术栈完整”而提前添加尚未使用的依赖。
+
+上述清单管辖 `crates/` 下的产品 crate。`tools/` 下的工具 crate（当前为 `tools/archcheck`）不参与产品运行，其依赖只服务构建与门禁，不受清单限制；但依赖名称、锁定版本、用途与许可证必须在 PR 中列明，且不得被 `crates/` 引用。
 
 Phase 0 禁止引入：
 
@@ -1669,7 +1698,7 @@ Phase 0 禁止引入：
 - 100 Task 锁竞争压力测试。
 - 迁移脚本在空库与已有库上均可重复执行，重复启动不报错。
 - 并发冲突方收到 `Conflict` 而不是透出的 `SQLITE_BUSY`（写事务走 `BEGIN IMMEDIATE`）。
-- 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test`，验证 `.sqlx/` 已完整提交。
+- 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test --locked --workspace`，验证 `.sqlx/` 已完整提交。
 
 ### 17.5 Failure Injection
 
@@ -1719,7 +1748,7 @@ Phase 0 禁止引入：
 8. 实现 `domain/task_fsm.rs` 和完整状态转换单元测试。
 9. 实现 `kernel/effort_router.rs` 和单元测试。
 10. 定义 `set_effort` 的降级行为，并用 Mock Engine 测试。
-11. 实现 `scripts/check_architecture.py`。
+11. 实现 `tools/archcheck`：Rust 架构门禁二进制 + 录制语料，替代早期脚本实现。
 12. 创建 `workspace/.gitkeep`，并正确配置 `.gitignore`。
 13. 测试不得访问用户默认数据目录。
 14. 严格遵守 Phase 0 依赖范围；`uuid` 仅在本阶段实际需要时引入，禁止引入 `sha2`。
@@ -1729,9 +1758,9 @@ Phase 0 禁止引入：
 
 ```
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-python3 scripts/check_architecture.py
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --quiet -p nature-archcheck
 ```
 
 全部命令必须真实执行并通过。

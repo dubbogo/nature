@@ -5,11 +5,8 @@ updates:
     schedule:
       interval: weekly
 
-  # Phase 0 创建 Cargo.toml 后再取消下面这段注释，让依赖更新也走 PR 流程。
-  # 在此之前开启会因缺少 manifest 报配置错误。
-  #
-  # - package-ecosystem: cargo
-  #   directory: /
-  #   schedule:
-  #     interval: weekly
-  #   open-pull-requests-limit: 5
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

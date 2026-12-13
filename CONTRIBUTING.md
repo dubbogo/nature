@@ -1,12 +1,12 @@
 # 贡献指南
 
-感谢你关注 nature。本项目当前处于**规格与文档阶段**，Phase 0 尚未开始。本指南说明如何参与贡献，以及贡献必须遵守的边界。
+感谢你关注 nature。本项目当前 **Phase 0 已交付、Phase 1 未开始**。本指南说明如何参与贡献，以及贡献必须遵守的边界。
 
 ## 贡献前必读
 
 - **先读规格**：[docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。状态机、资源锁、审批、副作用账本与恢复语义的权威定义都在这里，任何涉及这些边界的改动都必须与规格一致。
 - **阶段门禁**：Phase 0～6 必须按顺序实施，前一阶段验收通过才能进入下一阶段（规格 §16）。不要提交属于后续阶段的实现。
-- **范围意识**：Phase 0 只交付骨架、contracts、Task FSM、EffortRouter 与架构检查脚本；ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate 都属于后续阶段（规格 §18.5）。
+- **范围意识**：Phase 0 只交付骨架、contracts、Task FSM、EffortRouter 与架构门禁（`tools/archcheck`）；ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate 都属于后续阶段（规格 §18.5）。
 - **不提前固化抽象**：扩展机制由真实消费者驱动。没有消费者的通用接口、为假想第二引擎预留的抽象，通常不会被合并。
 - **重大设计先记录**：涉及公共接口、持久化格式、恢复语义、信任边界或权限强制点的改动，先在 [docs/rfcs/](docs/rfcs/README.md) 提交设计，再进入实现。
 
@@ -30,12 +30,21 @@
 4. 失败、取消、超时、`Unknown` 对账与旧执行隔离分别如何处理？
 5. 是否新增权限强制点、Port 或数据库迁移？没有可验证强制点的配置应被拒绝或缩小承诺。
 
+## 语言规则
+
+完整规则见 [AGENTS.md](AGENTS.md)「语言规则」，投稿时至少要满足：
+
+- **代码注释一律英文**（含文档注释、日志、错误文案、测试断言消息），源码里不写中文注释；
+- **PR 标题与正文一律英文**，commit message 同样用英文；
+- 改 `README.md` 必须同步改 `README.en.md`；新增或修改 RFC 必须同时提交中文与英文两份；
+- 其余文档以中文为主，但结论要能被英文读者读懂。
+
 ## 开发规范（Rust）
 
-`Cargo.toml` 落地后遵循以下约定：
+workspace 已落地（`Cargo.toml` + `crates/nature-core`），提交代码时遵循以下约定：
 
-- `cargo fmt --all -- --check` 无差异；`cargo clippy --workspace --all-targets -- -D warnings` 无告警。
-- 新增文件带 Apache-2.0 头，落款 `Copyright (c) 2026 nature Authors.`；从 mate 移植的文件保留原 OceanBase 版权头，并注明 `derived from Mate pc-mate/src/<path>` 与改动摘要，同时在 `NOTICE` 登记。
+- `cargo fmt --all -- --check` 无差异；`cargo clippy --locked --workspace --all-targets -- -D warnings` 无告警。
+- 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与 `// SPDX-License-Identifier: Apache-2.0`（完整正文见 `LICENSE`）；从 mate 移植的文件保留原 OceanBase 版权头，并注明 `derived from Mate pc-mate/src/<path>` 与改动摘要，同时在 `NOTICE` 登记。
 - 公共 API 必须有文档注释；涉及审批、权限、凭据、恢复的分支必须注明强制点与失败语义。
 - 错误分类明确：领域错误用 `thiserror`，边界层用 `anyhow` 补充上下文；不用字符串匹配传递控制流。
 - 外部副作用必须遵循规格 §11.5 的持久化顺序：先提交 `Executing`，才能调用；结果未知进入 `Unknown`，不自动重放。

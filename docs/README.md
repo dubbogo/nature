@@ -12,8 +12,12 @@ docs/
 ├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
-    └── 0000_example.md  # RFC 模板
+    ├── README.en.md     # 同上，英文版
+    ├── 0000_example.md  # RFC 模板（中文）
+    └── 0000_example.en.md  # RFC 模板（英文）
 ```
+
+仓库根目录另有 `README.md`（中文）与 `README.en.md`（英文），两份同步维护。
 
 ## 阅读顺序
 
@@ -30,6 +34,7 @@ docs/
 - 本仓库是公开仓库，文档必须对外部读者可读：不写客户或合作方名称，不链需内网鉴权的文档，引用一律用公开 issue / PR / RFC / 上游文档。
 - 代码示例必须与规格一致；规格章节编号变动时，同步更新 [MATE_REUSE.md](MATE_REUSE.md) 里的交叉引用。
 - 提交文档改动时同步更新本索引。
+- 语言规则见 [AGENTS.md](../AGENTS.md)「语言规则」：代码注释、PR 标题与正文一律英文；README 与 RFC 中英文各一份并同步维护；其余文档以中文为主。
 
 ## 关于 `reference/mate/`
 

@@ -1,0 +1,127 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Ports: the core's only interface surface towards infrastructure.
+//!
+//! Constraints (spec §4.6):
+//!
+//! - parameters and return values may only use primitive types, domain enums/newtypes,
+//!   domain errors and `Result`;
+//! - no `sqlx`, `rusqlite`, `reqwest`, `rmcp` or `agent_client_protocol` types;
+//! - no transaction handle may be passed in or returned; when "same transaction" semantics
+//!   are required, the adapter guarantees them inside its own implementation.
+//!
+//! `nature-archcheck` enforces the first two mechanically rather than relying on reviewer
+//! discipline.
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+
+use super::errors::{AgentError, PermissionError};
+use super::events::AgentEvent;
+use super::models::{EffortTier, Lane};
+use super::permissions::{PermissionDecision, PermissionRequest};
+
+/// Parameters for creating a Session.
+///
+/// Phase 0 keeps this to the minimum set. Phase 1 adds fields according to what the official
+/// SDK actually offers, but **new fields must be domain or primitive types**; SDK config
+/// structs are never forwarded through the contract layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// Lane the Session belongs to.
+    pub lane: Lane,
+    /// Working directory (root path visible to the task).
+    pub workdir: String,
+    /// Initial effort tier.
+    pub effort: EffortTier,
+    /// Model to use; `None` lets the Engine decide.
+    pub model: Option<String>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            lane: Lane::Chat,
+            workdir: ".".to_string(),
+            effort: EffortTier::Low,
+            model: None,
+        }
+    }
+}
+
+/// An established Agent Session.
+///
+/// Lifecycle and concurrency: one Session allows only one active prompt at a time (spec §7.2).
+/// The caller (ChatSessionPool / TaskLane) enforces that constraint; the Port does not
+/// duplicate it.
+#[async_trait]
+pub trait AgentSession: Send + Sync {
+    /// Session identifier.
+    fn session_id(&self) -> &str;
+
+    /// Sends one prompt and streams execution events through `event_tx`.
+    ///
+    /// The return value is the final text result of that turn. Once `event_tx` is closed the
+    /// implementation should stop pushing events.
+    async fn prompt(
+        &self,
+        input: String,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<String, AgentError>;
+
+    /// Adjusts the effort tier.
+    ///
+    /// `Ok(())` means the **Runtime accepted the request**, not that the underlying model
+    /// actually reasons at that tier. Engines without dynamic tiers also return `Ok(())` and
+    /// ignore the request (spec §2.3).
+    async fn set_effort(&self, tier: EffortTier) -> Result<(), AgentError>;
+
+    /// Cancels the current execution. Implementations must propagate cancellation to tool
+    /// calls and child processes.
+    async fn cancel(&self) -> Result<(), AgentError>;
+
+    /// Closes the Session and reclaims all of its resources (including the whole child
+    /// process tree).
+    async fn close(&self) -> Result<(), AgentError>;
+}
+
+/// Engine port: creates Sessions and reports its own health.
+#[async_trait]
+pub trait AgentEnginePort: Send + Sync {
+    /// Stable Engine identifier, for example `acp:claude` or `llm:openai`.
+    fn id(&self) -> &'static str;
+
+    /// Creates a new Session with the given parameters.
+    async fn create_session(
+        &self,
+        options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError>;
+
+    /// Liveness probe: confirms the Engine is currently usable (optionally including
+    /// version/protocol fingerprint checks).
+    async fn health_check(&self) -> Result<(), AgentError>;
+
+    /// Whether this Engine supports changing the effort tier at runtime.
+    ///
+    /// Defaults to `false`: callers must treat that as "unsupported", meaning `set_effort`
+    /// returns `Ok(())`, logs at debug level and does not interrupt the session. Adapters
+    /// only override it to `true` after confirming the capability.
+    fn supports_dynamic_effort(&self) -> bool {
+        false
+    }
+}
+
+/// Permission handler port.
+///
+/// Every high-risk tool call must pass through it (spec §3.2 item 8). The Port only describes
+/// the decision interface, not where policy comes from: policy may live in configuration, the
+/// tool registry or human approval.
+#[async_trait]
+pub trait PermissionHandler: Send + Sync {
+    /// Decides on one call request.
+    async fn decide(
+        &self,
+        request: &PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError>;
+}

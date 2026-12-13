@@ -15,7 +15,7 @@
 /rust-toolchain.toml @AlexStocks
 
 # Architecture gate: changes here change what the whole repo may import.
-/scripts/check_architecture.py @AlexStocks
+/tools/archcheck/ @AlexStocks
 
 # Runtime crate. Add module-specific owners when the layers gain their own owners.
 # /crates/nature-core/src/contracts/ @owner

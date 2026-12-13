@@ -3,6 +3,11 @@ title: "RFC 0000: Proposal template"
 description: "RFC 模板：提案说明、动机、技术方案、备选方案与未决问题。"
 ---
 
+简体中文 | [English](0000_example.en.md)
+
+> 每份 RFC 都提交中英文两个文件（`NNNN-name.md` 与 `NNNN-name.en.md`）。新建 RFC 时
+> 复制**两份模板**，并保证两种语言的内容一致；详见 [RFC 流程](README.md)。
+
 - Proposal Name: （填写唯一标识，例如 `my_awesome_feature`）
 - Start Date: （填写今天的日期，YYYY-MM-DD）
 - RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)

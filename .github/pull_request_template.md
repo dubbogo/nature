@@ -1,3 +1,8 @@
+<!--
+PR titles and bodies are written in English, including the checklist below and the commit
+messages in the branch. See the language rules in AGENTS.md.
+-->
+
 # Which issue, spec section or RFC does this PR close?
 
 <!--
@@ -49,9 +54,9 @@ List the commands run and their results, plus tests added or updated.
 The Phase acceptance commands are in docs/PROJECT_SPEC.md §18.3:
 
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
-    python3 scripts/check_architecture.py
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo test --locked --workspace
+    cargo run --locked --quiet -p nature-archcheck
 
 Distinguish real runs from mocks or scripted fixtures.
 -->

@@ -1,0 +1,200 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Foundational domain models: lanes, effort tiers, Task status and identifier types.
+//!
+//! These types are the shared vocabulary of the core. Port signatures, events and errors
+//! may only use them or primitive types; they must not degrade into free-form strings or
+//! `serde_json::Value` (spec §4.1, §4.6).
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Execution lane.
+///
+/// The Chat Lane carries interactive short sessions (read-only workspace by default);
+/// the Task Lane carries long-running background work (holds resource locks, may enter
+/// approval and recovery). Their locking, approval and recovery semantics differ, so the
+/// two must not be mixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    /// Interactive conversation lane.
+    Chat,
+    /// Background task lane.
+    Task,
+}
+
+impl Lane {
+    /// Stable string form, used by logs, events and persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Task => "task",
+        }
+    }
+}
+
+impl fmt::Display for Lane {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Effort tier.
+///
+/// The order is the strength order: `Low < Medium < High`. `EffortRouter` relies on this
+/// order to clamp results against the policy ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortTier {
+    /// Low: fast responses, for chit-chat and lightweight read-only work.
+    Low,
+    /// Medium: routine work, balancing quality against latency.
+    Medium,
+    /// High: complex work, where longer reasoning is acceptable.
+    High,
+}
+
+impl EffortTier {
+    /// Stable string form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Returns the weaker of the two tiers; used for policy-ceiling clamping.
+    pub const fn at_most(self, ceiling: Self) -> Self {
+        if (self as u8) < (ceiling as u8) {
+            self
+        } else {
+            ceiling
+        }
+    }
+}
+
+impl fmt::Display for EffortTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Task lifecycle status (spec §8).
+///
+/// `Completed` / `Failed` / `Cancelled` are terminal; `NeedsHumanCheck` is **not** terminal,
+/// it is a suspended state that stops automatic execution and waits for a human decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Created, not yet queued.
+    Created,
+    /// Waiting for the scheduler to allocate resources.
+    Queued,
+    /// Resources acquired, currently executing.
+    Running,
+    /// Waiting for human approval (holds no resource locks while waiting).
+    WaitingApproval,
+    /// Finished successfully (terminal).
+    Completed,
+    /// Finished with a failure (terminal).
+    Failed,
+    /// Cancelled (terminal).
+    Cancelled,
+    /// Cannot be proven safe to continue automatically; suspended pending human decision.
+    NeedsHumanCheck,
+}
+
+impl TaskStatus {
+    /// Every status, for exhaustive traversal by the state machine and tests.
+    pub const ALL: [Self; 8] = [
+        Self::Created,
+        Self::Queued,
+        Self::Running,
+        Self::WaitingApproval,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+        Self::NeedsHumanCheck,
+    ];
+
+    /// Stable string form, used by error messages, events and persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::NeedsHumanCheck => "needs_human_check",
+        }
+    }
+
+    /// Whether this is a terminal status. Terminal statuses have no outgoing edges.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// Whether this is the suspended state that waits for a human decision.
+    ///
+    /// A suspended status is not terminal, but the scheduler must not re-queue it on its own.
+    pub const fn is_suspended(self) -> bool {
+        matches!(self, Self::NeedsHumanCheck)
+    }
+}
+
+impl fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Generates a `String`-backed newtype for a domain identifier.
+///
+/// Newtypes instead of bare `String` let Port signatures distinguish entities at the type
+/// level without leaking storage or UUID-library details into the contracts (spec §4.6).
+macro_rules! id_newtype {
+    ($name:ident, $what:literal) => {
+        #[doc = concat!("", $what, " identifier.")]
+        ///
+        /// Carries an opaque string only; how it is generated is decided by the caller
+        /// (Phase 0 introduces no UUID dependency).
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            #[doc = concat!("Builds a ", stringify!($name), " from the given string.")]
+            pub fn new(raw: impl Into<String>) -> Self {
+                Self(raw.into())
+            }
+
+            /// Views the inner value as a string slice.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(raw: &str) -> Self {
+                Self::new(raw)
+            }
+        }
+    };
+}
+
+id_newtype!(TaskId, "Task");
+id_newtype!(SessionId, "Agent session");
+id_newtype!(OperationId, "Side-effect operation");
+id_newtype!(ApprovalId, "Approval");

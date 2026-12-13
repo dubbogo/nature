@@ -12,7 +12,7 @@
 mate 与 nature 在**架构上不同源**，能直接搬的是「基础设施手艺」，不是「业务骨架」。
 
 - mate 是**单 crate**（`pc-mate`），`AGENTS.md` 明确「P0 结论前不按架构分层拆 crate」；
-  nature 规格要求六边形分层 + `check_architecture.py` 强制边界。
+  nature 规格要求六边形分层 + `tools/archcheck` 强制边界。
 - mate 的 `kernel/` 是**工单领域**（InboundEvent → Judgement → WorkItem → Delegation），
   不是 nature 的 Task / Lane / 锁 / 账本模型。
 - nature 规格里的 **`resource_locks`、`outbox`、`operations` 账本、Scoped Token、

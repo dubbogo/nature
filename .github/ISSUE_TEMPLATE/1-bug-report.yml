@@ -5,14 +5,14 @@ labels: ["bug"]
 body:
   - type: markdown
     attributes:
-      value: "感谢报告问题。请提供足够细节，便于维护者复现与定位。安全漏洞请勿公开提交，按 SECURITY.md 私下报告。"
+      value: "Thanks for the report. Please include enough detail for maintainers to reproduce and locate the problem. Do not file security vulnerabilities publicly; report them privately as described in SECURITY.md."
 
   - type: textarea
     id: describe-bug
     attributes:
       label: Describe the bug
-      description: "清晰简洁地描述问题。"
-      placeholder: "描述发生了什么..."
+      description: "A clear and concise description of the problem."
+      placeholder: "What happened..."
     validations:
       required: true
 
@@ -20,7 +20,7 @@ body:
     id: steps-to-reproduce
     attributes:
       label: Steps to reproduce
-      description: "列出复现所需的准确步骤、命令、输入或环境状态。"
+      description: "List the exact steps, commands, inputs or environment state needed to reproduce."
       placeholder: |
         1. ...
         2. ...
@@ -32,7 +32,7 @@ body:
     id: expected-behavior
     attributes:
       label: Expected behavior
-      description: "描述期望发生的行为。"
+      description: "Describe what you expected to happen."
     validations:
       required: true
 
@@ -40,7 +40,7 @@ body:
     id: actual-behavior
     attributes:
       label: Actual behavior
-      description: "描述实际发生的行为，附上相关日志、栈追踪或截图。注意脱敏，不要粘贴凭据或提示内容。"
+      description: "Describe what actually happened, with relevant logs, stack traces or screenshots. Redact secrets: never paste credentials or prompt content."
     validations:
       required: false
 
@@ -48,7 +48,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: "提供版本、运行模式、操作系统及相关依赖版本。"
+      description: "Provide the version, run mode, operating system and relevant dependency versions."
       placeholder: |
         - nature commit:
         - Phase: (Phase 0 / 1 / 2 / 3 / 4 / 5 / 6)

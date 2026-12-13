@@ -6,6 +6,21 @@
 
 ### Added
 
+- **Phase 0 交付**：Cargo Workspace（`members = ["crates/nature-core"]`、`exclude = ["reference"]`）、
+  `crates/nature-core` 骨架与 `workspace/.gitkeep`。
+- 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、
+  `Lane` / `EffortTier` / `TaskStatus` / `TaskId` 等模型、权限契约、7 个分层错误，
+  以及 `AgentEnginePort` / `AgentSession` / `PermissionHandler` 三个 Ports。
+- `domain/task_fsm.rs`：按规格 §8.2 的 15 条合法迁移实现状态机，非法迁移返回
+  `TaskError::IllegalTransition` 且不改状态。
+- `kernel/effort_router.rs`：轨道 + 复杂度 + 显式指令 + 策略上限的路由，输出带原因的档位；
+  配套 Mock Engine 验证 `set_effort` 降级语义（不支持时返回 `Ok(())`、不中断会话）。
+- `bootstrap/config.rs`：数据目录解析（`NATURE_DATA_DIR` → `~/.nature/workspace`）与
+  `${data_dir}/nature.db` 路径；测试用 `TempDir`，不碰用户默认目录。
+- `tools/archcheck`（二进制 `nature-archcheck`）：分层依赖方向、`contracts/` 纯度、存储驱动位置、
+  Phase 0 依赖范围与 workspace `exclude` 五项检查。
+- `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`。
+- 集成测试 5 个文件：`task_fsm`、`effort_router`、`mock_engine_set_effort`、`agent_event`、`config`。
 - 引入项目规格 [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：18 节中文规格，定义双引擎、双 Lane、Task 状态机、确定性资源锁、审批与安全恢复、SQLite 事件账本 / Outbox / Operations 副作用账本、崩溃对账与 Phase 0～6 交付计划。
 - 引入 [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（直接移植 / 改造移植 / 仅参考 / 不适用）与各 Phase 落点，含 rusqlite → sqlx 的逐 API 对照。
 - 引入 `reference/mate/`：OceanBase Mate 项目的只读源码快照（Apache-2.0，92 个文件 / 55 个 `.rs`），排除 `target/`、`.git/`、`.workbuddy/`，逐字节比对一致。规则见 `reference/README.md`。
@@ -14,9 +29,40 @@
 - 建立 `.github/`：`ci.yml`（fmt / clippy / test + 架构检查，workspace 落地前自动跳过构建类步骤）、`CODEOWNERS`、issue / PR 模板、`dependabot.yml`、`workflows/AGENTS.md`。
 - 新增 `.gitattributes`：仓库文本统一 LF，`reference/**` 标记为非文本以保证快照逐字节保真。
 - 引入 [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
+- 新增 [README.en.md](README.en.md)：英文版 README，与 `README.md` 同步维护，两版顶部带语言切换链接。
+- RFC 改为中英双语：[docs/rfcs/README.en.md](docs/rfcs/README.en.md) 与 [docs/rfcs/0000_example.en.md](docs/rfcs/0000_example.en.md)，流程文档新增「语言要求」一节。
 
 ### Changed
 
+- 架构门禁改为按产品 crate 判定范围：扫描 `crates/` 下每个声明了 `Cargo.toml` 的目录（不再
+  硬编码 `crates/nature-core`），新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate
+  目录直接失败；路径段中的 raw identifier 先归一再判定（`crate::r#adapters` 等同
+  `crate::adapters`）。语料扩到 21 组（新增 `v18_raw_identifier`、`v19_second_crate`）。
+- `AGENTS.md` 的语言自查命令补 `close ARGV if eof`：`perl` 的 `$.` 在多个文件间不归零，
+  缺这一步时第二个文件起报的是累积行号。
+- CI 的 sqlx 离线元数据检测现在也识别 `[dependencies.sqlx]` 表头声明；步骤内加入三种合法
+  TOML 写法与注释行的回归断言，避免 Phase 4 漏提交 `.sqlx/` 时被静默跳过。
+  `IMPLEMENTATION_PLAN.md` 与 `.gitattributes` 中的验收命令同步为规格 §18.3 的完整形式。
+- 架构门禁改为按代码判定：`tools/archcheck` 现在从剥离注释与字面量后的整份源码读取分层引用，
+  表达式里的 `crate::adapters::…`、`super` 链（按文件模块路径解析）与 `use` 语句同等对待；
+  `bootstrap/` 只有 `composition_root.rs` 可以引用 `adapters/`（§3.2 第 6 条落到文件粒度）；
+  `contracts/` 的外部 crate 白名单同时检查 `use` 与内联路径。
+- 修正字面量与注释扫描：注释、字符串、字符与 `r##"…"##` 原始字符串单遍扫描，解决原实现中
+  「字符串里的 `//` 吞掉同一行后续代码」与「多 `#` 原始字符串只剥离到第一个引号」两个假阴性；
+  块注释按 Rust 语义嵌套。语料扩到 19 组（新增内联路径、`super` 逃逸、装配点、内联依赖、
+  原始字符串、嵌套注释 6 组）并逐条记录「改坏哪条检查会让哪个用例失败」。
+- CI 门禁改为 fail-closed：workspace、架构门禁或 sqlx 元数据缺失时直接失败，不再跳过；
+  clippy / test / archcheck 验收命令加 `--locked`，并补充 `push`、超时与工具链缓存键；
+  同步修正 `CODEOWNERS` 与代码文档中已过期的架构门禁引用。
+- 启用 `.github/dependabot.yml` 的 `cargo` 更新块：Phase 0 已交付 `Cargo.toml`，依赖更新
+  应当以 PR 形式进入仓库。
+- `default_data_dir` 在 Windows 优先使用 `USERPROFILE`，并拒绝非绝对路径的 home 变量
+  （Git Bash 的 `HOME=/c/Users/<name>` 会让数据目录落到当前盘）；新增 `default_data_dir_from`
+  以便注入环境测试，`ConfigError` 增加 `RelativeHome`。
+- `AGENTS.md` 的语言自查命令改用 `perl`（POSIX / macOS / Git Bash 通用），不再依赖
+  GNU `grep -P`。
+- 架构门禁由 Python 迁到 Rust：新增 `tools/archcheck`（二进制 `nature-archcheck`，依赖 `regex`、`toml`，仅工具 crate），以 19 组语料 + 负控测试锁定判定行为；删除 `scripts/check_architecture.py`，§18.3 验收命令改为 `cargo run --locked --quiet -p nature-archcheck`，CI 架构 job 不再需要 Python 解释器。规格 §3.1 目录树、§16 依赖范围（工具 crate 不占产品清单）、§18.2 交付物同步更新，语料来源见 `tools/archcheck/FIXTURES.md`。
+- 代码语言统一为英文：`crates/` 的注释、文档注释、日志与断言消息，`scripts/check_architecture.py` 的说明与告警，以及 `Cargo.toml`、`rust-toolchain.toml`、`.gitattributes`、CI 与 issue 模板中的中文文本全部改为英文。语言规则写入 [AGENTS.md](AGENTS.md)「语言规则」。
 - 存储驱动定为 **`sqlx 0.9`**（`sqlite-bundled`），写事务统一 `BEGIN IMMEDIATE`；规格 §11.1 给出连接配置、迁移与 `SQLX_OFFLINE` 要求。
 - `PROJECT_SPEC.md` 移入 `docs/`，规格 §3.1 目录树同步更新。
 - 根许可证落款改为 `nature Authors`；`NOTICE` 记录快照归属与移植清单。
@@ -28,4 +74,5 @@
 
 ### Notes
 
-- Phase 0 尚未开始：仓库当前不含任何 Rust 源码，`cargo` 检查在 CI 中被显式跳过。Phase 0 交付物与验收命令见规格 §18。
+- Phase 0 已交付，Phase 1 未开始：仓库当前没有 Engine、持久化与调度实现，`cargo` 检查只覆盖
+  契约层与领域逻辑。后续阶段计划见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)。

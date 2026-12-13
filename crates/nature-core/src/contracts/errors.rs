@@ -1,0 +1,234 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Layered error model (spec §4.5).
+//!
+//! The core contracts expose only these domain errors. Adapters map lower-level failures
+//! into them and keep the context that matters, so `sqlx::Error`, `reqwest::Error`, RMCP
+//! and ACP SDK types are **not allowed** here. Error messages are for logs and operations;
+//! they must never contain credentials, full prompts or model output.
+
+use thiserror::Error;
+
+/// Failure while interacting with an Agent Session or an Engine.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AgentError {
+    /// The Engine is currently unavailable (not started, crashed, or failed a health check).
+    #[error("engine unavailable: {reason}")]
+    EngineUnavailable {
+        /// Why it failed.
+        reason: String,
+    },
+    /// The Session is closed and accepts no further prompts.
+    #[error("session {session_id} is closed")]
+    SessionClosed {
+        /// The closed Session.
+        session_id: String,
+    },
+    /// The operation was aborted because it was cancelled.
+    #[error("operation cancelled")]
+    Cancelled,
+    /// The Engine returned data that violates the protocol.
+    #[error("protocol violation: {reason}")]
+    Protocol {
+        /// Details of the violation.
+        reason: String,
+    },
+    /// The operation timed out.
+    #[error("timed out after {millis} ms")]
+    Timeout {
+        /// Timeout threshold in milliseconds.
+        millis: u64,
+    },
+    /// A permission decision denied the call or failed.
+    #[error("permission error: {0}")]
+    Permission(#[from] PermissionError),
+}
+
+/// Engine lifecycle and capability errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum EngineError {
+    /// No Engine is registered under this id.
+    #[error("engine {engine} is not registered")]
+    NotFound {
+        /// Engine identifier.
+        engine: String,
+    },
+    /// The Engine failed to start (missing executable, handshake failure, ...).
+    #[error("engine {engine} failed to start: {reason}")]
+    StartupFailed {
+        /// Engine identifier.
+        engine: String,
+        /// Why it failed.
+        reason: String,
+    },
+    /// The health check did not pass.
+    #[error("engine {engine} is unhealthy: {reason}")]
+    Unhealthy {
+        /// Engine identifier.
+        engine: String,
+        /// Why it failed.
+        reason: String,
+    },
+    /// The Engine does not support the requested capability.
+    #[error("engine {engine} does not support {capability}")]
+    UnsupportedCapability {
+        /// Engine identifier.
+        engine: String,
+        /// Capability name, for example `dynamic_effort`.
+        capability: String,
+    },
+}
+
+/// Errors raised while deciding permissions.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PermissionError {
+    /// Denied by policy.
+    #[error("tool {tool} denied: {reason}")]
+    Denied {
+        /// Normalized tool name.
+        tool: String,
+        /// Why it was denied.
+        reason: String,
+    },
+    /// The tool name failed normalization and must be treated as a hard denial.
+    #[error("invalid tool name {name}: {reason}")]
+    InvalidToolName {
+        /// The original name, or the name that failed to normalize.
+        name: String,
+        /// Why it failed.
+        reason: String,
+    },
+    /// The permission handler itself is unavailable.
+    #[error("permission handler unavailable: {reason}")]
+    HandlerUnavailable {
+        /// Why it failed.
+        reason: String,
+    },
+}
+
+/// Task state machine and lifecycle errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TaskError {
+    /// An illegal state transition.
+    ///
+    /// Terminal statuses having no outgoing edges and a suspended status not being allowed
+    /// to resume straight into `Running` are expressed by this same variant: `from`/`to`
+    /// already pinpoint the problem, so no extra variant is needed.
+    #[error("illegal transition: {from} -> {to}")]
+    IllegalTransition {
+        /// Current status.
+        from: &'static str,
+        /// Status the caller wanted to enter.
+        to: &'static str,
+    },
+}
+
+/// Persistence-layer errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StorageError {
+    /// The database is unavailable.
+    #[error("storage unavailable: {reason}")]
+    Unavailable {
+        /// Why it failed.
+        reason: String,
+    },
+    /// Concurrent write conflict.
+    #[error("write conflict on {resource}")]
+    Conflict {
+        /// The contested resource.
+        resource: String,
+    },
+    /// The record does not exist.
+    #[error("{entity} {id} not found")]
+    NotFound {
+        /// Entity name.
+        entity: String,
+        /// Entity identifier.
+        id: String,
+    },
+    /// Data is corrupt or violates a constraint.
+    #[error("storage corruption: {reason}")]
+    Corrupt {
+        /// Why it failed.
+        reason: String,
+    },
+}
+
+/// Resource lock errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LockError {
+    /// The resource is held by another Task.
+    #[error("resource {key} is held by task {owner}")]
+    Conflict {
+        /// Resource key.
+        key: String,
+        /// Current holder.
+        owner: String,
+    },
+    /// The lock was not acquired within the budget.
+    #[error("timed out acquiring {count} resource(s) after {millis} ms")]
+    Timeout {
+        /// Number of requested resources.
+        count: usize,
+        /// Wait threshold in milliseconds.
+        millis: u64,
+    },
+    /// Release or renewal found that the caller is not the holder.
+    #[error("task {task_id} does not own resource {key}")]
+    NotOwner {
+        /// The calling Task.
+        task_id: String,
+        /// Resource key.
+        key: String,
+    },
+}
+
+/// Approval and ticket errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ApprovalError {
+    /// The approval record does not exist.
+    #[error("approval {approval_id} not found")]
+    NotFound {
+        /// Approval identifier.
+        approval_id: String,
+    },
+    /// The approval has expired.
+    #[error("approval {approval_id} expired")]
+    Expired {
+        /// Approval identifier.
+        approval_id: String,
+    },
+    /// The one-shot ticket has already been consumed.
+    #[error("ticket for approval {approval_id} already consumed")]
+    AlreadyConsumed {
+        /// Approval identifier.
+        approval_id: String,
+    },
+    /// The approved object changed (version mismatch), so the old approval no longer applies.
+    #[error("approval {approval_id} is stale (expected version {expected}, found {found})")]
+    StaleVersion {
+        /// Approval identifier.
+        approval_id: String,
+        /// Expected version.
+        expected: u64,
+        /// Version actually found.
+        found: u64,
+    },
+    /// The approval status does not allow this operation.
+    #[error("approval {approval_id} cannot move {from} -> {to}")]
+    IllegalTransition {
+        /// Approval identifier.
+        approval_id: String,
+        /// Current status.
+        from: &'static str,
+        /// Target status.
+        to: &'static str,
+    },
+    /// The content digest does not match the approved one.
+    #[error("content hash mismatch for approval {approval_id}")]
+    HashMismatch {
+        /// Approval identifier.
+        approval_id: String,
+    },
+}

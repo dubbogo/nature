@@ -1,8 +1,19 @@
 # nature RFCs
 
+简体中文 | [English](README.en.md)
+
 RFC（Request for Comments）记录重大设计提案以及围绕它达成的决定。RFC 描述的是**设计意图**，不是已发布行为或实现进度；已实现的公开能力以源码为准。
 
 RFC 流程为重大改动提供一条一致的路径，让维护者与贡献者在动手实现之前先建立共识。简单改动（bug 修复、文档改进、小范围内部重构）走普通 PR 即可，不需要 RFC。
+
+## 语言要求
+
+RFC 是面向外部读者的永久设计记录，必须**同时提供中文与英文两份**：
+
+- 文件命名成对出现：`NNNN-name.md`（中文）与 `NNNN-name.en.md`（英文），两者 RFC 编号相同；
+- 两份内容必须语义一致：一份新增章节或结论时，另一份在同一 PR 内同步更新；
+- 评审以中文版为准判断设计，以英文版判断能否被组织外读者理解；两份都通过才算评审通过；
+- 头部 `title` / `description` 两份各自使用对应语言，`Proposal Name`、`Start Date`、`RFC PR` 字段保持一致。
 
 ## 哪些改动必须写 RFC
 
@@ -32,11 +43,11 @@ RFC 流程为重大改动提供一条一致的路径，让维护者与贡献者�
 ## RFC 流程
 
 1. Fork 本仓库，从 `main` 创建分支。
-2. 复制 [`0000_example.md`](0000_example.md) 为 `0000-my-feature.md`，`my-feature` 为描述性名称。
+2. 复制 [`0000_example.md`](0000_example.md) 为 `0000-my-feature.md`，并复制 [`0000_example.en.md`](0000_example.en.md) 为 `0000-my-feature.en.md`；`my-feature` 为描述性名称。
 3. **开 PR 前不要分配 RFC 编号**；RFC 编号与 PR 编号一致。
-4. 提交 PR，RFC 文档放在 `docs/rfcs/`。
-5. PR 创建后，把 `0000-` 前缀改为该 PR 的编号。
-6. 通过 PR 评审建立共识、吸收反馈；修订以增量 commit 形式提交，保留设计演进历史。
+4. 提交 PR，RFC 的中英文两份文档放在 `docs/rfcs/`。
+5. PR 创建后，把两份文件名的 `0000-` 前缀改为该 PR 的编号。
+6. 通过 PR 评审建立共识、吸收反馈；修订以增量 commit 形式提交，保留设计演进历史，每次修订同时更新中英文两份。
 7. 合并后，RFC 作为长期设计记录保留；如有对应的实现 issue，可作为可选的 `Tracking Issue` 链接到 RFC。
 
 ## 公开内容与引用

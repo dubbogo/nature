@@ -1,0 +1,14 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Core contracts.
+//!
+//! This is the **only** boundary between the core and infrastructure: Port signatures may
+//! only mention domain types, primitive types and domain errors. Driver types and
+//! transaction handles are forbidden (spec §4.6).
+
+pub mod errors;
+pub mod events;
+pub mod models;
+pub mod permissions;
+pub mod ports;
