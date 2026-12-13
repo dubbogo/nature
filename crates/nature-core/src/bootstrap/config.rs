@@ -9,6 +9,7 @@
 //! the default value — config-file parsing waits until a phase that introduces TOML support
 //! through `serde`, so no dependency is added ahead of time.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -57,21 +58,64 @@ impl Config {
 /// Note that `workspace/` inside the repository is only a local development placeholder and is
 /// **not** the production default.
 pub fn default_data_dir() -> Result<PathBuf, ConfigError> {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
-        .ok_or(ConfigError::NoHome { env: "HOME" })?;
+    default_data_dir_from(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
 
-    Ok(PathBuf::from(home).join(".nature").join("workspace"))
+/// [`default_data_dir`] with the environment injected, so the platform rules can be tested.
+///
+/// The order differs per platform, and so does what counts as absolute:
+///
+/// - Windows: `USERPROFILE` first. Git Bash exports `HOME=/c/Users/<name>`, which on Windows is
+///   *not* an absolute path (no drive), so `HOME/.nature/workspace` would resolve against the
+///   current drive instead of the user's profile.
+/// - POSIX: `HOME` first; `USERPROFILE` is only a compatibility fallback for environments that
+///   borrow the Windows variable.
+///
+/// A candidate that is present but not absolute is skipped rather than silently joined, so a
+/// wrong `HOME` never turns the data directory into a path relative to the working directory.
+pub fn default_data_dir_from(
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Result<PathBuf, ConfigError> {
+    let candidates: [(&'static str, Option<&OsStr>); 2] = if cfg!(windows) {
+        [("USERPROFILE", userprofile), ("HOME", home)]
+    } else {
+        [("HOME", home), ("USERPROFILE", userprofile)]
+    };
+
+    let mut rejected: Option<(&'static str, String)> = None;
+    for (env, value) in candidates {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Ok(path.join(".nature").join("workspace"));
+        }
+        rejected.get_or_insert((env, path.to_string_lossy().into_owned()));
+    }
+
+    match rejected {
+        Some((env, path)) => Err(ConfigError::RelativeHome { env, path }),
+        None => Err(ConfigError::NoHome),
+    }
 }
 
 /// Configuration loading errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
-    /// The user home directory cannot be determined.
-    #[error("cannot determine home directory: neither {env} nor USERPROFILE is set")]
-    NoHome {
-        /// Name of the preferred environment variable that was missing.
+    /// Neither `HOME` nor `USERPROFILE` is set.
+    #[error("cannot determine home directory: neither HOME nor USERPROFILE is set")]
+    NoHome,
+    /// A home variable is set but does not denote an absolute path.
+    #[error("home directory from {env} is not an absolute path: {path}")]
+    RelativeHome {
+        /// Name of the environment variable that was rejected.
         env: &'static str,
+        /// The rejected value, for the operator to recognise.
+        path: String,
     },
 }

@@ -9,4 +9,4 @@
 
 pub mod config;
 
-pub use config::{Config, ConfigError, ENV_DATA_DIR, default_data_dir};
+pub use config::{Config, ConfigError, ENV_DATA_DIR, default_data_dir, default_data_dir_from};
