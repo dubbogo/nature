@@ -47,25 +47,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Detect cargo workspace
-        id: detect
+      # Fail fast and loud. The workspace and the gate are deliverables of Phase 0, so a missing
+      # one is a broken repository, never a reason to skip a check.
+      - name: Verify the workspace exists
         run: |
-          if [ -f Cargo.toml ] && ls crates/*/Cargo.toml >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ ! -f Cargo.toml ] || ! ls crates/*/Cargo.toml >/dev/null 2>&1; then
             echo "::error::Cargo workspace is missing; Phase 0 is delivered and CI must not skip cargo checks."
             exit 1
           fi
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        if: steps.detect.outputs.present == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Restore Cargo cache
-        if: steps.detect.outputs.present == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -80,23 +77,23 @@ jobs:
       # Commands match docs/PROJECT_SPEC.md §18.3 one by one; changing them means updating the
       # spec and AGENTS.md as well.
       - name: Check formatting
-        if: steps.detect.outputs.present == 'true' && matrix.check == 'fmt'
+        if: matrix.check == 'fmt'
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        if: steps.detect.outputs.present == 'true' && matrix.check == 'clippy'
+        if: matrix.check == 'clippy'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        if: steps.detect.outputs.present == 'true' && matrix.check == 'test'
+        if: matrix.check == 'test'
         run: cargo test --locked --workspace
 
       # Phase 4 introduces sqlx. Once a crate depends on it, a missing .sqlx/ directory is a
       # hard failure: the offline build must not silently degrade to a skipped step.
       - name: Verify sqlx offline metadata
-        if: steps.detect.outputs.present == 'true' && matrix.check == 'test'
+        if: matrix.check == 'test'
         run: |
-          if grep -R -q -E '^[[:space:]]*sqlx([[:space:]]*=|\.)' crates --include=Cargo.toml; then
+          if grep -R -q -E --include=Cargo.toml '^[[:space:]]*sqlx([[:space:]]*=|\.)' crates; then
             if [ ! -d .sqlx ]; then
               echo "::error::sqlx is used but .sqlx/ is missing; run cargo sqlx prepare and commit the metadata."
               exit 1
