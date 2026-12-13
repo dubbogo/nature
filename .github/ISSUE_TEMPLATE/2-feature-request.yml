@@ -1,0 +1,58 @@
+name: Feature Request
+description: Suggest an improvement or new capability for nature
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: "感谢提出改进建议。重大改动（新公共 API、集成边界、扩展机制、持久化或信任边界变化）可能需要先在 `docs/rfcs/` 走 RFC 流程，再开始实现。"
+
+  - type: textarea
+    id: feature-description
+    attributes:
+      label: Feature description
+      description: "描述你希望具备的能力。"
+      placeholder: "描述功能..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem-solution
+    attributes:
+      label: Problem and proposed solution
+      description: "说明它解决什么问题，以及期望的解决方案如何工作。"
+      placeholder: "解决什么问题？期望的用户体验或 API 是什么样的？"
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope-and-mode
+    attributes:
+      label: Scope and run mode
+      description: "说明目标 Phase、运行模式，以及是否触及状态机、资源锁、审批、账本或信任边界。"
+      placeholder: "属于哪个 Phase？个人交互 / 无人值守 / 有人值守？是否涉及外部副作用、凭据或新的 Port？"
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: "列出考虑过的备选设计、变通方案或取舍。"
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: "补充其他上下文、例子或公开链接。"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: willing-to-contribute
+    attributes:
+      label: Are you willing to contribute to this feature?
+      options:
+        - label: "Yes, I am willing to contribute code, docs, or design feedback."

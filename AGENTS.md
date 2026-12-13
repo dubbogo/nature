@@ -1,0 +1,114 @@
+# Repository Guidelines
+
+本文件是 **nature 仓库的协作与执行规则**，适用于所有 AI 宿主与人类贡献者。`CLAUDE.md` 只导入本文件；要改规则请改这里。
+
+规格（spec）是唯一需求事实源：[docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。本文件与规格冲突时，以规格为准，并开 PR 修正本文件。
+
+## 当前状态
+
+- **Phase 0 尚未开始**：仓库目前只有规格、文档与 `reference/` 外部快照，没有任何 Rust 源码。
+- 不要声称某个模块、Port 或 Phase 已实现；`docs/PROJECT_SPEC.md` §16 定义阶段，§18 定义 Phase 0 的交付物与验收命令。
+- 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
+
+## 目录结构
+
+规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
+
+- 根目录：`README.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
+- `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
+- `crates/nature-core/`：Phase 0 创建的单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。
+- `scripts/check_architecture.py`：Phase 0 交付，强制 §3.2 的依赖方向。
+- `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
+- `reference/mate/`：**外部实现只读快照**，规则见下。
+
+### `reference/` 规则
+
+- 不参与编译、格式化、lint 与架构检查；它不是 `nature` 的源码。
+- 快照只读。要借用某段实现，复制到 `crates/` 再改，不要就地编辑。
+- 移植时保留文件头的 OceanBase / Apache-2.0 声明，并在文件头注明 `derived from Mate pc-mate/src/<path>` 与改动摘要；同时在根 `NOTICE` 的移植清单追加该文件。
+- 能否借用、落到哪个模块、属于哪个 Phase，以 [docs/MATE_REUSE.md](docs/MATE_REUSE.md) 的逐文件结论为准；不要凭「mate 有类似代码」就提前实现后面的 Phase。
+
+## 架构不变量
+
+这些来自规格 §3.2、§4.6、§8、§9、§10、§11，实现时必须可被检查，而不是靠自觉：
+
+1. **依赖方向**：`contracts/` 不依赖任何基础设施 crate；`kernel/`、`domain/` 不依赖 `runtime/`、`adapters/`；`runtime/` 只依赖 `contracts/`、`kernel/`、`domain/`；`adapters/` 实现 `contracts/` 的 Ports。
+2. **查询边界**：SQLite 访问只出现在 `adapters/storage/`；装配只发生在 `bootstrap/composition_root.rs`；`main.rs` 只做配置加载与启动。
+3. **Ports 纯度**：trait 签名只用领域类型、基础类型与领域错误。禁止 `sqlx::Pool`、`sqlx::Transaction`、`sqlx::Row`、`rusqlite::Connection`、`reqwest::*`、`rmcp::*`、`agent_client_protocol::*`。事务句柄不得外泄，需要同事务语义时由 Adapter 提供语义明确的高层方法。
+4. **状态机**：Task 状态迁移只能在 `domain/task_fsm.rs` 定义的合法边内发生；非法迁移返回领域错误，不得静默忽略或强行置位。
+5. **原子性**：Task 状态、`task_events`、`outbox` 必须在同一个 `BEGIN IMMEDIATE` 事务内提交；写事务一律 `pool.begin_with("BEGIN IMMEDIATE")`，不用 `pool.begin()`（DEFERRED 会在并发下直接 `SQLITE_BUSY`）。
+6. **副作用账本**：可能产生外部副作用的调用必须先提交 `operations` 的 `Executing` 记录，才能发起调用；重启对账发现 `Executing` 必置 `Unknown`，**禁止自动重放**，对应 Task 转 `NeedsHumanCheck`。
+7. **审批与锁**：进入 `WaitingApproval` 必须释放资源锁；批准后重新抢锁 + 校验 Worktree `HEAD` + 原子消费 30 秒一次性票据；`HEAD` 漂移或出现未预期变更时不允许放行，转 `NeedsHumanCheck`。
+8. **引擎边界**：ACP/MCP 只用官方 Rust SDK，不自实现协议。子进程一律 `env_clear()` + 显式白名单环境变量；关闭 Session 必须回收整棵进程树，不能只 kill 直接子进程。
+9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
+10. **取消传播**：所有长生命周期异步流程必须传播 `CancellationToken`，并定义取消时的资源清理顺序。
+
+## Phase 0 禁止事项
+
+规格 §18.5 的硬约束，违反即视为阶段失败：
+
+- 不实现 ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate。
+- 不引入 `agent-client-protocol`、`rmcp`、`sqlx`、`axum`、`reqwest`、`sha2`。
+- `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；Phase 0 的完整允许清单见规格 §16。
+- 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
+
+## 技术约束
+
+- **工具链**：`rust-toolchain.toml` 固定 `1.95.0`，含 `rustfmt`、`clippy`。缺组件先 `rustup component add`，不得跳过检查。
+- **存储**（Phase 4 起）：`sqlx 0.9`，`default-features = false` + `runtime-tokio`、`sqlite-bundled`、`macros`、`migrate`。不要用 `sqlite` feature（会连带开启 `sqlite-load-extension`，0.9 起是 `unsafe` API）。连接配置、`synchronous`、迁移与 `SQLX_OFFLINE` 要求见规格 §11.1。
+- **时间与摘要**：时间统一存整数 epoch 毫秒；`args_hash` 必须基于 Canonical JSON 的 SHA-256，不得直接对任意序列化结果哈希。
+- **SDK 版本**：不要凭印象写 SDK API、crate 版本或 feature。落地前查官方文档与 release，并记录核实日期；未确认的 API 先做最小 Spike。
+
+## 验收命令
+
+Phase 0（根目录执行，全部必须真实通过）：
+
+```
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 scripts/check_architecture.py
+```
+
+新增命令先确认在本地可复现，再写入本文件与 CI。
+
+## 代码风格
+
+- `cargo fmt --all -- --check` 无差异；`cargo clippy --workspace --all-targets -- -D warnings` 无告警。
+- 新增文件带 Apache-2.0 头，落款 `Copyright (c) 2026 nature Authors.`；从 mate 移植的文件保留原版权头并加 `derived from` 说明。
+- 公共 API 必须有文档注释；涉及审批、权限、凭据、恢复的分支要注明强制点与失败语义。
+- 错误分类明确：领域错误用 `thiserror` 枚举，边界层再用 `anyhow` 补充上下文；不用字符串匹配传递控制流。
+- 注释只写非显而易见的意图（为什么这样强制、失败会怎样），不复述代码。
+
+## 测试规则
+
+- 测试保护可观察行为与安全不变量；不为提高覆盖率堆无断言测试。
+- 必须覆盖失败路径：取消、超时、部分失败、重试、幂等、崩溃恢复、权限拒绝。规格 §17 列出了各阶段的最低测试矩阵。
+- 时间、并发、文件系统相关的测试要避免脆弱断言；必要时注入可控时钟或临时目录。
+- mock 与脚本夹具只证明本地处理，不代表真实 Engine、真实 MCP Server 或真实宿主已验证；PR 中如实说明验证边界。
+- 修复可复现缺陷时先加回归测试。
+
+## 公开文档内容
+
+本仓库是公开仓库，合并内容即永久公开记录：
+
+- 不写客户、合作方或内部项目名称，改用中性表述。
+- 不链需企业 SSO 的内网文档、内部聊天或工单；引用只用公开 issue / PR / RFC / 上游文档。
+- 文档中的代码示例必须与规格一致；规格改了要同步（`docs/MATE_REUSE.md` 的交叉引用尤其容易过期）。
+
+## 安全与日志
+
+- 日志、事件、Trace 不得包含凭据、Token、完整 Prompt、模型输出或敏感路径。
+- 子进程只获得完成任务所需的访问能力；Scoped Token 必须绑定 task_id / session_id 且有 TTL。
+- 安全漏洞按 [SECURITY.md](SECURITY.md) 私下报告，不开公开 issue。
+
+## 提交与 PR
+
+- 提交标题用约定式提交：`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`。
+- PR 说明动机、行为/接口/文档/测试变化、破坏性变更、实际执行的验证命令与结果，并填写 `.github/pull_request_template.md`。
+- 报告验证时写明被测 commit 与具体检查；更早的绿色运行不代表当前改动通过。
+- 不要伪造 `cargo` / 测试 / 架构检查结果；未运行的检查要明说。
+
+## CI
+
+改动 CI 前先读 [.github/workflows/AGENTS.md](.github/workflows/AGENTS.md)。CI 只自动化本文件记录的命令；`Cargo.toml` 落地前构建类 job 自动跳过，Phase 0 创建 workspace 后无需再改 CI 即生效。

@@ -1,0 +1,79 @@
+# nature
+
+> Rust 原生的 **Personal Agent Runtime**：管执行生命周期、权限、资源、审批、状态持久化与崩溃恢复，Agent 能力由可插拔 Engine 提供。
+
+nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「Agent 执行过程中的安全与恢复」当成第一等问题：状态机、资源锁、审批票据、副作用账本、崩溃对账都必须能被检查和测试，而不是只写在文档里的承诺。
+
+## 当前状态
+
+**Phase 0 尚未开始。** 仓库目前只有规格、文档与外部实现快照，没有任何 Rust 源码，也没有 `Cargo.toml`：
+
+| 内容 | 位置 | 状态 |
+| --- | --- | --- |
+| 项目规格（唯一需求事实源） | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 已定稿 |
+| 外部实现移植指南 | [docs/MATE_REUSE.md](docs/MATE_REUSE.md) | 已定稿 |
+| 快照迁入记录 | [docs/MIGRATION.md](docs/MIGRATION.md) | 已定稿 |
+| 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
+| 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
+| `crates/nature-core`、`scripts/`、`tests/` | — | Phase 0 交付 |
+
+## 设计要点
+
+- **双引擎**：ACP Engine（外部 Agent 进程，官方 `agent-client-protocol` SDK）与 ModelProviderEngine（直接调用模型）。两者对上层暴露同一组 Ports。
+- **双轨道**：Chat Lane 承载交互式短会话，Task Lane 承载长任务；两者的锁、审批、恢复语义不同，不能混用。
+- **确定性资源锁**：资源键排序后批量获取，单事务内 `BEGIN IMMEDIATE` 完成；冲突整体回滚，不留部分锁。
+- **人工审批与安全恢复**：进入 `WaitingApproval` 释放锁；批准后重新抢锁、校验 Worktree `HEAD`、原子消费 30 秒一次性票据；`HEAD` 漂移转 `NeedsHumanCheck`。
+- **副作用账本**：外部调用前先提交 `Executing`；重启发现 `Executing` 一律置 `Unknown` 并**禁止自动重放**。
+- **事件与 Outbox**：Task 状态、`task_events`、`outbox` 同事务提交，至少一次投递 + 消费侧按 `event_id` 幂等。
+
+## 架构
+
+```
+bootstrap/      配置加载、composition root（唯一装配点）
+  ├─ adapters/  engines(acp, llm) · mcp · storage · sandbox · channels
+  ├─ runtime/   chat_lane · task_lane · resource_lock · approval_gate · recovery
+  ├─ kernel/    effort_router · tool_registry · event_bus
+  ├─ domain/    task_fsm · policy
+  └─ contracts/ ports · models · events · permissions · errors
+```
+
+依赖方向单向内聚：`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖 `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这条规则由 `scripts/check_architecture.py` 强制（Phase 0 交付）。
+
+## 阶段路线
+
+| 阶段 | 内容 |
+| --- | --- |
+| Phase 0 | 骨架、contracts、Task FSM、EffortRouter、架构检查脚本 |
+| Phase 1 | 双引擎（ACP + ModelProvider） |
+| Phase 2 | MCP 与 Scoped Token 权限 |
+| Phase 3 | 双 Lane 与调度 |
+| Phase 4 | 持久化与安全恢复（**第一个 MVP 到此为止**） |
+| Phase 5 | Context、Memory、Worktree |
+| Phase 6 | 服务化与 Sandbox |
+
+必须按顺序实施：前一阶段验收通过才能进入下一阶段（详见规格 §16）。
+
+## 验收命令
+
+Phase 0 落地 `Cargo.toml` 后在根目录执行：
+
+```
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 scripts/check_architecture.py
+```
+
+## 文档
+
+- [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：规格。状态机、锁、审批、账本、恢复的权威定义都在这里。
+- [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（可搬 / 需改造 / 仅参考 / 不适用）与落点。
+- [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
+- [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
+- [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
+
+## 许可与归属
+
+本项目以 [Apache License 2.0](LICENSE) 发布。
+
+`reference/mate/` 是 OceanBase Mate 项目的原样快照（Apache-2.0），仅作只读参考，不参与编译；归属声明见 [NOTICE](NOTICE) 与 `reference/mate/NOTICE`。从该快照移植进 `crates/` 的代码保留原始版权头，并在 `NOTICE` 中登记。
