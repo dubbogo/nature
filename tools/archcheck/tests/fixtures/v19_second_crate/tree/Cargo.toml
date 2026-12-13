@@ -1,0 +1,4 @@
+[workspace]
+resolver = "3"
+members = ["crates/nature-core", "crates/future-crate"]
+exclude = ["reference"]

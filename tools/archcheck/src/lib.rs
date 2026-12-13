@@ -13,19 +13,26 @@
 //! 2. `contracts/` purity: no path or type from a driver crate, and no dependency outside the
 //!    allowlist (§4.6).
 //! 3. The storage driver appears only in `adapters/storage/` (§3.2 item 5).
-//! 4. Phase 0 dependency scope: dependencies of `crates/nature-core/Cargo.toml` stay within the
-//!    allowlist in §16.
+//! 4. Phase 0 dependency scope: the dependencies of every product crate manifest under `crates/`
+//!    stay within the allowlist in §16.
 //! 5. The root `Cargo.toml` must `exclude` `reference/`.
 //!
 //! Layer references are read from the whole file, not only from `use` statements: inline paths
 //! such as `crate::adapters::storage::SqliteRepo::new()` are dependencies too. Paths are resolved
 //! against the module path of the file, so `super::super::adapters` is checked exactly like
-//! `crate::adapters`. The one assumption is one module per file: a `super` written inside a
-//! nested `mod { … }` block is resolved from the file's own module path, not from the block's.
-//! `crate::` and `nature_core::` paths do not depend on that assumption.
+//! `crate::adapters`. Raw identifiers are normalised first (`crate::r#adapters` is
+//! `crate::adapters`), because they are a legal spelling and must not be a cheaper one. The one
+//! assumption is one module per file: a `super` written inside a nested `mod { … }` block is
+//! resolved from the file's own module path, not from the block's. `crate::` and own-name paths
+//! do not depend on that assumption.
+//!
+//! Product crates are discovered from the filesystem rather than from a fixed path: every
+//! directory under `crates/` that declares a `Cargo.toml` is scanned, so a crate added in a later
+//! phase is covered without editing this checker, and a crate directory without `src/` aborts the
+//! run instead of being skipped. `tools/` is tooling, not a product crate, and is never scanned.
 //!
 //! `reference/` is an external snapshot that is not compiled, so it is skipped implicitly: the
-//! scanner only walks `crates/nature-core/src`.
+//! scanner only walks `crates/*/src`.
 //!
 //! `tests/fixtures/` holds the regression corpus; `FIXTURES.md` records where each expectation
 //! comes from and which review finding it pins down.
@@ -143,24 +150,12 @@ const PHASE0_ALLOWED_DEPS: &[&str] = &[
 /// Dev dependencies allowed in Phase 0 (spec §16).
 const PHASE0_ALLOWED_DEV_DEPS: &[&str] = &["serde_json", "tempfile", "tokio", "async-trait"];
 
-/// Path roots that are never external crates.
-const BUILTIN_ROOTS: &[&str] = &[
-    "crate",
-    "self",
-    "super",
-    "std",
-    "core",
-    "alloc",
-    "nature_core",
-];
+/// Path roots that are never external crates. The crate's own name is not listed here: it is
+/// derived from the manifest per crate, so a second product crate does not need a code change.
+const BUILTIN_ROOTS: &[&str] = &["crate", "self", "super", "std", "core", "alloc"];
 
 /// Prefix of the only directory allowed to touch the storage driver (spec §3.2 item 5).
 const STORAGE_PREFIX: &str = "adapters/storage";
-
-/// Any `crate`, `nature_core`, `super` or `self` keyword. Segment parsing happens in code
-/// because a regex for arbitrarily long `a::b::c` chains is harder to read than the loop.
-static PATH_ROOT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:crate|nature_core|super|self)\b").expect("path root regex"));
 
 /// A `root::` in path position, e.g. `serde_json::json!` or `sqlx::query`.
 static PATH_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -171,8 +166,11 @@ static PATH_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static USE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\buse\s+([^;]+);").expect("use regex is valid"));
 
-static IDENT_PREFIX_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*").expect("ident regex is valid"));
+/// First identifier of a `use` item. A raw identifier (`use r#serde_json::json;`) captures the
+/// name without the `r#` prefix, so the two spellings are judged identically.
+static IDENT_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:r#)?([A-Za-z_][A-Za-z0-9_]*)").expect("ident regex is valid")
+});
 
 /// Spec §4.6: implementation details that must not appear in `contracts/`.
 ///
@@ -209,21 +207,70 @@ static STORAGE_ONLY: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     ]
 });
 
-/// Paths the checker looks at, resolved from one repository root.
-struct Paths {
+/// One product crate: a directory under `crates/` that declares a `Cargo.toml`.
+///
+/// The set is discovered from the filesystem, not hardcoded. A hardcoded path would silently
+/// exempt the second product crate a later phase adds, and the gate exists to catch exactly that
+/// kind of future violation.
+struct ProductCrate {
+    /// Package name normalized for use as a path root (`nature-core` → `nature_core`).
+    name: String,
     src: PathBuf,
-    crate_manifest: PathBuf,
-    root_manifest: PathBuf,
+    manifest: PathBuf,
 }
 
-impl Paths {
-    fn new(root: &Path) -> Self {
-        Self {
-            src: root.join("crates").join("nature-core").join("src"),
-            crate_manifest: root.join("crates").join("nature-core").join("Cargo.toml"),
-            root_manifest: root.join("Cargo.toml"),
-        }
-    }
+/// Every product crate under `crates/`, sorted by directory so findings have a stable order.
+///
+/// `tools/` is tooling rather than a product crate and never appears here. A `crates/` directory
+/// without a `Cargo.toml` is not a crate; a crate without `src/` is reported by `run`.
+fn product_crates(root: &Path) -> Vec<ProductCrate> {
+    let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("Cargo.toml").is_file())
+        .collect();
+    dirs.sort();
+
+    dirs.into_iter()
+        .map(|dir| {
+            let manifest = dir.join("Cargo.toml");
+            let name = package_name(&manifest).unwrap_or_else(|| {
+                dir.file_name()
+                    .map(|name| name.to_string_lossy().replace('-', "_"))
+                    .unwrap_or_default()
+            });
+            ProductCrate {
+                name,
+                src: dir.join("src"),
+                manifest,
+            }
+        })
+        .collect()
+}
+
+/// `package.name` of a manifest, normalized for path use. `None` when it cannot be read or parsed;
+/// the manifest itself is validated later, where a parse failure is a violation rather than a
+/// silent fallback.
+fn package_name(manifest: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).ok()?;
+    let value: Value = toml::from_str(&text).ok()?;
+    let name = value.get("package")?.get("name")?.as_str()?;
+    Some(name.replace('-', "_"))
+}
+
+/// Keywords that start a crate-relative path: `crate`, the crate's own name, `super` and `self`.
+///
+/// The own name is included because `future_crate::domain::…` is the same dependency as
+/// `crate::domain::…`; leaving it out would make the alias a bypass.
+fn path_root_regex(own_name: &str) -> Regex {
+    Regex::new(&format!(
+        r"\b(?:crate|{}|super|self)\b",
+        regex::escape(own_name)
+    ))
+    .expect("path root regex")
 }
 
 /// Dependency names declared by the product crate, normalized for use as path roots
@@ -269,56 +316,85 @@ impl Report {
 /// Runs every check against `root` and returns the observable outcome.
 ///
 /// `root` is the repository root: the directory holding the workspace `Cargo.toml`.
+/// Every product crate under `crates/` is checked; `report.files` and the finding order stay
+/// stable because the crates and their files are visited in sorted order.
 /// The function performs no process-wide side effects and is safe to call from tests.
 pub fn run(root: &Path) -> Outcome {
-    let paths = Paths::new(root);
-
-    if !paths.src.is_dir() {
+    let crates = product_crates(root);
+    if crates.is_empty() {
         return Outcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: format!("source directory not found: {}\n", rel(root, &paths.src)),
+            stderr: "no product crate found: crates/ holds no directory with a Cargo.toml\n"
+                .to_string(),
         };
     }
 
-    let crate_manifest = rel(root, &paths.crate_manifest);
-    let (deps, dev) = match manifest_dependencies(&paths.crate_manifest, &crate_manifest) {
-        Ok(value) => value,
-        Err(message) => {
+    let mut report = Report::default();
+
+    for product in &crates {
+        if !product.src.is_dir() {
             return Outcome {
                 exit_code: 1,
                 stdout: String::new(),
-                stderr: message,
+                stderr: format!("source directory not found: {}\n", rel(root, &product.src)),
             };
         }
-    };
 
-    let mut report = Report::default();
-    check_phase0_dependencies(&mut report, root, &paths.crate_manifest, &deps, &dev);
-
-    let mut declared = DeclaredDependencies::default();
-    for name in deps.iter().chain(dev.iter()) {
-        declared.insert(name);
-    }
-
-    for path in rust_files(&paths.src) {
-        report.files += 1;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) => {
+        let manifest_rel = rel(root, &product.manifest);
+        let (deps, dev) = match manifest_dependencies(&product.manifest, &manifest_rel) {
+            Ok(value) => value,
+            Err(message) => {
                 return Outcome {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: format!("cannot read {}: {error}\n", rel(root, &path)),
+                    stderr: message,
                 };
             }
         };
-        let code = strip_non_code(&text);
-        check_layer_direction(&mut report, root, &paths.src, &path, &code);
-        check_contracts_purity(&mut report, root, &path, &code, &declared);
+        check_phase0_dependencies(&mut report, &manifest_rel, &deps, &dev);
+
+        let mut declared = DeclaredDependencies::default();
+        for name in deps.iter().chain(dev.iter()) {
+            declared.insert(name);
+        }
+
+        let path_root_re = path_root_regex(&product.name);
+        for path in rust_files(&product.src) {
+            report.files += 1;
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    return Outcome {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("cannot read {}: {error}\n", rel(root, &path)),
+                    };
+                }
+            };
+            let code = strip_non_code(&text);
+            check_layer_direction(
+                &mut report,
+                root,
+                &product.src,
+                &path,
+                &code,
+                &path_root_re,
+                &product.name,
+            );
+            check_contracts_purity(
+                &mut report,
+                root,
+                &product.src,
+                &path,
+                &code,
+                &declared,
+                &product.name,
+            );
+        }
     }
 
-    check_workspace_manifest(&mut report, &paths.root_manifest);
+    check_workspace_manifest(&mut report, &root.join("Cargo.toml"));
 
     render(&report)
 }
@@ -616,6 +692,27 @@ fn strip_non_code(text: &str) -> String {
     out
 }
 
+/// Reads one identifier at `position`, returning it and the index just past it.
+///
+/// A raw identifier is read as the name it spells: `r#adapters` yields `adapters`. Rust accepts
+/// both spellings, so a checker that knows only the plain one has a free bypass.
+fn parse_ident(code: &str, position: usize) -> Option<(String, usize)> {
+    let bytes = code.as_bytes();
+    let start = if code.get(position..position + 2) == Some("r#") {
+        position + 2
+    } else {
+        position
+    };
+    if start >= bytes.len() || !(bytes[start] == b'_' || bytes[start].is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric()) {
+        end += 1;
+    }
+    Some((code[start..end].to_string(), end))
+}
+
 /// Reads `::name` segments starting at `position`, allowing whitespace around `::`.
 fn parse_segments(code: &str, position: usize) -> Vec<String> {
     let bytes = code.as_bytes();
@@ -634,27 +731,29 @@ fn parse_segments(code: &str, position: usize) -> Vec<String> {
         while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
             probe += 1;
         }
-        let start = probe;
-        if start >= bytes.len() || !(bytes[start] == b'_' || bytes[start].is_ascii_alphabetic()) {
+        let Some((segment, end)) = parse_ident(code, probe) else {
             break;
-        }
-        probe += 1;
-        while probe < bytes.len() && (bytes[probe] == b'_' || bytes[probe].is_ascii_alphanumeric())
-        {
-            probe += 1;
-        }
-        segments.push(code[start..probe].to_string());
-        cursor = probe;
+        };
+        segments.push(segment);
+        cursor = end;
     }
 
     segments
 }
 
 /// Every layer reference in `code`, with `super` chains resolved against `module`.
-fn layer_references(code: &str, module: &[String]) -> Vec<LayerReference> {
+///
+/// `path_root_re` is built per crate because the crate's own name starts a crate-relative path
+/// just like `crate` does.
+fn layer_references(
+    code: &str,
+    module: &[String],
+    path_root_re: &Regex,
+    own_name: &str,
+) -> Vec<LayerReference> {
     let mut references = Vec::new();
 
-    for mat in PATH_ROOT_RE.find_iter(code) {
+    for mat in path_root_re.find_iter(code) {
         let keyword = mat.as_str();
         let segments = parse_segments(code, mat.end());
         if segments.is_empty() {
@@ -662,7 +761,8 @@ fn layer_references(code: &str, module: &[String]) -> Vec<LayerReference> {
         }
 
         let (base, rest) = match keyword {
-            "crate" | "nature_core" => (Vec::new(), segments.as_slice()),
+            "crate" => (Vec::new(), segments.as_slice()),
+            name if name == own_name => (Vec::new(), segments.as_slice()),
             "super" => {
                 // The keyword itself pops one level, and every `super` segment pops one more.
                 let pops = 1 + segments
@@ -739,13 +839,24 @@ fn roots_of_use(use_text: &str) -> BTreeSet<String> {
     }
 
     let mut roots = BTreeSet::new();
-    if let Some(head) = IDENT_PREFIX_RE.find(text) {
-        roots.insert(head.as_str().to_string());
+    if let Some(caps) = IDENT_PREFIX_RE.captures(text) {
+        // Group 1 drops an `r#` prefix, so `use r#serde_json::json;` is judged as `serde_json`.
+        if let Some(head) = caps.get(1) {
+            roots.insert(head.as_str().to_string());
+        }
     }
     roots
 }
 
-fn check_layer_direction(report: &mut Report, root: &Path, src: &Path, path: &Path, code: &str) {
+fn check_layer_direction(
+    report: &mut Report,
+    root: &Path,
+    src: &Path,
+    path: &Path,
+    code: &str,
+    path_root_re: &Regex,
+    own_name: &str,
+) {
     let layer = layer_of(src, path);
     let rel_path = rel(root, path);
     let Some(allowed) = allowed_targets(&layer, path) else {
@@ -756,7 +867,7 @@ fn check_layer_direction(report: &mut Report, root: &Path, src: &Path, path: &Pa
     };
 
     let module = module_path(src, path);
-    for reference in layer_references(code, &module) {
+    for reference in layer_references(code, &module, path_root_re, own_name) {
         let target = reference.layer;
         // Registered layers are checked even before their directory exists: Phase 0 has only
         // some layers, and skipping on "directory exists" would let a reverse dependency written
@@ -787,13 +898,18 @@ fn check_layer_direction(report: &mut Report, root: &Path, src: &Path, path: &Pa
 fn check_contracts_purity(
     report: &mut Report,
     root: &Path,
+    src: &Path,
     path: &Path,
     code: &str,
     declared: &DeclaredDependencies,
+    own_name: &str,
 ) {
     let rel_path = rel(root, path);
-    let is_contracts = rel_path.starts_with("crates/nature-core/src/contracts/");
-    let storage_prefix = format!("crates/nature-core/src/{STORAGE_PREFIX}");
+    // Prefixes are derived from the crate's own source directory, so the rule follows a crate
+    // that is not named `nature-core` instead of silently applying to nothing.
+    let src_rel = format!("{}/", rel(root, src));
+    let is_contracts = rel_path.starts_with(&format!("{src_rel}contracts/"));
+    let storage_prefix = format!("{src_rel}{STORAGE_PREFIX}");
 
     for (pattern, label) in FORBIDDEN_IN_CONTRACTS.iter() {
         if !is_contracts {
@@ -831,7 +947,7 @@ fn check_contracts_purity(
             continue;
         };
         for root_name in roots_of_use(&caps[1]) {
-            if is_allowed_root(&root_name) {
+            if is_allowed_root(&root_name, own_name) {
                 continue;
             }
             reported.entry(root_name).or_insert(statement.start());
@@ -846,7 +962,7 @@ fn check_contracts_purity(
             continue;
         };
         let name = root_name.as_str();
-        if is_allowed_root(name) || !declared.contains(name) {
+        if is_allowed_root(name, own_name) || !declared.contains(name) {
             continue;
         }
         reported
@@ -862,8 +978,10 @@ fn check_contracts_purity(
     }
 }
 
-fn is_allowed_root(root_name: &str) -> bool {
-    BUILTIN_ROOTS.contains(&root_name) || CONTRACTS_ALLOWED_EXTERNAL.contains(&root_name)
+fn is_allowed_root(root_name: &str, own_name: &str) -> bool {
+    BUILTIN_ROOTS.contains(&root_name)
+        || CONTRACTS_ALLOWED_EXTERNAL.contains(&root_name)
+        || root_name == own_name
 }
 
 /// Parses dependency and dev-dependency names from a crate manifest.
@@ -900,13 +1018,10 @@ fn manifest_dependencies(
 
 fn check_phase0_dependencies(
     report: &mut Report,
-    root: &Path,
-    crate_manifest: &Path,
+    rel_path: &str,
     deps: &BTreeSet<String>,
     dev: &BTreeSet<String>,
 ) {
-    let rel_path = rel(root, crate_manifest);
-
     for name in deps {
         if !PHASE0_ALLOWED_DEPS.contains(&name.as_str()) {
             report.fail(format!(
@@ -993,6 +1108,26 @@ mod tests {
         write(
             &root.join("crates/nature-core/src/contracts/mod.rs"),
             "pub mod models;\n",
+        );
+    }
+
+    /// Adds a second product crate so the multi-crate behaviour can be exercised.
+    fn write_second_crate(root: &Path, domain_source: &str) {
+        write(
+            &root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/nature-core\", \"crates/future-crate\"]\nexclude = [\"reference\"]\n",
+        );
+        write(
+            &root.join("crates/future-crate/Cargo.toml"),
+            "[package]\nname = \"future-crate\"\n\n[dependencies]\nserde = \"1\"\n",
+        );
+        write(
+            &root.join("crates/future-crate/src/lib.rs"),
+            "pub mod domain;\n",
+        );
+        write(
+            &root.join("crates/future-crate/src/domain/mod.rs"),
+            domain_source,
         );
     }
 
@@ -1170,6 +1305,91 @@ mod tests {
             outcome
                 .stderr
                 .contains("unauthorized external crate `serde_json`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// Rust accepts raw identifiers in path segments, so `crate::r#adapters` is the same
+    /// dependency as `crate::adapters`. A checker that stops at `#` reads the segment `r`,
+    /// finds no layer called `r`, and reports success.
+    #[test]
+    fn raw_identifier_segment_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write(
+            &dir.path().join("crates/nature-core/src/domain/mod.rs"),
+            "use crate::r#adapters::storage;\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// The crate's own name starts a crate-relative path, so `future_crate::adapters::…` from a
+    /// second crate is a layer reference rather than an unknown external root.
+    #[test]
+    fn own_crate_name_resolves_like_crate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write_second_crate(
+            dir.path(),
+            "pub fn f() { let _ = future_crate::adapters::storage::Repo::new(); }\n",
+        );
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("`domain` must not depend on `adapters`"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// A hardcoded `crates/nature-core` scan root exempts every crate a later phase adds, with no
+    /// warning. Discovery from `crates/` keeps the gate fail-closed for that case.
+    #[test]
+    fn second_product_crate_is_scanned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        write_second_crate(dir.path(), "use sqlx::SqlitePool;\n");
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+        assert!(
+            outcome
+                .stderr
+                .contains("crates/future-crate/src/domain/mod.rs"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("sqlx may only appear in adapters/storage/"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    /// A crate directory without `src/` is an error, not an empty scan: skipping it would make a
+    /// half-created crate look clean.
+    #[test]
+    fn product_crate_without_src_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        minimal_tree(dir.path());
+        std::fs::remove_dir_all(dir.path().join("crates/nature-core/src"))
+            .expect("remove source directory");
+        let outcome = run(dir.path());
+        assert_eq!(outcome.exit_code, 1);
+        assert!(
+            outcome.stderr.starts_with("source directory not found:"),
             "stderr: {}",
             outcome.stderr
         );

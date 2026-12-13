@@ -16,6 +16,9 @@
 //!   paths, `super` resolution, the composition-root restriction) and the two literal/comment
 //!   defects it carried.
 //!
+//! A third kind pins rules the Python gate could not express at all (raw identifiers as path
+//! segments, every product crate under `crates/` rather than only `nature-core`).
+//!
 //! These tests need no Python interpreter: the expectations are committed artefacts.
 
 use std::path::{Path, PathBuf};
@@ -24,7 +27,7 @@ use std::process::Command;
 use nature_archcheck::{Outcome, run};
 
 /// Number of cases the corpus must contain. A shrunk corpus is a failure, not a smaller run.
-const EXPECTED_CASES: usize = 19;
+const EXPECTED_CASES: usize = 21;
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

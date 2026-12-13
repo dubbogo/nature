@@ -11,7 +11,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Oracle | `scripts/check_architecture.py` at commit `a94a097` (deleted by the port; recover with `git show a94a097:scripts/check_architecture.py`) |
 | Interpreter used to record the oracle cases | CPython 3.13.12 |
 | Recorded on | 2026-12-13 |
-| Spec-derived cases reviewed on | 2026-12-13 (review round `PR #2`) |
+| Spec-derived cases reviewed on | 2026-12-13 (review rounds `PR #2`, first and second pass) |
 
 A case's `expected/` files come from one of two sources, marked in the table below:
 
@@ -69,6 +69,8 @@ tests/fixtures/<case>/
 | `v15_contracts_inline_dep` | spec | `serde_json::…` reached through an inline path in `contracts/` |
 | `v16_raw_string` | spec | Raw literal with `##` containing a quote and a forbidden name: not scanned |
 | `v17_nested_block_comment` | spec | `crate::adapters` between an inner and the outer comment terminator |
+| `v18_raw_identifier` | spec | `crate::r#adapters::storage` — a raw identifier is the same dependency as `crate::adapters` |
+| `v19_second_crate` | spec | A second product crate whose `domain/` imports `sqlx` and whose manifest declares `sha2`: both are found |
 
 ## Deltas from the oracle
 
@@ -87,6 +89,12 @@ four places. Each difference is pinned by a case, so reverting one breaks the co
 4. **Layer references beyond `use`.** The oracle only read `use` statements. Inline paths
    (`v12`), `super` chains (`v13`) and the composition-root restriction (`v14`, `c1`) are checked
    here; the first three would have passed silently before.
+5. **Raw identifiers.** `crate::r#adapters` is a legal spelling of `crate::adapters`. Parsing
+   stopped at `#` and read the segment `r`, which is no layer, so the dependency vanished (`v18`).
+   Raw identifiers are now normalised before the layer is resolved.
+6. **Scan scope.** The oracle scanned `crates/nature-core/src` and read that one manifest. A second
+   product crate was therefore outside every check, with no warning: `v19` keeps both its
+   dependency and its storage-driver violation visible. Crates are now discovered from `crates/`.
 
 Two smaller consequences:
 
@@ -111,6 +119,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Treat the first `*/` as the end of a block comment | `v17_nested_block_comment` (exit 0 → 1) |
 | Strip line comments before literals, as the oracle did | `v11_slash_in_string` (exit 1 → 0) |
 | Read no paths at all | `c0_pass` (edge count 2 → 0) |
+| Stop stripping the `r#` prefix in path segments | `v18_raw_identifier` (exit 1 → 0) |
+| Discover only `crates/nature-core` | `v19_second_crate` (exit 1 → 0) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
 `super` chains, the composition-root split, the inline-path scan and word boundaries.
