@@ -81,11 +81,11 @@ python3 scripts/check_architecture.py
 
 | 位置 | 语言 | 同步要求 |
 | --- | --- | --- |
-| 代码（`crates/**`、`scripts/**`、`.github/**` 的脚本与配置） | **英文** | — |
+| 代码（`crates/**`、`scripts/**`、`.github/**` 的脚本、配置与模板） | **英文** | — |
 | `README.md` / `README.en.md` | 中文 / 英文 | 两份内容同步 |
 | `docs/rfcs/NNNN-*.md` / `NNNN-*.en.md` | 中文 / 英文 | 两份内容同步 |
 | PR 标题与正文、commit message | **英文** | — |
-| 其余文档（规格、架构、实施计划、`AGENTS.md`、`CONTRIBUTING.md` 等） | 中文 | 对外可读 |
+| 其余文档（规格、架构、实施计划、根 `AGENTS.md` 与 `.github/workflows/AGENTS.md`、`CONTRIBUTING.md` 等） | 中文 | 对外可读 |
 
 1. **代码一律英文**：标识符、行注释、文档注释（`//!`、`///`）、日志与错误文案、测试断言消息都用英文。源码里不写中文注释；需要中文解释时写到 `docs/` 或 PR 说明里。自查：
    `grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.rs' --include='*.py' --include='*.toml' --include='*.yml' crates scripts .github` 应无输出。
