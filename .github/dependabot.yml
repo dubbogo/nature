@@ -5,11 +5,8 @@ updates:
     schedule:
       interval: weekly
 
-  # After Phase 0 added Cargo.toml, uncomment the block below so dependency updates also go
-  # through the PR flow. Enabling it earlier failed the config check for a missing manifest.
-  #
-  # - package-ecosystem: cargo
-  #   directory: /
-  #   schedule:
-  #     interval: weekly
-  #   open-pull-requests-limit: 5
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
