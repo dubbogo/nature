@@ -52,6 +52,12 @@
 
 ### Changed
 
+- 架构门禁的依赖允许清单改为**按阶段**判定：当前阶段由根 `Cargo.toml` 的
+  `[workspace.metadata.nature] phase` 声明（缺键等同 Phase 0），`PHASE_SCOPES` 按 Phase 0～6 给出
+  累积依赖与 dev-dependency 清单；非整数或 §16 未定义的阶段直接 `exit 1`。此前清单是硬编码的
+  Phase 0，引入下一阶段依赖只能二选一：卡住，或把清单一次性放宽到所有阶段。回归语料升至 33 组
+  （新增 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、
+  `v31_phase_not_integer`），成功摘要按当前阶段输出。
 - 架构门禁补齐 crate 别名归一：`use crate as k;`、`extern crate self as k;`、`use crate::{self as k}`、
   `pub use crate as k;` 之后，`k::adapters::…` 与 `crate::adapters::…` 同等判定，`k::*` 按所有已注册层
   展开；指向 `self` / `super` 的别名按书写处的模块解析，`::` 之后的同名词仍按路径段处理。此前别名会
