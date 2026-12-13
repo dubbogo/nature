@@ -1,14 +1,14 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! EffortRouter 路由测试（规格 §17.1）。
+//! EffortRouter routing tests (spec §17.1).
 
 use nature_core::contracts::models::{EffortTier, Lane};
 use nature_core::kernel::effort_router::{
     Complexity, EffortInput, EffortPolicy, EffortReason, EffortRouter,
 };
 
-/// 轨道 + 复杂度的基准分档表。
+/// Baseline tier table for lane + complexity.
 #[test]
 fn lane_and_complexity_table() {
     let router = EffortRouter::default();
@@ -30,7 +30,7 @@ fn lane_and_complexity_table() {
     }
 }
 
-/// 显式指令优先于轨道规则。
+/// An explicit directive takes precedence over the lane rule.
 #[test]
 fn explicit_tier_wins() {
     let router = EffortRouter::default();
@@ -43,7 +43,7 @@ fn explicit_tier_wins() {
     assert!(!routed.was_clamped());
 }
 
-/// 显式指令同样受策略上限约束，并标记为被裁剪。
+/// An explicit directive is still bounded by the policy ceiling and marked as clamped.
 #[test]
 fn explicit_tier_is_clamped_by_policy() {
     let router = EffortRouter::new(EffortPolicy::new(EffortTier::Low, EffortTier::Medium));
@@ -56,7 +56,7 @@ fn explicit_tier_is_clamped_by_policy() {
     assert!(routed.was_clamped());
 }
 
-/// 没有复杂度信号时使用策略默认档位。
+/// Without a complexity signal the policy default is used.
 #[test]
 fn unknown_complexity_uses_policy_default() {
     let router = EffortRouter::new(EffortPolicy::new(EffortTier::Medium, EffortTier::High));
@@ -72,7 +72,7 @@ fn unknown_complexity_uses_policy_default() {
     assert!(!routed.was_clamped());
 }
 
-/// 轨道规则的结果也会被策略上限裁剪。
+/// Results of the lane rule are clamped by the policy ceiling as well.
 #[test]
 fn lane_rule_is_clamped_by_policy() {
     let router = EffortRouter::new(EffortPolicy::new(EffortTier::Low, EffortTier::Low));
@@ -84,7 +84,7 @@ fn lane_rule_is_clamped_by_policy() {
     assert!(routed.was_clamped());
 }
 
-/// 策略构造时默认档位就会被裁到上限之内。
+/// Constructing a policy already clamps the default tier to the ceiling.
 #[test]
 fn policy_constructor_clamps_default_tier() {
     let policy = EffortPolicy::new(EffortTier::High, EffortTier::Low);
@@ -92,7 +92,7 @@ fn policy_constructor_clamps_default_tier() {
     assert_eq!(policy.max_tier, EffortTier::Low);
 }
 
-/// 路由是纯函数：同样输入必得同样输出。
+/// Routing is pure: the same input always yields the same output.
 #[test]
 fn routing_is_deterministic() {
     let router = EffortRouter::default();
@@ -104,7 +104,7 @@ fn routing_is_deterministic() {
     }
 }
 
-/// Chat 轨道默认不会升到 High。
+/// The Chat lane never defaults to High.
 #[test]
 fn chat_lane_never_defaults_to_high() {
     let router = EffortRouter::default();

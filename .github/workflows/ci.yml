@@ -23,9 +23,10 @@ concurrency:
 env:
   RUST_TOOLCHAIN: 1.95.0
 
-# CI 只跑 AGENTS.md「验收命令」一节记录的检查。
-# Phase 0 创建 Cargo.toml 之前没有可编译的 workspace，用 detect 步骤跳过构建类检查；
-# workspace 落地后无需修改本文件，检查自动生效。
+# CI runs exactly the checks recorded in the "acceptance commands" section of AGENTS.md.
+# Before Phase 0 created Cargo.toml there was no compilable workspace, so a detect step skips
+# the build-related checks. Once the workspace exists this file needs no change: the checks
+# switch themselves on.
 
 jobs:
   rust:
@@ -51,7 +52,7 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::workspace 尚未就绪（Phase 0 交付 Cargo.toml 与 crates/nature-core），跳过 cargo 检查。"
+            echo "::notice::workspace is not ready yet (Phase 0 delivers Cargo.toml and crates/nature-core); skipping cargo checks."
           fi
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
@@ -74,7 +75,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.check }}-cargo-
 
-      # 命令与 docs/PROJECT_SPEC.md §18.3 逐条一致；改这里必须同步规格与 AGENTS.md。
+      # Commands match docs/PROJECT_SPEC.md §18.3 one by one; changing them means updating the
+      # spec and AGENTS.md as well.
       - name: Check formatting
         if: steps.detect.outputs.present == 'true' && matrix.check == 'fmt'
         run: cargo fmt --all -- --check
@@ -87,7 +89,8 @@ jobs:
         if: steps.detect.outputs.present == 'true' && matrix.check == 'test'
         run: cargo test --workspace
 
-      # Phase 4 引入 sqlx 后，这一步验证 .sqlx/ 已提交、离线环境可编译。
+      # Once Phase 4 introduces sqlx, this step verifies that .sqlx/ is committed and the code
+      # compiles offline.
       - name: Run tests offline (sqlx metadata)
         if: steps.detect.outputs.present == 'true' && matrix.check == 'test' && hashFiles('.sqlx/**') != ''
         env:
@@ -103,11 +106,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # 依赖方向（规格 §3.2）与 Ports 纯度（§4.6）必须由脚本强制，不能只靠评审。
+      # Dependency direction (spec §3.2) and Ports purity (§4.6) must be enforced by the script,
+      # not by review alone.
       - name: Check architecture boundaries
         run: |
           if [ -f scripts/check_architecture.py ]; then
             python3 scripts/check_architecture.py
           else
-            echo "::notice::scripts/check_architecture.py 尚未创建（Phase 0 交付），跳过架构检查。"
+            echo "::notice::scripts/check_architecture.py does not exist yet (Phase 0 delivers it); skipping the architecture check."
           fi

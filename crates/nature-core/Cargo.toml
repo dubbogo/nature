@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "nature — Native Rust Personal Agent Runtime（Phase 0：骨架与核心契约）"
+description = "nature — a native Rust Personal Agent Runtime (Phase 0: skeleton and core contracts)"
 publish = false
 
 [lib]

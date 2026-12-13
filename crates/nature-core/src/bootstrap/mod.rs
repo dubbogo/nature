@@ -1,10 +1,11 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! 启动装配层。
+//! Bootstrap and composition layer.
 //!
-//! Phase 0 只有配置加载；`composition_root.rs` 是唯一允许装配具体 Adapter 的地方，
-//! 它要等 Phase 1 出现第一个 Engine 适配器后才有内容（规格 §3.2 第 6 条）。
+//! Phase 0 has configuration loading only; `composition_root.rs` is the single place allowed
+//! to wire concrete adapters, and it gains content once Phase 1 brings the first Engine
+//! adapter (spec §3.2 item 6).
 
 pub mod config;
 

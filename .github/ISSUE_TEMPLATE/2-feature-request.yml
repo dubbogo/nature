@@ -5,14 +5,14 @@ labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
-      value: "感谢提出改进建议。重大改动（新公共 API、集成边界、扩展机制、持久化或信任边界变化）可能需要先在 `docs/rfcs/` 走 RFC 流程，再开始实现。"
+      value: "Thanks for the suggestion. Significant changes (new public APIs, integration boundaries, extension mechanisms, persistence or trust-boundary changes) may need an RFC under `docs/rfcs/` before implementation starts."
 
   - type: textarea
     id: feature-description
     attributes:
       label: Feature description
-      description: "描述你希望具备的能力。"
-      placeholder: "描述功能..."
+      description: "Describe the capability you would like to have."
+      placeholder: "Describe the feature..."
     validations:
       required: true
 
@@ -20,8 +20,8 @@ body:
     id: problem-solution
     attributes:
       label: Problem and proposed solution
-      description: "说明它解决什么问题，以及期望的解决方案如何工作。"
-      placeholder: "解决什么问题？期望的用户体验或 API 是什么样的？"
+      description: "Explain which problem it solves and how the proposed solution should work."
+      placeholder: "Which problem does it solve? What should the user experience or API look like?"
     validations:
       required: true
 
@@ -29,8 +29,8 @@ body:
     id: scope-and-mode
     attributes:
       label: Scope and run mode
-      description: "说明目标 Phase、运行模式，以及是否触及状态机、资源锁、审批、账本或信任边界。"
-      placeholder: "属于哪个 Phase？个人交互 / 无人值守 / 有人值守？是否涉及外部副作用、凭据或新的 Port？"
+      description: "State the target phase, the run mode, and whether it touches the state machine, resource locks, approvals, the ledger or a trust boundary."
+      placeholder: "Which phase? Personal interactive / unattended / attended? Does it involve external side effects, credentials or a new Port?"
     validations:
       required: false
 
@@ -38,7 +38,7 @@ body:
     id: alternatives
     attributes:
       label: Alternatives considered
-      description: "列出考虑过的备选设计、变通方案或取舍。"
+      description: "List alternative designs, workarounds or trade-offs you considered."
     validations:
       required: false
 
@@ -46,7 +46,7 @@ body:
     id: additional-context
     attributes:
       label: Additional context
-      description: "补充其他上下文、例子或公开链接。"
+      description: "Any other context, examples or public links."
     validations:
       required: false
 

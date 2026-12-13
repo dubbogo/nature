@@ -1,9 +1,10 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! 运行配置测试（规格 §3.3、§18.2 第 13 条）。
+//! Runtime configuration tests (spec §3.3, §18.2 item 13).
 //!
-//! 测试只用 `tempfile::TempDir`，不读写用户默认数据目录。
+//! The tests use `tempfile::TempDir` only; they never read or write the user's default data
+//! directory.
 
 use tempfile::TempDir;
 
@@ -11,17 +12,20 @@ use nature_core::bootstrap::{Config, default_data_dir};
 
 #[test]
 fn database_path_lives_under_data_dir() {
-    let dir = TempDir::new().expect("创建临时目录");
+    let dir = TempDir::new().expect("create temporary directory");
     let config = Config::new(dir.path());
 
     assert_eq!(config.data_dir(), dir.path());
     assert_eq!(config.database_path(), dir.path().join("nature.db"));
-    assert!(!config.database_path().exists(), "配置加载不应创建任何文件");
+    assert!(
+        !config.database_path().exists(),
+        "loading configuration must not create any file"
+    );
 }
 
 #[test]
 fn explicit_data_dir_is_not_rewritten() {
-    let dir = TempDir::new().expect("创建临时目录");
+    let dir = TempDir::new().expect("create temporary directory");
     let nested = dir.path().join("custom").join("workspace");
 
     let config = Config::new(&nested);
@@ -35,13 +39,17 @@ fn default_data_dir_ends_with_nature_workspace() {
         Ok(path) => {
             assert!(
                 path.ends_with(".nature/workspace"),
-                "默认数据目录应为 ~/.nature/workspace，实际 {}",
+                "default data directory should be ~/.nature/workspace, got {}",
                 path.display()
             );
-            assert!(path.is_absolute(), "默认数据目录应为绝对路径");
+            assert!(
+                path.is_absolute(),
+                "default data directory should be an absolute path"
+            );
         }
         Err(_) => {
-            // 无 HOME / USERPROFILE 的环境（极少见）下不构造默认值，属预期降级。
+            // Without HOME / USERPROFILE (rare) no default is built; that degradation is
+            // expected and nothing is asserted.
         }
     }
 }

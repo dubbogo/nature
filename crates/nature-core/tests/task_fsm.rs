@@ -1,25 +1,25 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Task FSM 验收测试（规格 §17.1）。
+//! Task FSM acceptance tests (spec §17.1).
 //!
-//! 覆盖四类必须成立的事实：
-//! 1. 规格 §8.2 的每一条转换都被接受；
-//! 2. 其余全部组合（含自迁移）都被拒绝；
-//! 3. 终态没有任何出边；
-//! 4. 被拒绝的迁移不会改变状态机内部状态。
+//! They cover four facts that must hold:
+//! 1. every transition in spec §8.2 is accepted;
+//! 2. every other combination (including self-transitions) is rejected;
+//! 3. terminal statuses have no outgoing edges;
+//! 4. a rejected transition does not mutate the state machine.
 
 use nature_core::contracts::errors::TaskError;
 use nature_core::contracts::models::TaskStatus;
 use nature_core::domain::task_fsm::{LEGAL_TRANSITIONS, TaskStateMachine, is_allowed};
 
-/// 规格 §8.2 的转换表必须与 `is_allowed` 完全一致。
+/// The transition table from spec §8.2 must match `is_allowed` exactly.
 #[test]
 fn legal_transition_table_matches_predicate() {
     for (from, to) in LEGAL_TRANSITIONS {
         assert!(
             is_allowed(from, to),
-            "{from} -> {to} 在转换表里，但 is_allowed 拒绝了"
+            "{from} -> {to} is in the transition table but is_allowed rejects it"
         );
     }
 
@@ -32,24 +32,24 @@ fn legal_transition_table_matches_predicate() {
     assert_eq!(
         legal_count,
         LEGAL_TRANSITIONS.len(),
-        "is_allowed 接受的边数与转换表不一致"
+        "the number of edges accepted by is_allowed differs from the transition table"
     );
 }
 
-/// 每一条合法迁移都能真正执行，并落到目标状态。
+/// Every legal transition can really be applied and lands on the target status.
 #[test]
 fn legal_transitions_are_applied() {
     for (from, to) in LEGAL_TRANSITIONS {
         let mut fsm = TaskStateMachine::from_status(from);
         assert_eq!(fsm.status(), from);
 
-        let applied = fsm.transition(to).expect("合法迁移不应失败");
+        let applied = fsm.transition(to).expect("a legal transition must succeed");
         assert_eq!(applied, to);
         assert_eq!(fsm.status(), to);
     }
 }
 
-/// 除合法边之外的每一个组合都必须被拒绝，且不改状态。
+/// Every combination outside the legal edges is rejected and leaves the status unchanged.
 #[test]
 fn illegal_transitions_are_rejected_without_mutation() {
     let legal = |from: TaskStatus, to: TaskStatus| is_allowed(from, to);
@@ -68,20 +68,27 @@ fn illegal_transitions_are_rejected_without_mutation() {
                     assert_eq!(f, from.as_str());
                     assert_eq!(t, to.as_str());
                 }
-                other => panic!("{from} -> {to} 应被拒绝，实际得到 {other:?}"),
+                other => panic!("{from} -> {to} should be rejected, got {other:?}"),
             }
 
-            assert_eq!(fsm.status(), from, "被拒绝的迁移不得改变状态");
+            assert_eq!(
+                fsm.status(),
+                from,
+                "a rejected transition must not mutate state"
+            );
         }
     }
 }
 
-/// 终态没有任何出边，包括「重新回到终态自身」。
+/// Terminal statuses have no outgoing edges, not even an edge back to themselves.
 #[test]
 fn terminal_states_have_no_outgoing_edges() {
     for status in TaskStatus::ALL.into_iter().filter(|s| s.is_terminal()) {
         for to in TaskStatus::ALL {
-            assert!(!is_allowed(status, to), "终态 {status} 不应允许迁移到 {to}");
+            assert!(
+                !is_allowed(status, to),
+                "terminal status {status} must not allow a transition to {to}"
+            );
         }
 
         let fsm = TaskStateMachine::from_status(status);
@@ -89,8 +96,8 @@ fn terminal_states_have_no_outgoing_edges() {
     }
 }
 
-/// `Running -> Queued` 必须不合法：只能经 `WaitingApproval` 或 `NeedsHumanCheck`
-/// 的显式决策路径回到队列。
+/// `Running -> Queued` must be illegal: the queue is only reachable through the explicit
+/// decision path from `WaitingApproval` or `NeedsHumanCheck`.
 #[test]
 fn running_cannot_jump_back_to_queue() {
     assert!(!is_allowed(TaskStatus::Running, TaskStatus::Queued));
@@ -102,7 +109,7 @@ fn running_cannot_jump_back_to_queue() {
     ));
 }
 
-/// `NeedsHumanCheck` 是挂起态而非终态，但没有到 `Running` 的直接边。
+/// `NeedsHumanCheck` is suspended rather than terminal, and has no direct edge to `Running`.
 #[test]
 fn needs_human_check_is_suspended_not_terminal() {
     let status = TaskStatus::NeedsHumanCheck;
@@ -119,7 +126,7 @@ fn needs_human_check_is_suspended_not_terminal() {
     assert_eq!(next, vec![TaskStatus::Cancelled, TaskStatus::Queued]);
 }
 
-/// 新建状态机从 `Created` 开始，且只允许入队或直接取消。
+/// A new state machine starts in `Created` and only allows queueing or direct cancellation.
 #[test]
 fn new_state_machine_starts_created() {
     let fsm = TaskStateMachine::new();
@@ -130,7 +137,7 @@ fn new_state_machine_starts_created() {
     );
 }
 
-/// 完整走通一条正常路径：Created -> Queued -> Running -> Completed。
+/// Walks one complete happy path: Created -> Queued -> Running -> Completed.
 #[test]
 fn happy_path_reaches_completed() {
     let mut fsm = TaskStateMachine::default();
@@ -140,7 +147,7 @@ fn happy_path_reaches_completed() {
         TaskStatus::Running,
         TaskStatus::Completed,
     ] {
-        fsm.transition(step).expect("正常路径不应失败");
+        fsm.transition(step).expect("the happy path must succeed");
     }
 
     assert_eq!(fsm.status(), TaskStatus::Completed);

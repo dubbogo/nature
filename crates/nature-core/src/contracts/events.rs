@@ -1,64 +1,65 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! 事件契约。
+//! Event contracts.
 //!
-//! [`AgentEvent`] 表示 Agent Session 的执行事件，[`DomainEvent`] 表示 Task、审批等
-//! 领域状态变化。两者语义不同，不能混用，也不允许退化成
-//! `kind: String + payload: serde_json::Value`（规格 §4.1）。
+//! [`AgentEvent`] describes execution events of an Agent Session; [`DomainEvent`] describes
+//! domain state changes such as Task and approval transitions. The two carry different
+//! semantics and must not be mixed, and neither may degrade into
+//! `kind: String + payload: serde_json::Value` (spec §4.1).
 
 use serde::{Deserialize, Serialize};
 
 use super::models::{ApprovalId, TaskId, TaskStatus};
 
-/// Agent Session 执行事件。
+/// Execution event of an Agent Session.
 ///
-/// 事件类型在编译期确定，由 Adapter 负责把 ACP 或模型 API 的原始事件转换到这里。
-/// 序列化采用内部标签（`type` 字段），使持久化格式稳定、可按类型演进且不引入自由
-/// JSON 载荷。
+/// Event types are fixed at compile time; adapters translate raw ACP or model-API events into
+/// them. Serialization uses an internal tag (the `type` field) so the persisted form stays
+/// stable, can evolve per variant, and never carries free-form JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    /// 增量文本输出。
+    /// Incremental text output.
     TextDelta {
-        /// 本次新增的文本片段。
+        /// Text appended by this event.
         text: String,
     },
-    /// 增量推理/思维摘要输出（不保证所有 Engine 都提供）。
+    /// Incremental reasoning/thought summary output (not every Engine provides it).
     ThoughtDelta {
-        /// 本次新增的推理摘要片段。
+        /// Reasoning summary appended by this event.
         text: String,
     },
-    /// 工具调用开始。
+    /// A tool call started.
     ToolStarted {
-        /// Engine 侧的工具调用标识，用于与 [`AgentEvent::ToolCompleted`] 配对。
+        /// Engine-side tool call identifier, used to pair with [`AgentEvent::ToolCompleted`].
         call_id: String,
-        /// 归一化后的工具名。权限判定只认这个字段，不认原始名字。
+        /// Normalized tool name. Permission decisions read this field only, never the raw name.
         normalized_name: String,
     },
-    /// 工具调用结束。
+    /// A tool call finished.
     ToolCompleted {
-        /// 与 [`AgentEvent::ToolStarted`] 相同的调用标识。
+        /// Same call identifier as [`AgentEvent::ToolStarted`].
         call_id: String,
-        /// 调用是否成功。
+        /// Whether the call succeeded.
         ok: bool,
     },
-    /// 一次 turn 正常完成。
+    /// One turn completed normally.
     Completed,
-    /// 一次 turn 失败。
+    /// One turn failed.
     Failed {
-        /// 面向日志与运维的失败原因（不得包含凭据或完整提示内容）。
+        /// Failure reason for logs and operations (must contain no credentials or prompt content).
         message: String,
     },
 }
 
 impl AgentEvent {
-    /// 是否为结束一次 turn 的事件。
+    /// Whether this event ends a turn.
     pub const fn is_terminal(&self) -> bool {
         matches!(self, Self::Completed | Self::Failed { .. })
     }
 
-    /// 稳定的事件类型名，用于日志与指标标签。
+    /// Stable event type name, used for log and metric labels.
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::TextDelta { .. } => "text_delta",
@@ -71,36 +72,37 @@ impl AgentEvent {
     }
 }
 
-/// 领域状态变化事件。
+/// Domain state-change event.
 ///
-/// 与 [`AgentEvent`] 分开，是因为两者的消费方与持久化位置不同：领域事件要进入
-/// Task 事件账本并与状态变更同事务提交（Phase 4），Session 事件只用于流式展示。
+/// Kept separate from [`AgentEvent`] because the consumers and persistence targets differ:
+/// domain events go into the Task event ledger and commit in the same transaction as the
+/// state change (Phase 4), while session events are only used for streaming display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainEvent {
-    /// Task 状态发生迁移。
+    /// A Task status transition happened.
     TaskStatusChanged {
-        /// 发生迁移的 Task。
+        /// The Task that transitioned.
         task_id: TaskId,
-        /// 迁移前状态。
+        /// Status before the transition.
         from: TaskStatus,
-        /// 迁移后状态。
+        /// Status after the transition.
         to: TaskStatus,
     },
-    /// Task 需要人工审批。
+    /// A Task needs human approval.
     ApprovalRequested {
-        /// 发起审批的 Task。
+        /// The Task that requested approval.
         task_id: TaskId,
-        /// 本次审批的标识，后续批准/拒绝都引用它。
+        /// Identifier of this approval; later grant/deny decisions reference it.
         approval_id: ApprovalId,
     },
-    /// 审批已由人工作出决定。
+    /// A human decided on an approval.
     ApprovalResolved {
-        /// 发起审批的 Task。
+        /// The Task that requested approval.
         task_id: TaskId,
-        /// 本次审批的标识。
+        /// Identifier of this approval.
         approval_id: ApprovalId,
-        /// 是否批准。
+        /// Whether it was granted.
         granted: bool,
     },
 }

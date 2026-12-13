@@ -1,25 +1,26 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Task 状态机（规格 §8）。
+//! Task state machine (spec §8).
 //!
-//! 这里是 Task 状态迁移的**唯一**权威实现：任何状态变更都必须经过
-//! [`TaskStateMachine::transition`]，非法迁移返回 [`TaskError::IllegalTransition`]，
-//! 不允许在其他地方直接置位。
+//! This is the **only** authoritative implementation of Task transitions: every status change
+//! must go through [`TaskStateMachine::transition`], illegal transitions return
+//! [`TaskError::IllegalTransition`], and nothing else may assign the status directly.
 //!
-//! 两条容易写错的规则：
+//! Two rules that are easy to get wrong:
 //!
-//! - `Running -> Queued` **不合法**。回到队列只能经由 `WaitingApproval` 或
-//!   `NeedsHumanCheck` 的显式决策路径。
-//! - `NeedsHumanCheck` 不是终态，但没有到 `Running` 的直接边：人工决定恢复时必须
-//!   先回到 `Queued`，重新走资源获取与工作区校验（§8.3）。
+//! - `Running -> Queued` is **not legal**. Going back to the queue is only possible through an
+//!   explicit decision path from `WaitingApproval` or `NeedsHumanCheck`.
+//! - `NeedsHumanCheck` is not terminal but has no direct edge to `Running`: when a human
+//!   decides to resume, the Task must first return to `Queued` and redo resource acquisition
+//!   and workspace validation (§8.3).
 
 use crate::contracts::errors::TaskError;
 use crate::contracts::models::TaskStatus;
 
-/// 规格 §8.2 允许的全部状态迁移。
+/// Every transition allowed by spec §8.2.
 ///
-/// 与 [`is_allowed`] 必须保持一致，测试会逐条比对两者。
+/// Must stay consistent with [`is_allowed`]; the tests compare the two entry by entry.
 pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 15] = [
     (TaskStatus::Created, TaskStatus::Queued),
     (TaskStatus::Created, TaskStatus::Cancelled),
@@ -38,9 +39,10 @@ pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 15] = [
     (TaskStatus::NeedsHumanCheck, TaskStatus::Cancelled),
 ];
 
-/// 判断 `from -> to` 是否为合法迁移。
+/// Returns whether `from -> to` is a legal transition.
 ///
-/// 合法边只来自规格 §8.2 的转换表；其余组合（含自迁移、终态出边、跳步）一律拒绝。
+/// Legal edges come only from the transition table in spec §8.2; every other combination
+/// (including self-transitions, edges out of terminal statuses, and skipped steps) is rejected.
 pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     use TaskStatus::{
         Cancelled, Completed, Created, Failed, NeedsHumanCheck, Queued, Running, WaitingApproval,
@@ -66,39 +68,41 @@ pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     )
 }
 
-/// 持有 Task 当前状态的状态机。
+/// State machine holding the current status of a Task.
 ///
-/// 只保存状态本身，不持有 Task 标识与持久化句柄：身份与事务边界属于上层聚合，
-/// 状态合法性属于这里。
+/// It stores the status only; it holds neither the Task identifier nor a persistence handle,
+/// because identity and transaction boundaries belong to the aggregate above, while status
+/// legality belongs here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStateMachine {
     status: TaskStatus,
 }
 
 impl TaskStateMachine {
-    /// 新建一个处于 `Created` 的状态机。
+    /// Creates a new state machine in `Created`.
     pub const fn new() -> Self {
         Self {
             status: TaskStatus::Created,
         }
     }
 
-    /// 从既有状态恢复（用于崩溃后重建，不校验历史）。
+    /// Restores a machine from an existing status (for rebuilding after a crash; history is
+    /// not validated).
     pub const fn from_status(status: TaskStatus) -> Self {
         Self { status }
     }
 
-    /// 当前状态。
+    /// Current status.
     pub const fn status(&self) -> TaskStatus {
         self.status
     }
 
-    /// 当前状态是否允许迁移到 `to`。
+    /// Whether the current status may transition to `to`.
     pub const fn can_transition(&self, to: TaskStatus) -> bool {
         is_allowed(self.status, to)
     }
 
-    /// 当前状态的全部合法后继，供调度器与测试使用。
+    /// All legal successors of the current status, for the scheduler and tests.
     pub fn allowed_next(&self) -> Vec<TaskStatus> {
         TaskStatus::ALL
             .into_iter()
@@ -106,10 +110,10 @@ impl TaskStateMachine {
             .collect()
     }
 
-    /// 执行一次迁移。
+    /// Performs one transition.
     ///
-    /// 成功返回新状态；非法迁移不改变内部状态并返回
-    /// [`TaskError::IllegalTransition`]。
+    /// Returns the new status on success. An illegal transition leaves the internal status
+    /// untouched and returns [`TaskError::IllegalTransition`].
     pub fn transition(&mut self, to: TaskStatus) -> Result<TaskStatus, TaskError> {
         if !is_allowed(self.status, to) {
             return Err(TaskError::IllegalTransition {

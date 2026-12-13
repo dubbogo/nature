@@ -1,10 +1,10 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! 强类型 AgentEvent 的编译与序列化测试（规格 §4.1、§17.1）。
+//! Compile-time and serialization tests for the strongly typed AgentEvent (spec §4.1, §17.1).
 //!
-//! 这里同时锁死持久化形态：事件用内部标签 `type`，不引入 `kind: String +
-//! payload: Value` 的自由载荷。
+//! These tests also pin the persisted shape: events use the internal `type` tag and never
+//! introduce a free-form `kind: String + payload: Value` payload.
 
 use nature_core::contracts::events::{AgentEvent, DomainEvent};
 use nature_core::contracts::models::{ApprovalId, TaskId, TaskStatus};
@@ -15,7 +15,7 @@ fn text_delta_uses_internal_tag() {
         text: "hi".to_string(),
     };
 
-    let json = serde_json::to_value(&event).expect("序列化应成功");
+    let json = serde_json::to_value(&event).expect("serialization should succeed");
     assert_eq!(
         json,
         serde_json::json!({ "type": "text_delta", "text": "hi" })
@@ -24,7 +24,7 @@ fn text_delta_uses_internal_tag() {
 
 #[test]
 fn unit_variant_serializes_without_payload() {
-    let json = serde_json::to_value(AgentEvent::Completed).expect("序列化应成功");
+    let json = serde_json::to_value(AgentEvent::Completed).expect("serialization should succeed");
     assert_eq!(json, serde_json::json!({ "type": "completed" }));
 }
 
@@ -33,7 +33,7 @@ fn failed_carries_message() {
     let json = serde_json::to_value(AgentEvent::Failed {
         message: "boom".to_string(),
     })
-    .expect("序列化应成功");
+    .expect("serialization should succeed");
 
     assert_eq!(
         json,
@@ -65,8 +65,9 @@ fn all_variants_round_trip() {
     ];
 
     for event in events {
-        let encoded = serde_json::to_string(&event).expect("序列化应成功");
-        let decoded: AgentEvent = serde_json::from_str(&encoded).expect("反序列化应成功");
+        let encoded = serde_json::to_string(&event).expect("serialization should succeed");
+        let decoded: AgentEvent =
+            serde_json::from_str(&encoded).expect("deserialization should succeed");
         assert_eq!(decoded, event);
     }
 }
@@ -100,7 +101,10 @@ fn terminal_and_kind_classification() {
 #[test]
 fn unknown_event_type_is_rejected() {
     let err = serde_json::from_str::<AgentEvent>(r#"{"type":"something_else"}"#);
-    assert!(err.is_err(), "未知事件类型必须反序列化失败");
+    assert!(
+        err.is_err(),
+        "an unknown event type must fail to deserialize"
+    );
 }
 
 #[test]
@@ -111,7 +115,7 @@ fn domain_event_round_trip() {
         to: TaskStatus::Running,
     };
 
-    let encoded = serde_json::to_value(&event).expect("序列化应成功");
+    let encoded = serde_json::to_value(&event).expect("serialization should succeed");
     assert_eq!(
         encoded,
         serde_json::json!({
@@ -122,7 +126,8 @@ fn domain_event_round_trip() {
         })
     );
 
-    let decoded: DomainEvent = serde_json::from_value(encoded).expect("反序列化应成功");
+    let decoded: DomainEvent =
+        serde_json::from_value(encoded).expect("deserialization should succeed");
     assert_eq!(decoded, event);
 }
 
@@ -134,7 +139,7 @@ fn approval_events_reference_task_and_approval() {
         granted: true,
     };
 
-    let json = serde_json::to_value(&event).expect("序列化应成功");
+    let json = serde_json::to_value(&event).expect("serialization should succeed");
     assert_eq!(json["type"], "approval_resolved");
     assert_eq!(json["approval_id"], "approval-9");
     assert_eq!(json["granted"], true);

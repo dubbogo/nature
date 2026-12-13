@@ -1,59 +1,64 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! 推理档位路由器（规格 §2.3）。
+//! Effort tier router (spec §2.3).
 //!
-//! 输入是「轨道 + 复杂度 + 可选的用户显式指令 + 策略上限」，输出是一个明确的档位
-//! 以及得出它的原因。规则是纯函数、可穷尽测试，不读环境、不做 IO。
+//! The input is "lane + complexity + optional explicit user directive + policy ceiling" and
+//! the output is one concrete tier plus the reason it was chosen. The rules are pure
+//! functions, exhaustively testable, with no environment access and no IO.
 //!
-//! # 规则（按优先级）
+//! # Rules (in priority order)
 //!
-//! 1. **显式指令优先**：用户显式指定档位时以它为准，但仍受策略上限约束。
-//! 2. **按轨道与复杂度分档**：
+//! 1. **Explicit directive wins**: when the user names a tier, that tier is used, still
+//!    subject to the policy ceiling.
+//! 2. **Tier by lane and complexity**:
 //!
-//!    | 轨道 | Trivial | Routine | Complex |
+//!    | Lane | Trivial | Routine | Complex |
 //!    | ---- | ------- | ------- | ------- |
 //!    | Chat | Low     | Low     | Medium  |
 //!    | Task | Low     | Medium  | High    |
 //!
-//!    Chat 轨道默认不升到 `High`：交互式会话追求首字延迟，复杂对话给 `Medium`
-//!    足够；真需要重推理的场景应派发到 Task Lane。
-//! 3. **无复杂度信号**：使用 [`EffortPolicy::default_tier`]。
-//! 4. **策略上限**：任何结果都会被裁剪到 [`EffortPolicy::max_tier`]，并把
-//!    [`EffortReason`] 标记为「被裁剪」，便于观察成本策略是否在生效。
+//!    The Chat lane never defaults to `High`: interactive sessions optimize for first-token
+//!    latency and `Medium` is enough for complex conversations; work that truly needs heavy
+//!    reasoning should be dispatched to the Task Lane.
+//! 3. **No complexity signal**: use [`EffortPolicy::default_tier`].
+//! 4. **Policy ceiling**: every result is clamped to [`EffortPolicy::max_tier`] and the
+//!    [`EffortReason`] is marked as clamped, so it is observable whether the cost policy
+//!    is taking effect.
 //!
-//! # 与 `set_effort` 的关系
+//! # Relation to `set_effort`
 //!
-//! 路由只决定**请求**哪一档；真正下发由 `AgentSession::set_effort` 完成。
-//! Engine 不支持动态档位时 `set_effort` 返回 `Ok(())` 并忽略本次设置，
-//! 不会因为路由结果而中断会话（规格 §2.3）。
+//! Routing only decides which tier to **request**; the request itself is issued by
+//! `AgentSession::set_effort`. When an Engine has no dynamic tiers, `set_effort` returns
+//! `Ok(())` and ignores the request, so a routing result never interrupts the session
+//! (spec §2.3).
 
 use crate::contracts::models::{EffortTier, Lane};
 
-/// 任务复杂度信号，由调用方在派发前判定。
+/// Task complexity signal, judged by the caller before dispatch.
 ///
-/// 它是路由输入而不是领域状态，因此不进入 `contracts`。
+/// It is routing input rather than domain state, so it does not live in `contracts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Complexity {
-    /// 轻量：闲聊、单次只读查询。
+    /// Lightweight: chit-chat, a single read-only query.
     Trivial,
-    /// 常规：多步但路径清晰。
+    /// Routine: multiple steps with a clear path.
     Routine,
-    /// 复杂：需要规划、跨文件修改或长链路推理。
+    /// Complex: needs planning, cross-file edits or long reasoning chains.
     Complex,
 }
 
-/// 档位选择策略。
+/// Tier selection policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffortPolicy {
-    /// 没有复杂度信号时使用的档位。
+    /// Tier used when there is no complexity signal.
     pub default_tier: EffortTier,
-    /// 全局上限，任何路由结果都不会超过它。
+    /// Global ceiling that no routing result may exceed.
     pub max_tier: EffortTier,
 }
 
 impl EffortPolicy {
-    /// 用给定默认档位与上限构造策略；默认档位会被裁剪到上限之内。
+    /// Builds a policy from a default tier and a ceiling; the default is clamped to the ceiling.
     pub const fn new(default_tier: EffortTier, max_tier: EffortTier) -> Self {
         Self {
             default_tier: default_tier.at_most(max_tier),
@@ -63,38 +68,38 @@ impl EffortPolicy {
 }
 
 impl Default for EffortPolicy {
-    /// 默认策略：默认 `Low`，上限 `High`（不做额外成本限制）。
+    /// Default policy: `Low` by default, `High` ceiling (no extra cost restriction).
     fn default() -> Self {
         Self::new(EffortTier::Low, EffortTier::High)
     }
 }
 
-/// 得出最终档位的原因。
+/// Why the final tier was chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EffortReason {
-    /// 用户显式指定，未被裁剪。
+    /// Explicitly requested by the user, not clamped.
     Explicit,
-    /// 用户显式指定，但被策略上限裁剪。
+    /// Explicitly requested by the user but clamped by the policy ceiling.
     ExplicitClamped,
-    /// 由轨道 + 复杂度规则得出，未被裁剪。
+    /// Derived from the lane + complexity rule, not clamped.
     LaneRule,
-    /// 无复杂度信号，使用策略默认档位（未被裁剪）。
+    /// No complexity signal; the policy default was used (not clamped).
     PolicyDefault,
-    /// 规则结果被策略上限裁剪。
+    /// The rule result was clamped by the policy ceiling.
     PolicyClamped,
 }
 
-/// 一次路由结果。
+/// One routing result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutedEffort {
-    /// 最终档位。
+    /// Final tier.
     pub tier: EffortTier,
-    /// 得出该档位的原因。
+    /// Why this tier was chosen.
     pub reason: EffortReason,
 }
 
 impl RoutedEffort {
-    /// 结果是否因策略上限而被下调。
+    /// Whether the result was lowered because of the policy ceiling.
     pub const fn was_clamped(&self) -> bool {
         matches!(
             self.reason,
@@ -103,19 +108,19 @@ impl RoutedEffort {
     }
 }
 
-/// 路由输入。
+/// Routing input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffortInput {
-    /// 调用所属轨道。
+    /// Lane that issued the call.
     pub lane: Lane,
-    /// 复杂度信号；`None` 表示调用方无法判断。
+    /// Complexity signal; `None` means the caller cannot tell.
     pub complexity: Option<Complexity>,
-    /// 用户显式指定的档位（例如 `/effort high`）。
+    /// Tier explicitly requested by the user (for example `/effort high`).
     pub explicit: Option<EffortTier>,
 }
 
 impl EffortInput {
-    /// 构造一个只带轨道与复杂度的输入。
+    /// Builds an input carrying only the lane and complexity.
     pub const fn new(lane: Lane, complexity: Complexity) -> Self {
         Self {
             lane,
@@ -124,31 +129,31 @@ impl EffortInput {
         }
     }
 
-    /// 覆盖用户显式指定的档位。
+    /// Overrides the tier explicitly requested by the user.
     pub const fn with_explicit(mut self, tier: EffortTier) -> Self {
         self.explicit = Some(tier);
         self
     }
 }
 
-/// 档位路由器。持有策略，路由本身无状态。
+/// Tier router. Holds the policy; routing itself is stateless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffortRouter {
     policy: EffortPolicy,
 }
 
 impl EffortRouter {
-    /// 用给定策略构造路由器。
+    /// Builds a router with the given policy.
     pub const fn new(policy: EffortPolicy) -> Self {
         Self { policy }
     }
 
-    /// 当前策略。
+    /// Current policy.
     pub const fn policy(&self) -> EffortPolicy {
         self.policy
     }
 
-    /// 计算档位。纯函数：同样输入必得同样输出。
+    /// Computes the tier. Pure: the same input always yields the same output.
     pub fn route(&self, input: &EffortInput) -> RoutedEffort {
         if let Some(explicit) = input.explicit {
             let tier = explicit.at_most(self.policy.max_tier);
@@ -185,7 +190,7 @@ impl Default for EffortRouter {
     }
 }
 
-/// 轨道 + 复杂度的基准档位。
+/// Baseline tier for lane + complexity.
 const fn lane_rule(lane: Lane, complexity: Complexity) -> EffortTier {
     match (lane, complexity) {
         (Lane::Chat, Complexity::Trivial | Complexity::Routine) => EffortTier::Low,

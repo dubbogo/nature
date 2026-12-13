@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# 固定工具链，避免构建结果随工具链漂移。升级须单独提交并重跑对应 Phase 的验收矩阵。
-# `crates/nature-core/Cargo.toml` 的 `rust-version` 必须与这里保持一致。
-# 两个组件是 Phase 验收的硬依赖：缺失时先 `rustup component add clippy rustfmt`，
-# 不得因环境缺组件而跳过 `cargo fmt` / `cargo clippy`（见 docs/PROJECT_SPEC.md §18.3）。
+# Pins the toolchain so build results do not drift with the installed Rust version. Upgrades
+# go in a dedicated change and re-run the acceptance matrix of the affected phase.
+# `rust-version` in `crates/nature-core/Cargo.toml` must match this channel.
+# Both components are hard requirements for phase acceptance: if one is missing, run
+# `rustup component add clippy rustfmt` first; never skip `cargo fmt` / `cargo clippy` just
+# because the environment lacks a component (see docs/PROJECT_SPEC.md §18.3).
 [toolchain]
 channel = "1.95.0"
 components = ["rustfmt", "clippy"]

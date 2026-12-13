@@ -1,232 +1,234 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! 分层错误模型（规格 §4.5）。
+//! Layered error model (spec §4.5).
 //!
-//! 核心契约只暴露这些领域错误；Adapter 负责把底层错误映射进来并保留必要上下文，
-//! 因此这里**不允许**出现 `sqlx::Error`、`reqwest::Error`、RMCP 或 ACP SDK 的类型。
-//! 错误信息用于日志与运维，不得包含凭据、完整提示或模型输出。
+//! The core contracts expose only these domain errors. Adapters map lower-level failures
+//! into them and keep the context that matters, so `sqlx::Error`, `reqwest::Error`, RMCP
+//! and ACP SDK types are **not allowed** here. Error messages are for logs and operations;
+//! they must never contain credentials, full prompts or model output.
 
 use thiserror::Error;
 
-/// Agent Session / Engine 交互失败。
+/// Failure while interacting with an Agent Session or an Engine.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AgentError {
-    /// Engine 当前不可用（未启动、已崩溃或健康检查失败）。
+    /// The Engine is currently unavailable (not started, crashed, or failed a health check).
     #[error("engine unavailable: {reason}")]
     EngineUnavailable {
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
-    /// Session 已关闭，不能再接受 Prompt。
+    /// The Session is closed and accepts no further prompts.
     #[error("session {session_id} is closed")]
     SessionClosed {
-        /// 已关闭的 Session。
+        /// The closed Session.
         session_id: String,
     },
-    /// 操作因取消而中止。
+    /// The operation was aborted because it was cancelled.
     #[error("operation cancelled")]
     Cancelled,
-    /// Engine 返回了不符合协议的数据。
+    /// The Engine returned data that violates the protocol.
     #[error("protocol violation: {reason}")]
     Protocol {
-        /// 违规细节。
+        /// Details of the violation.
         reason: String,
     },
-    /// 操作超时。
+    /// The operation timed out.
     #[error("timed out after {millis} ms")]
     Timeout {
-        /// 超时阈值（毫秒）。
+        /// Timeout threshold in milliseconds.
         millis: u64,
     },
-    /// 权限判定拒绝或失败。
+    /// A permission decision denied the call or failed.
     #[error("permission error: {0}")]
     Permission(#[from] PermissionError),
 }
 
-/// Engine 生命周期与能力错误。
+/// Engine lifecycle and capability errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum EngineError {
-    /// 未注册该 id 的 Engine。
+    /// No Engine is registered under this id.
     #[error("engine {engine} is not registered")]
     NotFound {
-        /// Engine 标识。
+        /// Engine identifier.
         engine: String,
     },
-    /// Engine 启动失败（可执行文件缺失、握手失败等）。
+    /// The Engine failed to start (missing executable, handshake failure, ...).
     #[error("engine {engine} failed to start: {reason}")]
     StartupFailed {
-        /// Engine 标识。
+        /// Engine identifier.
         engine: String,
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
-    /// 健康检查未通过。
+    /// The health check did not pass.
     #[error("engine {engine} is unhealthy: {reason}")]
     Unhealthy {
-        /// Engine 标识。
+        /// Engine identifier.
         engine: String,
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
-    /// Engine 不支持请求的能力。
+    /// The Engine does not support the requested capability.
     #[error("engine {engine} does not support {capability}")]
     UnsupportedCapability {
-        /// Engine 标识。
+        /// Engine identifier.
         engine: String,
-        /// 能力名，例如 `dynamic_effort`。
+        /// Capability name, for example `dynamic_effort`.
         capability: String,
     },
 }
 
-/// 权限判定相关错误。
+/// Errors raised while deciding permissions.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PermissionError {
-    /// 策略拒绝。
+    /// Denied by policy.
     #[error("tool {tool} denied: {reason}")]
     Denied {
-        /// 归一化工具名。
+        /// Normalized tool name.
         tool: String,
-        /// 拒绝原因。
+        /// Why it was denied.
         reason: String,
     },
-    /// 工具名未通过归一化校验，必须按硬拒绝处理。
+    /// The tool name failed normalization and must be treated as a hard denial.
     #[error("invalid tool name {name}: {reason}")]
     InvalidToolName {
-        /// 原始或归一化失败的名称。
+        /// The original name, or the name that failed to normalize.
         name: String,
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
-    /// 权限处理器自身不可用。
+    /// The permission handler itself is unavailable.
     #[error("permission handler unavailable: {reason}")]
     HandlerUnavailable {
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
 }
 
-/// Task 状态机与生命周期错误。
+/// Task state machine and lifecycle errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TaskError {
-    /// 非法的状态迁移。
+    /// An illegal state transition.
     ///
-    /// 终态没有任何出边、挂起态不能直接续跑到 `Running`，这两类情况同样由
-    /// 本变体表达：`from`/`to` 已经足以定位问题，无需另设变体。
+    /// Terminal statuses having no outgoing edges and a suspended status not being allowed
+    /// to resume straight into `Running` are expressed by this same variant: `from`/`to`
+    /// already pinpoint the problem, so no extra variant is needed.
     #[error("illegal transition: {from} -> {to}")]
     IllegalTransition {
-        /// 当前状态。
+        /// Current status.
         from: &'static str,
-        /// 期望进入的状态。
+        /// Status the caller wanted to enter.
         to: &'static str,
     },
 }
 
-/// 持久化层错误。
+/// Persistence-layer errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StorageError {
-    /// 数据库不可用。
+    /// The database is unavailable.
     #[error("storage unavailable: {reason}")]
     Unavailable {
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
-    /// 并发写冲突。
+    /// Concurrent write conflict.
     #[error("write conflict on {resource}")]
     Conflict {
-        /// 冲突资源。
+        /// The contested resource.
         resource: String,
     },
-    /// 记录不存在。
+    /// The record does not exist.
     #[error("{entity} {id} not found")]
     NotFound {
-        /// 实体名。
+        /// Entity name.
         entity: String,
-        /// 实体标识。
+        /// Entity identifier.
         id: String,
     },
-    /// 数据损坏或违反约束。
+    /// Data is corrupt or violates a constraint.
     #[error("storage corruption: {reason}")]
     Corrupt {
-        /// 失败原因。
+        /// Why it failed.
         reason: String,
     },
 }
 
-/// 资源锁错误。
+/// Resource lock errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockError {
-    /// 资源被其他 Task 占用。
+    /// The resource is held by another Task.
     #[error("resource {key} is held by task {owner}")]
     Conflict {
-        /// 资源键。
+        /// Resource key.
         key: String,
-        /// 当前持有者。
+        /// Current holder.
         owner: String,
     },
-    /// 在预算内没有拿到锁。
+    /// The lock was not acquired within the budget.
     #[error("timed out acquiring {count} resource(s) after {millis} ms")]
     Timeout {
-        /// 申请的资源数量。
+        /// Number of requested resources.
         count: usize,
-        /// 等待阈值（毫秒）。
+        /// Wait threshold in milliseconds.
         millis: u64,
     },
-    /// 释放/续期时发现调用方并非持有者。
+    /// Release or renewal found that the caller is not the holder.
     #[error("task {task_id} does not own resource {key}")]
     NotOwner {
-        /// 调用方 Task。
+        /// The calling Task.
         task_id: String,
-        /// 资源键。
+        /// Resource key.
         key: String,
     },
 }
 
-/// 审批与票据错误。
+/// Approval and ticket errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ApprovalError {
-    /// 审批记录不存在。
+    /// The approval record does not exist.
     #[error("approval {approval_id} not found")]
     NotFound {
-        /// 审批标识。
+        /// Approval identifier.
         approval_id: String,
     },
-    /// 审批已过期。
+    /// The approval has expired.
     #[error("approval {approval_id} expired")]
     Expired {
-        /// 审批标识。
+        /// Approval identifier.
         approval_id: String,
     },
-    /// 一次性票据已被消费。
+    /// The one-shot ticket has already been consumed.
     #[error("ticket for approval {approval_id} already consumed")]
     AlreadyConsumed {
-        /// 审批标识。
+        /// Approval identifier.
         approval_id: String,
     },
-    /// 审批对象已变化（版本不一致），旧批准不再适用。
+    /// The approved object changed (version mismatch), so the old approval no longer applies.
     #[error("approval {approval_id} is stale (expected version {expected}, found {found})")]
     StaleVersion {
-        /// 审批标识。
+        /// Approval identifier.
         approval_id: String,
-        /// 期望版本。
+        /// Expected version.
         expected: u64,
-        /// 实际版本。
+        /// Version actually found.
         found: u64,
     },
-    /// 审批状态不允许该操作。
+    /// The approval status does not allow this operation.
     #[error("approval {approval_id} cannot move {from} -> {to}")]
     IllegalTransition {
-        /// 审批标识。
+        /// Approval identifier.
         approval_id: String,
-        /// 当前状态。
+        /// Current status.
         from: &'static str,
-        /// 目标状态。
+        /// Target status.
         to: &'static str,
     },
-    /// 内容摘要与批准时不一致。
+    /// The content digest does not match the approved one.
     #[error("content hash mismatch for approval {approval_id}")]
     HashMismatch {
-        /// 审批标识。
+        /// Approval identifier.
         approval_id: String,
     },
 }

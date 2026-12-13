@@ -1,13 +1,13 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `set_effort` 降级语义测试（规格 §2.3、§17.1）。
+//! `set_effort` degradation semantics (spec §2.3, §17.1).
 //!
-//! 用一个最小 Mock Engine 验证契约本身可被实现，并且：
+//! A minimal Mock Engine proves the contracts themselves are implementable, and that:
 //!
-//! - Engine 不支持动态档位时，`set_effort` 返回 `Ok(())` 且不生效；
-//! - 这种「接受但不生效」不会破坏 Session —— 后续 `prompt` 仍然可用；
-//! - Engine 声明支持时，档位真正被记录下来。
+//! - when the Engine has no dynamic tiers, `set_effort` returns `Ok(())` and takes no effect;
+//! - that "accepted but ignored" behaviour never breaks the Session — a later `prompt` still works;
+//! - when the Engine declares support, the tier is actually recorded.
 
 use std::sync::Mutex;
 
@@ -18,7 +18,7 @@ use nature_core::contracts::models::{EffortTier, Lane};
 use nature_core::contracts::ports::{AgentEnginePort, AgentSession, SessionOptions};
 use tokio::sync::mpsc;
 
-/// 记录「最近一次真正生效的档位」。`None` 表示设置被忽略。
+/// Records the most recently applied tier. `None` means the request was ignored.
 type AppliedTier = std::sync::Arc<Mutex<Option<EffortTier>>>;
 
 struct MockSession {
@@ -60,7 +60,8 @@ impl AgentSession for MockSession {
         if self.supports_dynamic_effort {
             *self.applied.lock().expect("applied lock poisoned") = Some(tier);
         } else {
-            // 规格 §2.3：不支持时忽略本次设置，仍然返回 Ok(())，不中断会话。
+            // Spec §2.3: when unsupported, ignore the request, still return Ok(()) and never
+            // interrupt the session.
             tracing::debug!(
                 engine_session = %self.id,
                 effort = %tier,
@@ -132,14 +133,14 @@ async fn unsupported_engine_accepts_effort_without_applying_it() {
     let session = engine
         .create_session(SessionOptions::default())
         .await
-        .expect("create_session 应成功");
+        .expect("create_session should succeed");
 
     session
         .set_effort(EffortTier::High)
         .await
-        .expect("不支持动态档位时也必须返回 Ok(())");
+        .expect("must return Ok(()) when dynamic effort is unsupported");
 
-    assert_eq!(*applied.lock().unwrap(), None, "档位不应生效");
+    assert_eq!(*applied.lock().unwrap(), None, "tier must not be applied");
     assert_eq!(session.session_id(), "mock-session-chat");
 }
 
@@ -149,7 +150,7 @@ async fn unsupported_effort_does_not_break_the_session() {
     let session = engine
         .create_session(SessionOptions::default())
         .await
-        .expect("create_session 应成功");
+        .expect("create_session should succeed");
 
     session.set_effort(EffortTier::High).await.unwrap();
 
@@ -157,14 +158,14 @@ async fn unsupported_effort_does_not_break_the_session() {
     let reply = session
         .prompt("hello".to_string(), tx)
         .await
-        .expect("降级不应影响后续 Prompt");
+        .expect("degradation must not affect the following prompt");
 
     assert_eq!(reply, "hello");
     assert_eq!(*applied.lock().unwrap(), None);
 
-    let first = rx.recv().await.expect("应收到事件");
+    let first = rx.recv().await.expect("an event should arrive");
     assert_eq!(first.kind(), "text_delta");
-    let second = rx.recv().await.expect("应收到结束事件");
+    let second = rx.recv().await.expect("a terminal event should arrive");
     assert!(second.is_terminal());
 }
 
@@ -180,7 +181,7 @@ async fn supported_engine_records_the_requested_tier() {
             ..SessionOptions::default()
         })
         .await
-        .expect("create_session 应成功");
+        .expect("create_session should succeed");
 
     session.set_effort(EffortTier::High).await.unwrap();
     assert_eq!(*applied.lock().unwrap(), Some(EffortTier::High));
@@ -192,7 +193,7 @@ async fn closed_session_rejects_prompt() {
     let session = engine
         .create_session(SessionOptions::default())
         .await
-        .expect("create_session 应成功");
+        .expect("create_session should succeed");
 
     session.close().await.unwrap();
 
@@ -200,7 +201,7 @@ async fn closed_session_rejects_prompt() {
     let err = session
         .prompt("hello".to_string(), tx)
         .await
-        .expect_err("关闭后不应再接受 Prompt");
+        .expect_err("a closed session must reject prompts");
 
     assert!(matches!(err, AgentError::SessionClosed { .. }));
 }

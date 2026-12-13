@@ -1,13 +1,14 @@
-# 仓库内文本文件统一以 LF 存储与检出，避免 Windows 与 Linux 之间来回转换产生
-# 整文件 diff。CI 与本地验收（cargo fmt --check、git diff 复核）都假定 LF。
+# Text files are stored and checked out with LF so round-tripping between Windows and Linux
+# does not produce whole-file diffs. CI and local acceptance (cargo fmt --check, reviewing
+# git diff) both assume LF.
 * text=auto eol=lf
 
-# 外部实现快照必须逐字节保真（见 docs/MIGRATION.md 的 `diff -r` 校验方式）。
-# 这里把 reference/ 标记为非文本：git 不做任何换行转换或编码规范化，
-# 快照里原有的 CRLF 文件也能原样保留。
+# The external snapshot must stay byte-identical (see the `diff -r` verification in
+# docs/MIGRATION.md). Marking reference/ as non-text stops git from doing any newline
+# conversion or encoding normalization, so CRLF files inside the snapshot are preserved.
 reference/** -text
 
-# 二进制文件不需要换行处理
+# Binary files need no newline handling
 *.png binary
 *.jpg binary
 *.jpeg binary
