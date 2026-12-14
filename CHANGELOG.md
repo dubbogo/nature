@@ -185,6 +185,16 @@
 
 ### Fixed
 
+- **Session 只允许一个活动 Prompt，取消只作用于当前 Turn**（规格 §7.2、§4.3）：
+  - `LlmSession::prompt()` 没有互斥。两个并发 Prompt 各自记录回滚检查点，一个失败后
+    `rollback_to()` 会把另一个已写入的消息一起截掉——调用方被告知「这一轮失败了」，历史却被
+    第三方改写。现在 Session 持有单个 Turn 槽位，第二个 Prompt 立即返回 `SessionBusy`（规格
+    §7.2 指定名），不排队、不隐式串行化；槽位由 RAII 守卫释放，提前返回也不会泄漏。
+  - 取消令牌原本挂在 Session 上，`cancel()` 之后**该 Session 的每个后续 Prompt 都立即返回
+    `Cancelled`**。令牌现在归当前 Turn 所有：`cancel()` 只停正在跑的那一轮，下一轮拿到全新令牌；
+    `close()` 同时标记关闭并取消在跑的 Turn，不再向无人读取的通道继续推事件。
+  - `AgentSession::prompt` / `cancel` 的 Port 文档写明这两条契约（§7.2 与 §4.3），此前只在规格
+    里，Port 上没有。
 - **ACP `close()` 的关闭预算覆盖整段流程**（规格 §5.2）：
   - 原实现先无界等待驱动的 close 回执，之后才启动 `shutdown_grace * 3` 的计时。驱动若卡在向
     已停止读取的子进程写 stdin，回执永远不来，`close()` 就永久阻塞——而它对外宣称的宽限期从未

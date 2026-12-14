@@ -64,6 +64,11 @@ pub trait AgentSession: Send + Sync {
     ///
     /// The return value is the final text result of that turn. Once `event_tx` is closed the
     /// implementation should stop pushing events.
+    ///
+    /// **One Session carries one turn at a time** (spec §7.2). A second call while a turn is
+    /// running must return `AgentError::SessionBusy` immediately: it must not queue, and it must
+    /// not be silently serialized, because a caller that was handed an answer for the wrong prompt
+    /// has no way to notice. Sessions are independent of each other and may run concurrently.
     async fn prompt(
         &self,
         input: String,
@@ -79,6 +84,10 @@ pub trait AgentSession: Send + Sync {
 
     /// Cancels the current execution. Implementations must propagate cancellation to tool
     /// calls and child processes.
+    ///
+    /// The scope is the **turn**, not the Session: cancelling while a turn runs ends that turn,
+    /// and a later `prompt()` starts fresh. Cancelling an idle Session is a no-op rather than an
+    /// error, so the call stays idempotent. Ending the Session itself is [`close`](Self::close).
     async fn cancel(&self) -> Result<(), AgentError>;
 
     /// Closes the Session and reclaims all of its resources (including the whole child

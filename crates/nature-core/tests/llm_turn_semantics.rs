@@ -3,10 +3,12 @@
 
 //! Turn semantics the streaming loop must guarantee (RFC 0012 §5.1, §5.5).
 //!
-//! Four claims are pinned here, each one a way a turn can go wrong without the caller noticing:
+//! Six claims are pinned here, each one a way a turn can go wrong without the caller noticing:
 //!
 //! - a multi-byte character split across two reads arrives intact, not as U+FFFD;
 //! - cancelling a turn ends it promptly even while the provider sends nothing;
+//! - cancelling a turn does not cancel the Session;
+//! - a second prompt is refused while a turn runs, rather than interleaved with it;
 //! - a turn that failed leaves no trace in the transcript;
 //! - `finish_reason=length` is a truncation, not a completed answer.
 //!
@@ -109,6 +111,89 @@ async fn cancel_ends_a_turn_that_receives_no_data() {
         elapsed < Duration::from_secs(2),
         "the turn waited for the request timeout instead of the cancellation: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn a_cancel_stops_only_the_turn_it_was_issued_for() {
+    let provider =
+        FakeProvider::start(vec![Reply::Hang, Reply::Sse(vec![text_frame("after")])]).await;
+    let engine = engine_at(&provider, Duration::from_secs(5));
+    let session = engine.create_session(options()).await.expect("session");
+
+    let (tx, _rx) = mpsc::channel(8);
+    let prompt = session.prompt("first".to_string(), tx);
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.cancel().await.expect("cancel is idempotent");
+    };
+    let (result, ()) = tokio::join!(prompt, cancel);
+    assert!(
+        matches!(result, Err(AgentError::Cancelled)),
+        "the cancelled turn must report Cancelled, got {result:?}"
+    );
+
+    // The cancellation belongs to the turn that was running. If it lived on the Session, this
+    // prompt would return `Cancelled` before ever reaching the provider.
+    let (tx_after, _rx_after) = mpsc::channel(8);
+    let answer = session
+        .prompt("second".to_string(), tx_after)
+        .await
+        .expect("a cancelled turn must not cancel the session");
+    assert_eq!(answer, "after");
+}
+
+#[tokio::test]
+async fn a_second_prompt_is_refused_while_a_turn_runs() {
+    let provider = FakeProvider::start(vec![
+        // The first turn accepts the connection and never answers, so it owns the slot until its
+        // own request timeout fires.
+        Reply::Hang,
+        Reply::Sse(vec![text_frame("third")]),
+    ])
+    .await;
+    let engine = engine_at(&provider, Duration::from_millis(300));
+    let session = engine.create_session(options()).await.expect("session");
+
+    let (tx_first, _rx_first) = mpsc::channel(8);
+    let (tx_second, _rx_second) = mpsc::channel(8);
+    let first = session.prompt("first".to_string(), tx_first);
+    let second = session.prompt("second".to_string(), tx_second);
+    let (first, second) = tokio::join!(first, second);
+
+    assert!(
+        matches!(first, Err(AgentError::Timeout { .. })),
+        "the running turn must fail on its own terms, not be answered by the other one: {first:?}"
+    );
+    match second {
+        Err(AgentError::SessionBusy { session_id }) => {
+            assert_eq!(session_id, session.session_id());
+        }
+        other => panic!("a concurrent prompt must be refused with SessionBusy, got {other:?}"),
+    }
+
+    // The refusal left nothing behind: the slot is free and the transcript holds only this turn.
+    let (tx_third, _rx_third) = mpsc::channel(8);
+    let answer = session
+        .prompt("third".to_string(), tx_third)
+        .await
+        .expect("the slot is released after the running turn ends");
+    assert_eq!(answer, "third");
+
+    let bodies = provider.requests();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "the refused prompt must not reach the provider"
+    );
+    let messages = bodies[1]["messages"]
+        .as_array()
+        .expect("the request carries a message array");
+    assert_eq!(
+        messages.len(),
+        1,
+        "the failed turn must not be replayed as history: {messages:?}"
+    );
+    assert_eq!(messages[0]["content"], "third");
 }
 
 #[tokio::test]

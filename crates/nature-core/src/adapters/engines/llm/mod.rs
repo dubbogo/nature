@@ -160,8 +160,38 @@ pub struct LlmSession {
     executor: Option<Arc<dyn ToolExecutor>>,
     messages: Mutex<Vec<Message>>,
     effort: Mutex<EffortTier>,
-    cancel: CancellationToken,
+    /// The turn that is running, if any.
+    ///
+    /// Holding this slot is what keeps one Session to one turn. Two turns on one conversation do
+    /// not merely race on a `Mutex`: each records a rollback checkpoint, so a turn that fails
+    /// truncates the transcript to a length the other turn has already grown past, deleting its
+    /// messages. A second `prompt()` is refused instead of queued — the adapter does not silently
+    /// serialize turns the caller never asked to serialize, and a caller that got an answer for
+    /// the wrong prompt would have no way to notice.
+    ///
+    /// The cancellation token lives in the slot rather than on the Session, so `cancel()` stops
+    /// the turn it was issued for and the next turn starts with a fresh one. A Session-wide token
+    /// would stay cancelled forever and turn every later prompt into `Cancelled`.
+    turn: Mutex<Option<ActiveTurn>>,
     closed: AtomicBool,
+}
+
+/// A turn in flight and the token that stops it.
+struct ActiveTurn {
+    cancel: CancellationToken,
+}
+
+/// Clears the active-turn slot however the turn ends, including an early return.
+struct TurnSlot<'a> {
+    slot: &'a Mutex<Option<ActiveTurn>>,
+}
+
+impl Drop for TurnSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = None;
+        }
+    }
 }
 
 impl std::fmt::Debug for LlmSession {
@@ -190,8 +220,38 @@ impl LlmSession {
             executor,
             messages: Mutex::new(Vec::new()),
             effort: Mutex::new(effort),
-            cancel: CancellationToken::new(),
+            turn: Mutex::new(None),
             closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Claims the Session's single turn slot, or refuses because another turn owns it.
+    fn begin_turn(&self) -> Result<(CancellationToken, TurnSlot<'_>), AgentError> {
+        let mut slot = self.turn.lock().map_err(|_| AgentError::Protocol {
+            reason: "the session's turn state is poisoned".to_string(),
+        })?;
+        if slot.is_some() {
+            return Err(AgentError::SessionBusy {
+                session_id: self.session_id.clone(),
+            });
+        }
+        let cancel = CancellationToken::new();
+        *slot = Some(ActiveTurn {
+            cancel: cancel.clone(),
+        });
+        drop(slot);
+        Ok((cancel, TurnSlot { slot: &self.turn }))
+    }
+
+    /// Cancels the running turn, if there is one.
+    fn cancel_active_turn(&self) {
+        let token = self
+            .turn
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|turn| turn.cancel.clone()));
+        if let Some(token) = token {
+            token.cancel();
         }
     }
 
@@ -209,8 +269,12 @@ impl LlmSession {
     }
 
     /// Sends one streaming request and returns what that turn produced.
-    async fn stream_turn(&self, sink: &EventSink) -> Result<Turn, AgentError> {
-        if self.cancel.is_cancelled() {
+    async fn stream_turn(
+        &self,
+        sink: &EventSink,
+        cancel: &CancellationToken,
+    ) -> Result<Turn, AgentError> {
+        if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
 
@@ -233,19 +297,22 @@ impl LlmSession {
             request = request.bearer_auth(key);
         }
 
-        let mut response = self.cancellable(request.send()).await?.map_err(|error| {
-            if error.is_timeout() {
-                AgentError::Timeout {
-                    millis: u64::try_from(self.config.request_timeout_value().as_millis())
-                        .unwrap_or(u64::MAX),
+        let mut response = self
+            .cancellable(cancel, request.send())
+            .await?
+            .map_err(|error| {
+                if error.is_timeout() {
+                    AgentError::Timeout {
+                        millis: u64::try_from(self.config.request_timeout_value().as_millis())
+                            .unwrap_or(u64::MAX),
+                    }
+                } else {
+                    AgentError::Engine(EngineError::Unhealthy {
+                        engine: self.engine_id.to_string(),
+                        reason: format!("request to the provider failed: {error}"),
+                    })
                 }
-            } else {
-                AgentError::Engine(EngineError::Unhealthy {
-                    engine: self.engine_id.to_string(),
-                    reason: format!("request to the provider failed: {error}"),
-                })
-            }
-        })?;
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -265,7 +332,7 @@ impl LlmSession {
         let mut done = false;
 
         while !done {
-            let chunk = match self.cancellable(response.chunk()).await? {
+            let chunk = match self.cancellable(cancel, response.chunk()).await? {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(error) => {
@@ -309,10 +376,14 @@ impl LlmSession {
     /// mid-stream never reaches the next check, so `cancel()` would wait for the request timeout
     /// instead of ending the turn. The same applies to the initial request and to a tool call the
     /// model asked for, which can run for a long time.
-    async fn cancellable<T>(&self, future: impl Future<Output = T>) -> Result<T, AgentError> {
+    async fn cancellable<T>(
+        &self,
+        cancel: &CancellationToken,
+        future: impl Future<Output = T>,
+    ) -> Result<T, AgentError> {
         tokio::select! {
             biased;
-            () = self.cancel.cancelled() => Err(AgentError::Cancelled),
+            () = cancel.cancelled() => Err(AgentError::Cancelled),
             value = future => Ok(value),
         }
     }
@@ -398,6 +469,7 @@ impl LlmSession {
         &self,
         call: &CompleteToolCall,
         sink: &EventSink,
+        cancel: &CancellationToken,
     ) -> Result<(), AgentError> {
         let tool =
             normalize_tool_call(Some(&call.name), Some(&call.arguments)).map_err(|error| {
@@ -424,7 +496,7 @@ impl LlmSession {
             normalized_name: tool.name.clone(),
             arguments_json: call.arguments.clone(),
         };
-        let outcome = match self.cancellable(executor.execute(&request)).await? {
+        let outcome = match self.cancellable(cancel, executor.execute(&request)).await? {
             Ok(outcome) => outcome,
             // A denial ends the turn: continuing would let the model retry a call the policy
             // already refused.
@@ -505,6 +577,9 @@ impl AgentSession for LlmSession {
                 session_id: self.session_id.clone(),
             });
         }
+        // Claim the turn before touching the transcript: a refusal must leave no trace, and the
+        // rollback below is only safe while no other turn can grow the history.
+        let (cancel, _slot) = self.begin_turn()?;
 
         let checkpoint = self.history_len();
         let sink = EventSink::new(event_tx);
@@ -515,7 +590,7 @@ impl AgentSession for LlmSession {
             tool_call_id: None,
         });
 
-        let result = self.run_turns(&sink).await;
+        let result = self.run_turns(&sink, &cancel).await;
         if result.is_err() {
             // A turn that did not finish must not stay in the transcript. A half-written assistant
             // message with `tool_calls` and no matching `tool` replies makes every later request
@@ -554,24 +629,30 @@ impl AgentSession for LlmSession {
     }
 
     async fn cancel(&self) -> Result<(), AgentError> {
-        // Idempotent: cancelling a finished turn is not an error.
-        self.cancel.cancel();
+        // Idempotent: cancelling a finished or idle Session is not an error. The token belongs to
+        // the running turn, so this does not poison the next one.
+        self.cancel_active_turn();
         Ok(())
     }
 
     async fn close(&self) -> Result<(), AgentError> {
-        self.cancel.cancel();
         self.closed.store(true, Ordering::SeqCst);
+        // A closed Session must not leave a turn streaming into a channel nobody will read.
+        self.cancel_active_turn();
         Ok(())
     }
 }
 
 impl LlmSession {
     /// Runs the tool-calling loop until the model answers in text.
-    async fn run_turns(&self, sink: &EventSink) -> Result<String, AgentError> {
+    async fn run_turns(
+        &self,
+        sink: &EventSink,
+        cancel: &CancellationToken,
+    ) -> Result<String, AgentError> {
         let max_steps = self.config.max_steps_value();
         for _ in 0..max_steps {
-            let turn = self.stream_turn(sink).await?;
+            let turn = self.stream_turn(sink, cancel).await?;
             if turn.tool_calls.is_empty() {
                 if !turn.text.is_empty() {
                     self.push_message(Message {
@@ -586,7 +667,7 @@ impl LlmSession {
 
             self.record_assistant_tool_turn(&turn.text, &turn.tool_calls);
             for call in &turn.tool_calls {
-                self.execute_tool(call, sink).await?;
+                self.execute_tool(call, sink, cancel).await?;
             }
         }
 
