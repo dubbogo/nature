@@ -16,6 +16,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::adapters::engines::acp::preset;
+use crate::adapters::engines::llm::ModelProviderEngine;
+use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
 use crate::contracts::events::DomainEvent;
@@ -23,7 +25,7 @@ use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 
-use super::Config;
+use super::{Config, LlmSettings};
 
 /// Assembled runtime: the router plus the ids it can reach.
 #[derive(Debug)]
@@ -102,9 +104,14 @@ fn build_registry(config: &Config) -> EngineRegistry {
 ///
 /// Every engine shares one permission handler: policy is a runtime-wide decision, not a per-engine
 /// one, so two engines cannot end up with different answers to the same tool-call question.
+///
+/// The model-provider engine is registered only when a provider was configured. Registering it
+/// unconditionally would make the chat Lane's default engine resolve to something that cannot
+/// answer a single prompt; leaving it out keeps the failure honest ("not registered" instead of
+/// "no credentials" for a user who never configured one).
 fn registered_engines(config: &Config) -> Vec<Arc<dyn AgentEnginePort>> {
     let permission: Arc<dyn PermissionHandler> = Arc::new(DenyAllTools);
-    preset::PRESETS
+    let mut engines: Vec<Arc<dyn AgentEnginePort>> = preset::PRESETS
         .iter()
         .filter_map(
             |preset| match preset.engine(config.data_dir(), permission.clone()) {
@@ -121,5 +128,46 @@ fn registered_engines(config: &Config) -> Vec<Arc<dyn AgentEnginePort>> {
                 }
             },
         )
-        .collect()
+        .collect();
+
+    if let Some(settings) = config.llm() {
+        let llm_config = llm_config_from(settings);
+        match ModelProviderEngine::new(llm_engine_id(llm_config.provider_kind()), llm_config, None)
+        {
+            Ok(engine) => engines.push(Arc::new(engine)),
+            Err(error) => {
+                tracing::error!(error = %error, "model-provider engine rejected by validation");
+            }
+        }
+    }
+
+    engines
+}
+
+/// Turns the parsed settings into the adapter's own configuration.
+///
+/// The mapping lives here and only here: `bootstrap/config.rs` never sees an adapter type, and the
+/// adapter never sees an environment variable.
+fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
+    let provider = if settings.provider == "openai-compatible" {
+        ProviderKind::OpenAiCompatible
+    } else {
+        ProviderKind::OpenAi
+    };
+    let mut config =
+        LlmEngineConfig::new(settings.model.clone(), settings.base_url.clone()).provider(provider);
+    if let Some(name) = &settings.api_key_env {
+        config = config.api_key_env(name.clone());
+    }
+    config
+}
+
+/// Engine id for a configured provider.
+///
+/// The id names the dialect, not the vendor: the routing table can only pick an engine it can
+/// address, and "compatible" endpoints are not OpenAI whatever they imitate. The mapping lives in
+/// `kernel::routing` so the routing default computed at configuration time and the id registered
+/// here cannot drift apart.
+fn llm_engine_id(provider: ProviderKind) -> &'static str {
+    crate::kernel::routing::llm_engine_id(provider.as_str())
 }

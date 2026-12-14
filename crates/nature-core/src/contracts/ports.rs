@@ -17,7 +17,7 @@
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use super::errors::{AgentError, PermissionError};
+use super::errors::{AgentError, PermissionError, ToolError};
 use super::events::AgentEvent;
 use super::models::{EffortTier, Lane};
 use super::permissions::{PermissionDecision, PermissionRequest};
@@ -64,6 +64,11 @@ pub trait AgentSession: Send + Sync {
     ///
     /// The return value is the final text result of that turn. Once `event_tx` is closed the
     /// implementation should stop pushing events.
+    ///
+    /// **One Session carries one turn at a time** (spec §7.2). A second call while a turn is
+    /// running must return `AgentError::SessionBusy` immediately: it must not queue, and it must
+    /// not be silently serialized, because a caller that was handed an answer for the wrong prompt
+    /// has no way to notice. Sessions are independent of each other and may run concurrently.
     async fn prompt(
         &self,
         input: String,
@@ -79,6 +84,10 @@ pub trait AgentSession: Send + Sync {
 
     /// Cancels the current execution. Implementations must propagate cancellation to tool
     /// calls and child processes.
+    ///
+    /// The scope is the **turn**, not the Session: cancelling while a turn runs ends that turn,
+    /// and a later `prompt()` starts fresh. Cancelling an idle Session is a no-op rather than an
+    /// error, so the call stays idempotent. Ending the Session itself is [`close`](Self::close).
     async fn cancel(&self) -> Result<(), AgentError>;
 
     /// Closes the Session and reclaims all of its resources (including the whole child
@@ -110,6 +119,44 @@ pub trait AgentEnginePort: Send + Sync {
     fn supports_dynamic_effort(&self) -> bool {
         false
     }
+}
+
+/// One tool call the model asked for, normalized before it reaches the executor.
+///
+/// Arguments stay a JSON **string**. `serde_json::Value` would put an unconstrained payload on a
+/// Port signature, which spec §4.6 forbids; the adapter that owns the tool parses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallRequest {
+    /// Provider-assigned call id, echoed back in the tool result message.
+    pub call_id: String,
+    /// Normalized tool name (see `kernel/tool_name.rs`).
+    pub normalized_name: String,
+    /// Raw arguments as the model produced them.
+    pub arguments_json: String,
+}
+
+/// Result of one tool call, in the shape the model expects back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallOutcome {
+    /// Whether the call succeeded.
+    pub ok: bool,
+    /// Output as JSON text, already serialized by the executor.
+    pub output_json: String,
+}
+
+/// Port that executes tool calls produced by an Engine.
+///
+/// Phase 1 has no tool chain yet (MCP arrives in Phase 2), so the only implementations live in
+/// tests. Keeping it a Port now is what makes the loop testable without a real tool stack, and it
+/// is the single place a Phase 2 permission check has to be inserted.
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    /// Executes one call.
+    ///
+    /// Returning `Err(ToolError::Failed)` or `InvalidArguments` does **not** abort the turn: the
+    /// caller feeds the failure back to the model as the tool result. Only
+    /// [`ToolError::Unavailable`] and a policy denial end the turn.
+    async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError>;
 }
 
 /// Permission handler port.

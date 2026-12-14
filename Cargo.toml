@@ -32,7 +32,7 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 anyhow = "1"
-tokio = { version = "1", default-features = false, features = ["sync", "process", "io-util", "time", "rt"] }
+tokio = { version = "1", default-features = false, features = ["sync", "process", "io-util", "time", "rt", "macros"] }
 tracing = "0.1"
 tokio-util = { version = "0.7", features = ["compat"] }
 
@@ -45,6 +45,13 @@ agent-client-protocol = { version = "5.9", default-features = false }
 # the crate forbids; `rustix` exposes the same calls safely. Unix only: Windows has no groups.
 rustix = { version = "1", default-features = false, features = ["process"] }
 
-# Test dependencies
+# Model-provider HTTP client (RFC 0012 §5.1). `rustls-tls` keeps the build free of OpenSSL system
+# dependencies; `json` and `stream` are what the SSE turn loop needs.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+# JSON is a first-class dependency now: the provider adapter serializes requests and parses stream
+# chunks, so it is no longer test-only (RFC 0012 §7).
 serde_json = "1"
+
+# Test dependencies
 tempfile = "3"

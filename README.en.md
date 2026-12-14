@@ -10,9 +10,9 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 **Phase 0 is delivered and Phase 1 is in progress**: the workspace skeleton, core contracts, the Task
 state machine, EffortRouter and the architecture checker are in place. Phase 1 has delivered the engine
-registry, the router, the single composition root and the ACP engine; the registry holds
-`acp:claude-code` and `acp:codex`. The model-provider engine is not wired yet, and Phase 1 has no
-approval flow, so every tool call is denied (fail-closed).
+registry, the router, the single composition root, the ACP engine and the model-provider engine. The
+registry holds `acp:claude-code` and `acp:codex`, plus `llm:openai` / `llm:openai-compatible` when a
+provider is configured. Phase 1 has no approval flow, so every tool call is denied (fail-closed).
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ approval flow, so every tool call is denied (fail-closed).
 | Architecture checker | `tools/archcheck` (binary `nature-archcheck`) | Delivered in Phase 0 |
 | Read-only snapshot of an external implementation | `reference/mate/` | Read-only, not compiled |
 | ACP engine (Claude Code / Codex CLI) | `crates/nature-core/src/adapters/engines/acp/` | Delivered in Phase 1 |
-| Model-provider engine | `crates/nature-core/src/adapters/engines/llm/` | Phase 1 in progress |
+| Model-provider engine | `crates/nature-core/src/adapters/engines/llm/` | Delivered in Phase 1 (needs a configured provider) |
 | Persistence / scheduling | — | Phase 3–4 |
 
 ## Design highlights
@@ -57,7 +57,7 @@ Dependencies point inward only: `contracts/` depends on no infrastructure crate,
 | Phase | Content |
 | --- | --- |
 | Phase 0 | Skeleton, contracts, Task FSM, EffortRouter, architecture checker |
-| Phase 1 | Dual engines (ACP + ModelProvider) |
+| Phase 1 | Dual engines (ACP + ModelProvider) and unified cancellation |
 | Phase 2 | MCP and scoped-token permissions |
 | Phase 3 | Dual lanes and scheduling |
 | Phase 4 | Persistence and safe recovery (**the first MVP ends here**) |

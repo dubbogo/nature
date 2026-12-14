@@ -109,6 +109,25 @@ fn running_cannot_jump_back_to_queue() {
     ));
 }
 
+/// An approved Task must return to `Queued`, never jump straight to `Running`: the scheduler
+/// re-acquires the locks and re-runs the startup checks (spec §8.1, §17.4).
+#[test]
+fn waiting_approval_cannot_jump_to_running() {
+    assert!(!is_allowed(
+        TaskStatus::WaitingApproval,
+        TaskStatus::Running
+    ));
+
+    let mut fsm = TaskStateMachine::from_status(TaskStatus::WaitingApproval);
+    assert!(matches!(
+        fsm.transition(TaskStatus::Running),
+        Err(TaskError::IllegalTransition { .. })
+    ));
+    assert_eq!(fsm.status(), TaskStatus::WaitingApproval);
+
+    assert!(is_allowed(TaskStatus::WaitingApproval, TaskStatus::Queued));
+}
+
 /// `NeedsHumanCheck` is suspended rather than terminal, and has no direct edge to `Running`.
 #[test]
 fn needs_human_check_is_suspended_not_terminal() {

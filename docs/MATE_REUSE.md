@@ -263,14 +263,17 @@ Phase 0 写 `contracts/ports.rs` 时可以直接照着这个形状来（签名�
 
 1. **许可**：保留 `.rs` 文件头的 OceanBase / Apache-2.0 声明，在根 `NOTICE` 追加被移植文件清单，
    改造文件注明 `derived from Mate pc-mate/src/<path>`。
-2. **不破坏 Phase 0**：`reference/` 不参与编译；Phase 0 仍只交付骨架 + contracts + FSM + EffortRouter。
-   本快照是「后续阶段的货源」，不是「提前开工的许可」。
+2. **不破坏阶段边界**：`reference/` 不参与编译；Phase 0 的范围就是骨架 + contracts + FSM +
+   EffortRouter（已交付），Phase 1 起按规格 §16 追加双引擎与取消机制。本快照是「后续阶段的货源」，
+   不是「提前开工的许可」。
 3. **事务与异步边界**：`sqlx` 本身是异步的，不需要写线程或 `spawn_blocking`。真正的风险换成了三条：
    - 写事务一律 `pool.begin_with("BEGIN IMMEDIATE")`，不用 `pool.begin()`（DEFERRED）；
    - 连接数保持 2～4，不要指望加连接提高写吞吐（SQLite 单写者）；
    - `sqlx::query*` 的 SQL 必须是 `&'static str`，动态拼接要 `AssertSqlSafe` 并只用于标识符。
 4. **依赖按阶段加**：`sqlx 0.9`（`sqlite-bundled`，P4）、`sha2 0.10`（P4）、
-   `fs2 0.4`（P4 文件锁）、`libc 0.2`（unix，P1 进程组）。Phase 0 一个都不加。
+   `fs2 0.4`（P4 文件锁）、进程组信号（unix，P1）。进程组这一项本项目用的是 `rustix`
+   而不是 mate 的 `libc`：`libc` 的调用需要 `unsafe`，而仓库禁止 `unsafe`，`rustix` 提供同样的
+   集合与信号接口且是安全封装（见 `Cargo.toml` 注释）。Phase 0 一个都不加。
    `chrono` 原则上不需要：时间统一存整数 epoch 毫秒，`Canonical JSON` 也只接受整数时间。
 5. **不离散复刻**：搬进来的每个文件都要在 `ARCHITECTURE.md` 里注明来源与改动点，
    否则下一轮 Review 无法区分「规格要求」与「mate 惯性」。
@@ -284,7 +287,8 @@ Phase 0 写 `contracts/ports.rs` 时可以直接照着这个形状来（签名�
 - §4.5：错误模型点名不得暴露 `sqlx::Error` / `SqlitePool` / `Transaction`；
 - §11.1：`SQLite WAL + sqlx`，含依赖声明、`SqliteConnectOptions` 完整配置、
   `BEGIN IMMEDIATE` 规则、迁移与 `SQLX_OFFLINE` 要求；
-- §11.2：事务不变量补「带前置状态的条件更新 + 校验影响行数」与 `(task_id, seq)` 唯一索引；
+- §11.2：事务不变量补「带前置状态的条件更新 + 校验影响行数」与 `(task_id, seq)` 唯一索引，
+  并要求 `seq` 在同一事务内取号、唯一索引冲突时回滚重试；
 - §11.4：`operations` 表给出 `CHECK (status IN ...)` 与幂等键唯一索引；
 - §11.5：`Pending → Executing` 给出条件更新代码；
 - §9.3：`resource_locks` 表结构 + `acquire_batch` 骨架（含 `ON CONFLICT ... WHERE` 所有权保护）；

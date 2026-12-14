@@ -11,6 +11,9 @@
 //!
 //! - `Running -> Queued` is **not legal**. Going back to the queue is only possible through an
 //!   explicit decision path from `WaitingApproval` or `NeedsHumanCheck`.
+//! - `WaitingApproval -> Running` is **not legal** either: an approved Task returns to `Queued`
+//!   and waits for the scheduler, which re-acquires the locks and re-runs the startup checks
+//!   (spec §8.1). The approval handler never starts a Task by itself.
 //! - `NeedsHumanCheck` is not terminal but has no direct edge to `Running`: when a human
 //!   decides to resume, the Task must first return to `Queued` and redo resource acquisition
 //!   and workspace validation (§8.3).
@@ -21,7 +24,7 @@ use crate::contracts::models::TaskStatus;
 /// Every transition allowed by spec §8.2.
 ///
 /// Must stay consistent with [`is_allowed`]; the tests compare the two entry by entry.
-pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 15] = [
+pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
     (TaskStatus::Created, TaskStatus::Queued),
     (TaskStatus::Created, TaskStatus::Cancelled),
     (TaskStatus::Queued, TaskStatus::Running),
@@ -31,7 +34,6 @@ pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 15] = [
     (TaskStatus::Running, TaskStatus::Failed),
     (TaskStatus::Running, TaskStatus::Cancelled),
     (TaskStatus::Running, TaskStatus::NeedsHumanCheck),
-    (TaskStatus::WaitingApproval, TaskStatus::Running),
     (TaskStatus::WaitingApproval, TaskStatus::Queued),
     (TaskStatus::WaitingApproval, TaskStatus::NeedsHumanCheck),
     (TaskStatus::WaitingApproval, TaskStatus::Cancelled),
@@ -59,7 +61,6 @@ pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
             | (Running, Failed)
             | (Running, Cancelled)
             | (Running, NeedsHumanCheck)
-            | (WaitingApproval, Running)
             | (WaitingApproval, Queued)
             | (WaitingApproval, NeedsHumanCheck)
             | (WaitingApproval, Cancelled)

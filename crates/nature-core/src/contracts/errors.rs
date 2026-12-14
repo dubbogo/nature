@@ -50,6 +50,16 @@ pub enum AgentError {
         /// Timeout threshold in milliseconds.
         millis: u64,
     },
+    /// The tool-calling loop hit its step limit without reaching an answer.
+    ///
+    /// This is a failure, not a partial success: a model that keeps calling tools after the
+    /// budget is exhausted has not answered, and returning its last intermediate text would pass
+    /// an unfinished result off as a finished one.
+    #[error("tool loop exceeded {steps} steps without an answer")]
+    ToolLoopExceeded {
+        /// The limit that was reached.
+        steps: u32,
+    },
     /// A permission decision denied the call or failed.
     #[error("permission error: {0}")]
     Permission(#[from] PermissionError),
@@ -133,6 +143,42 @@ pub enum PermissionError {
         /// Why it failed.
         reason: String,
     },
+}
+
+/// Failure while executing a tool call on behalf of an Engine.
+///
+/// Kept separate from [`AgentError`] because a tool failure is normally **fed back to the model**
+/// as a tool result, not returned to the caller: the model has to see "that did not work" and
+/// decide what to do next. Only an executor that cannot run at all aborts the turn.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ToolError {
+    /// The call was denied by policy.
+    #[error("tool {tool} denied: {reason}")]
+    Denied {
+        /// Normalized tool name.
+        tool: String,
+        /// Why it was denied.
+        reason: String,
+    },
+    /// The call was executed and failed.
+    #[error("tool {tool} failed: {reason}")]
+    Failed {
+        /// Normalized tool name.
+        tool: String,
+        /// Why it failed.
+        reason: String,
+    },
+    /// The arguments did not match what the tool expects.
+    #[error("tool {tool} received invalid arguments: {reason}")]
+    InvalidArguments {
+        /// Normalized tool name.
+        tool: String,
+        /// Why the arguments were rejected.
+        reason: String,
+    },
+    /// No executor is available to run calls at all.
+    #[error("no tool executor is available")]
+    Unavailable,
 }
 
 /// Task state machine and lifecycle errors.

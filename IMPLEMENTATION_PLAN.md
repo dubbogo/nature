@@ -25,7 +25,7 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
 逐项交付内容、接口、依赖与验收结果见 [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)（§18.4）。
 
-## Phase 1 — 双引擎
+## Phase 1 — 双引擎与取消传播
 
 目标：ACP Engine（外部 Agent 进程）与 ModelProviderEngine（直接调模型）通过同一组 Ports 可用。
 
@@ -37,7 +37,9 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
   改成 `1`，并在同一 PR 里确认 `PHASE_SCOPES` 的 Phase 1 行包含该依赖。
 - 对 `agent-client-protocol` 与模型供应商 API 各做一次最小 Spike，记录核实日期、版本、MSRV 与 feature；未确认的 API 不进正式实现。
 
-- 引入 `agent-client-protocol` 与 `reqwest`（后者仅在确实需要时）。
+- 引入 `agent-client-protocol`、`tokio-util`，以及 `reqwest`（后者仅在确实需要时）。
+- 统一 `CancellationToken` 机制：ACP 子进程、ModelProvider 请求 / 流式响应、Tool Loop 与
+  Session 生命周期全部接受并传播取消信号；失败 Turn 不得污染会话历史。
 - `adapters/engines/registry.rs`：Engine 注册与按 id 查找；`router.rs`：任务类型 → Engine。
   **已交付**：注册表校验 id 形态并拒绝重复注册；路由器按 Lane 选中 Engine，返回 Engine 自己的
   Session（不包装，所以「会话中途换 Engine」无法表达），fallback 只在显式配置且仅发生在创建路径上，
@@ -50,8 +52,13 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
   `preset.rs` 提供 `acp:claude-code` 与 `acp:codex`；`mod.rs` 承载握手、prompt 循环与权限请求。
   秒退的 agent 会在错误里带上 stderr 与退出状态，SDK 在闭包执行前失败时也一样。
 - `adapters/engines/llm/`：工具调用循环；仅在确认供应商支持时发送 `reasoning_effort`。
-- `bootstrap/composition_root.rs`：唯一装配点。**已交付**（登记 `acp:claude-code` 与 `acp:codex`；
-  LLM 落地时同样在此登记）；Phase 1 尚无审批流，权限处理器为 fail-closed 的 `DenyAllTools`。
+  **已交付**：`stream.rs` 做 SSE 解码与 `tool_calls` 碎片聚合，`capability.rs` 是
+  `reasoning_effort` 白名单表，`config.rs` 承载端点/模型/超时/步数，`mod.rs` 驱动「请求 → 执行工具 →
+  回填 → 再请求」的循环；`max_steps` 用尽报 `AgentError::ToolLoopExceeded`。`ToolExecutor` 的生产实现
+  随 Phase 2 的 MCP 接入，Phase 1 只有测试里的脚本化实现。
+- `bootstrap/composition_root.rs`：唯一装配点。**已交付**（登记 `acp:claude-code`、`acp:codex`，并在
+  配置了模型供应商时登记 `llm:openai` / `llm:openai-compatible`）；Phase 1 尚无审批流，权限处理器为
+  fail-closed 的 `DenyAllTools`。
 - 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。**已交付**。
 
 验收重点：子进程秒退、握手超时、stderr 捕获、工具名归一化、不支持 `set_effort` 的模型降级。
@@ -60,17 +67,18 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
 - 引入 `rmcp`。
 - `adapters/mcp/`：Server 生命周期与工具发现。
-- Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 结束立即撤销。
+- Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 进入 `WaitingApproval`、
+  `NeedsHumanCheck` 或终态时立即撤销（规格 §8.3、§6.2）。
 - 权限强制点在**暴露**与**执行**两个阶段各有一道，且都以归一化工具名为准。
 
-验收重点：Token 过期、跨 Task/跨 Lane 调用被拒、终端态立即撤销、双重权限。
+验收重点：Token 过期、撤销后调用被拒、跨 Task/跨 Lane 调用被拒、挂起或终止执行即撤销、双重权限。
 
 ## Phase 3 — 双 Lane 与调度
 
 - `runtime/chat_lane.rs`：只读默认、高风险工具在执行层拒绝、需要副作用时派发到 Task Lane。
 - `runtime/chat_pool.rs`：预热、复用、轮换、异常清理；同一 Session 同时只允许一个活动 Prompt。
 - `runtime/task_lane.rs`：Fast/Workspace/Heavy 三级队列（默认 4/2/1），FIFO + 冲突跳过 + 防饥饿。
-- `CancellationToken` 全链路传播（`tokio-util` 在此阶段引入）。
+- 调度层继续传播 `CancellationToken`（机制与 `tokio-util` 已在 Phase 1 引入，此处不重复引入依赖）。
 
 验收重点：Chat 写操作拒绝、并发 Prompt 限制、取消传播、队列上限、防饥饿。
 
@@ -80,18 +88,24 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 - 表：`tasks`、`task_events`、`outbox`、`operations`、`approvals`、`resource_locks`、
   `sandbox_tickets`、`idempotency_keys`。
 - 写事务一律 `BEGIN IMMEDIATE`；Task 状态 + `task_events` + `outbox` 同事务提交。
+- `task_events.seq` 生成方式（迁移设计与 Repository 必须显式实现，不得留空）：写事件的同一事务内
+  执行 `SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?` 取号，配合唯一索引
+  `(task_id, seq)` 兜底；同一事务写多个事件时逐个重新取号，不得复用；唯一索引冲突时整体回滚并重试。
+  禁止在事务外预取序号，也禁止用「读到的 max + 内存自增」跨语句传递。
 - `runtime/resource_lock.rs`：资源键排序后批量获取、冲突整体回滚、同 Task 幂等续租。
 - `runtime/approval_gate.rs`：进入 `WaitingApproval` 释放锁；批准后重抢锁 + 校验 Worktree
   `HEAD` + 原子消费 30 秒一次性票据；漂移则 `NeedsHumanCheck`。
 - `runtime/recovery.rs`：启动对账；`Executing` → `Unknown`，禁止自动重放。
 - 迁移用 `sqlx::migrate!`；提交 `.sqlx/` 以支持 `SQLX_OFFLINE=true` 构建。
 
-验收重点：§17.4 全部条目 + §17.5 的 8 个崩溃注入点。
+验收重点：§17.4 全部条目 + §17.5 的 9 个崩溃注入点（其中第 9 点为「外部工具返回后、结果状态
+`Succeeded` / `Failed` / `Unknown` 落库前」）。
 
 ## Phase 5 — Context、Memory、Worktree
 
-- `kernel/context_budget.rs`：预算与裁剪；Context 组装不引入隐式全局状态。
-- Memory：本地 Markdown，显式写入；不做透明「记忆」黑箱。
+- `kernel/context_budget.rs`：4-slot 预算与裁剪；Context 组装不引入隐式全局状态。
+- Memory：本地 Markdown 是 source of truth，显式写入；SQLite FTS5 只做派生检索索引；不做透明「记忆」黑箱。
+- Memory 治理：DLP 检查、`Forget` 与归档；Artifact Offloading 把长内容移出 Context，只保留引用与摘要。
 - Worktree：创建/校验/清理；快照比对；把 `HEAD` 漂移作为可检测事实而非假设。
 
 ## Phase 6 — 服务化与 Sandbox

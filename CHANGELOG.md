@@ -9,6 +9,34 @@
 - [RFC 0012](docs/rfcs/0012-dual-engine.md)：Phase 1 双引擎设计提案（中英双份），定义 Engine id 与
   注册表、绑定不可变与 fallback 语义、ACP 子进程隔离与终止顺序、`call_mcp_tool` 归一化、
   `ToolExecutor` 扩展点与 `reasoning_effort` 能力表。
+
+
+- **Phase 1：ModelProviderEngine**（RFC 0012 §5）：
+  - 新增 `adapters/engines/llm/`：`POST {base_url}/chat/completions`，`stream: true`，按行解析 SSE
+    （`data:` 前缀、`[DONE]` 结束，跨 chunk 的半行不会提前解析）；`delta.content` → `TextDelta`，
+    配置了 `reasoning_field` 时该字段 → `ThoughtDelta`，未配置则完全不解析。
+  - 工具调用循环：每轮先查取消令牌，`tool_calls` 按 `index` 聚合碎片，执行后以 `role=tool`
+    回填再请求；`max_steps`（默认 8）用尽返回新增的 `AgentError::ToolLoopExceeded { steps }`——
+    超限是失败，不返回半成品结果。工具被拒或执行器缺失时结束该轮，不把拒绝当作重试机会。
+  - 新增 `ToolExecutor` Port 与 `ToolCallRequest` / `ToolCallOutcome` / `ToolError`：参数以 JSON
+    **字符串**承载，Port 签名上不出现无约束的 `Value`。Phase 1 的实现只在测试里（脚本化工具集），
+    生产装配随 Phase 2 的 MCP 接入。
+  - `reasoning_effort` 能力协商按 `(供应商, 模型族)` 白名单查表：`openai` 的 o 系列（`o` + 数字）
+    与 `gpt-5*` 支持，`openai-compatible` 仅在显式声明时支持；不支持时请求体里**完全不出现**该字段，
+    `set_effort` 仍返回 `Ok(())` 并记 debug 日志。
+  - `capability` / `config` / `stream` 三个子模块与 `ModelProviderEngine`、`LlmSession`：超时、
+    HTTP 错误（带供应商 `error.message`，上限 300 字符）、凭据只从环境变量名读取、从不记录。
+  - 引入 `reqwest`（`rustls-tls` / `json` / `stream`，无 OpenSSL）；`serde_json` 由 dev-dependency
+    提升为正式依赖。
+  - `bootstrap/config.rs`：新增 `LlmSettings`（纯值，不含适配器类型）与
+    `NATURE_LLM_BASE_URL` / `NATURE_LLM_MODEL` / `NATURE_LLM_API_KEY_ENV` / `NATURE_LLM_PROVIDER`；
+    端点与模型必须成对出现，缺一在加载期报错；未配置则注册表里没有 LLM Engine。
+  - `bootstrap/composition_root.rs`：配置了供应商时注册 `llm:openai` 或 `llm:openai-compatible`，
+    并在此完成 `LlmSettings` → `LlmEngineConfig` 的映射（`config.rs` 不许命名适配器，门禁已强制）。
+  - 测试：`tests/llm_tool_loop.rs`（工具轮次与回填、步数超限、拒绝即终止、无执行器、非法 wrapper 名、
+    HTTP 错误、静默供应商超时）、`tests/llm_effort.rs`（含/不含 `reasoning_effort` 的请求体与白名单）、
+    `tests/common/mod.rs`（本地回环的脚本化 SSE 端点，不依赖真实 API Key）。
+
 - **Phase 1：ACP Engine**（RFC 0012 §4）：
   - 新增 `adapters/engines/acp/`：子进程由本项目启动（`env_clear()` + 显式白名单），只放开
     `PATH` / `LANG` / `LC_ALL` / `TERM`，`HOME`、`XDG_*`、`TMPDIR` 全部重定向到
@@ -54,7 +82,8 @@
 - 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、
   `Lane` / `EffortTier` / `TaskStatus` / `TaskId` 等模型、权限契约、7 个分层错误，
   以及 `AgentEnginePort` / `AgentSession` / `PermissionHandler` 三个 Ports。
-- `domain/task_fsm.rs`：按规格 §8.2 的 15 条合法迁移实现状态机，非法迁移返回
+- `domain/task_fsm.rs`：按规格 §8.2 实现状态机（当时记录为 15 条合法迁移，其中
+  `WaitingApproval -> Running` 后经 §8.1 校正为非法并移除，见本版 `Fixed`），非法迁移返回
   `TaskError::IllegalTransition` 且不改状态。
 - `kernel/effort_router.rs`：轨道 + 复杂度 + 显式指令 + 策略上限的路由，输出带原因的档位；
   配套 Mock Engine 验证 `set_effort` 降级语义（不支持时返回 `Ok(())`、不中断会话）。
@@ -79,12 +108,27 @@
 
 ### Changed
 
+- **Chat Lane 的默认引擎跟随供应商方言**：配置 `NATURE_LLM_PROVIDER=openai-compatible` 时注册的是
+  `llm:openai-compatible`，而路由默认值仍是 `llm:openai`，于是配置齐全的 Chat Lane 每次创建
+  Session 都报 "not found"。现在未显式配置 Chat 引擎时，默认值取该方言对应的 id；显式配置的 id
+  一律不改写（错的显式配置必须可见地失败）。映射集中在 `kernel::routing::llm_engine_id`，由配置
+  加载与装配共用，避免默认值与被注册的 id 各写一份而漂移。
+- 规格新增 §8.4「Task / Attempt / Session / Operation 的生命周期分离」：Task 是「要完成的工作」，
+  Attempt 是「一次实际执行」，Session 是「一次对话上下文」，Operation 是「一次外部副作用」。四者
+  生命周期不同，不能用一个标识把长期任务与单次执行混在一起。Phase 3 落地 `attempts` 与 Attempt
+  生命周期，Phase 4 与审批、账本对齐；**当前代码尚未实现**，本节是 Phase 3 起的约束。
 - 架构门禁的依赖允许清单改为**按阶段**判定：当前阶段由根 `Cargo.toml` 的
   `[workspace.metadata.nature] phase` 声明（缺键等同 Phase 0），`PHASE_SCOPES` 按 Phase 0～6 给出
   累积依赖与 dev-dependency 清单；非整数或 §16 未定义的阶段直接 `exit 1`。此前清单是硬编码的
   Phase 0，引入下一阶段依赖只能二选一：卡住，或把清单一次性放宽到所有阶段。回归语料升至 33 组
   （新增 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、
   `v31_phase_not_integer`），成功摘要按当前阶段输出。
+- 架构门禁的依赖解析覆盖全部四类依赖表：除 `[dependencies]` / `[dev-dependencies]` 外，
+  `[build-dependencies]` 与 `[target.<spec>…]` 下的三类表同样纳入阶段判定，条件表的诊断会标注
+  target；`[workspace.dependencies]` 明确不计入（根上声明版本不构成产品 crate 的依赖）。
+  此前 `crates/nature-core` 的 `[target.'cfg(unix)'.dependencies] rustix` 从未被检查，architecture
+  job 显示通过，而该依赖已经编译进产品。回归语料升至 37 组（新增 `v32_target_dep_denied`、
+  `v33_target_dev_dep_denied`、`v34_build_dep_denied`、`v35_phase_undeclared`）。
 - 架构门禁补齐 crate 别名归一：`use crate as k;`、`extern crate self as k;`、`use crate::{self as k}`、
   `pub use crate as k;` 之后，`k::adapters::…` 与 `crate::adapters::…` 同等判定，`k::*` 按所有已注册层
   展开；指向 `self` / `super` 的别名按书写处的模块解析，`::` 之后的同名词仍按路径段处理。此前别名会
@@ -145,6 +189,16 @@
 
 ### Fixed
 
+- **Session 只允许一个活动 Prompt，取消只作用于当前 Turn**（规格 §7.2、§4.3）：
+  - `LlmSession::prompt()` 没有互斥。两个并发 Prompt 各自记录回滚检查点，一个失败后
+    `rollback_to()` 会把另一个已写入的消息一起截掉——调用方被告知「这一轮失败了」，历史却被
+    第三方改写。现在 Session 持有单个 Turn 槽位，第二个 Prompt 立即返回 `SessionBusy`（规格
+    §7.2 指定名），不排队、不隐式串行化；槽位由 RAII 守卫释放，提前返回也不会泄漏。
+  - 取消令牌原本挂在 Session 上，`cancel()` 之后**该 Session 的每个后续 Prompt 都立即返回
+    `Cancelled`**。令牌现在归当前 Turn 所有：`cancel()` 只停正在跑的那一轮，下一轮拿到全新令牌；
+    `close()` 同时标记关闭并取消在跑的 Turn，不再向无人读取的通道继续推事件。
+  - `AgentSession::prompt` / `cancel` 的 Port 文档写明这两条契约（§7.2 与 §4.3），此前只在规格
+    里，Port 上没有。
 - **ACP `close()` 的关闭预算覆盖整段流程**（规格 §5.2）：
   - 原实现先无界等待驱动的 close 回执，之后才启动 `shutdown_grace * 3` 的计时。驱动若卡在向
     已停止读取的子进程写 stdin，回执永远不来，`close()` 就永久阻塞——而它对外宣称的宽限期从未
@@ -207,5 +261,8 @@
 
 ### Notes
 
-- Phase 0 已交付，Phase 1 未开始：仓库当前没有 Engine、持久化与调度实现，`cargo` 检查只覆盖
-  契约层与领域逻辑。后续阶段计划见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)。
+- Phase 0 已交付，Phase 1 进行中：契约层、Task FSM、EffortRouter 与架构门禁已落地；Phase 1 的
+  Engine 注册表、路由器、ACP Engine、ModelProviderEngine、统一装配点与取消机制已交付。持久化
+  （SQLite）、调度器、资源锁、审批与恢复尚未实现，属于 Phase 3～4。阶段进度见
+  [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，需求与验收口径见
+  [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。

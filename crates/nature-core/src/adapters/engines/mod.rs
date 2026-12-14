@@ -7,5 +7,6 @@
 //! in the following change of the same phase.
 
 pub mod acp;
+pub mod llm;
 pub mod registry;
 pub mod router;

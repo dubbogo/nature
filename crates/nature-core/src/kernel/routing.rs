@@ -51,7 +51,20 @@ impl EngineRouting {
 impl Default for EngineRouting {
     /// Defaults from spec §2.2: chat goes straight to a model, tasks go to an external Agent.
     fn default() -> Self {
-        Self::new("llm:openai", "acp:claude-code")
+        Self::new(llm_engine_id("openai"), "acp:claude-code")
+    }
+}
+
+/// Engine id under which a model-provider dialect is registered (spec §2.2).
+///
+/// The id names the dialect, not the vendor: a "compatible" endpoint must not answer to the OpenAI
+/// id. The default routing target and the registration both resolve through this function, so a
+/// configured provider cannot end up on a Lane nobody serves.
+pub fn llm_engine_id(dialect: &str) -> &'static str {
+    if dialect.trim().eq_ignore_ascii_case("openai-compatible") {
+        "llm:openai-compatible"
+    } else {
+        "llm:openai"
     }
 }
 

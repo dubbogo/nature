@@ -29,6 +29,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 agent-client-protocol.workspace = true
+reqwest.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
@@ -37,4 +38,6 @@ rustix.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+# `net` is a test-only feature: the LLM tests stand up a local endpoint on the loopback interface
+# instead of calling a real provider, and the production build does not need raw sockets.
+tokio = { workspace = true, features = ["macros", "rt", "net"] }
