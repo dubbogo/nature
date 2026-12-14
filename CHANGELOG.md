@@ -32,7 +32,6 @@
     `agent-client-protocol`）。
   - 测试：`tests/acp_process.rs`（真子进程：秒退带 stderr/退出码、静默超时、环境隔离、相对 workdir
     拒绝、health_check、缺失环境变量）、`tests/tool_name.rs`，以及 `process.rs` 的终止升级单测。
-
 - **Phase 1：Engine 注册表与路由器**（RFC 0012）：
   - `adapters/engines/registry.rs`：按 id 注册与查找，重复注册返回 `EngineError::DuplicateId`，
     形态不合 `<acp|llm>:<name>` 的 id 在注册时即被拒绝（`EngineError::InvalidId`）。

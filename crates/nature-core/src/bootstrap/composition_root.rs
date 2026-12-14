@@ -13,9 +13,12 @@
 
 use std::sync::Arc;
 
+use tokio::sync::mpsc;
+
 use crate::adapters::engines::acp::preset;
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
+use crate::contracts::events::DomainEvent;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
@@ -29,6 +32,10 @@ pub struct Composition {
     engine_ids: Vec<&'static str>,
     routing: EngineRouting,
     fallback: FallbackPolicy,
+    /// Receiver of the fallback event stream. Phase 3 replaces this with the real bus, but
+    /// the wiring stays here: a consumer that drops the receiver only loses events, it never
+    /// blocks Session creation (the sink is best-effort by design).
+    events: mpsc::Receiver<DomainEvent>,
 }
 
 impl Composition {
@@ -51,6 +58,11 @@ impl Composition {
     pub fn fallback(&self) -> &FallbackPolicy {
         &self.fallback
     }
+
+    /// Receiver of the fallback event stream.
+    pub fn events(&mut self) -> &mut mpsc::Receiver<DomainEvent> {
+        &mut self.events
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -59,12 +71,15 @@ pub fn build(config: &Config) -> Composition {
     let routing = config.routing().clone();
     let fallback = config.fallback().clone();
     let engine_ids = registry.ids();
-    let router = RouterEngine::new(Arc::new(registry), routing.clone(), fallback.clone());
+    let (event_tx, event_rx) = mpsc::channel::<DomainEvent>(64);
+    let router = RouterEngine::new(Arc::new(registry), routing.clone(), fallback.clone())
+        .with_event_sink(event_tx);
     Composition {
         router,
         engine_ids,
         routing,
         fallback,
+        events: event_rx,
     }
 }
 

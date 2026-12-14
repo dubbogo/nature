@@ -50,10 +50,11 @@ impl AgentSession for FakeSession {
     }
 }
 
-#[derive(Debug)]
 struct FakeEngine {
     id: &'static str,
     healthy: bool,
+    /// When set, `create_session` fails with this error instead of returning a Session.
+    create_error: Option<AgentError>,
     /// Session ids handed out so far, so a test can tell which Engine created the Session.
     created: std::sync::Mutex<Vec<String>>,
 }
@@ -63,6 +64,16 @@ impl FakeEngine {
         Arc::new(Self {
             id,
             healthy,
+            create_error: None,
+            created: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn failing(id: &'static str, error: AgentError) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            healthy: true,
+            create_error: Some(error),
             created: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -82,6 +93,18 @@ impl AgentEnginePort for FakeEngine {
         &self,
         _options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
+        if let Some(error) = &self.create_error {
+            return Err(match error {
+                AgentError::Cancelled => AgentError::Cancelled,
+                AgentError::Timeout { millis } => AgentError::Timeout { millis: *millis },
+                AgentError::Engine(EngineError::NotFound { engine }) => {
+                    AgentError::Engine(EngineError::NotFound {
+                        engine: engine.clone(),
+                    })
+                }
+                other => panic!("unsupported error kind in fake engine: {other}"),
+            });
+        }
         let id = format!("{}-session", self.id);
         self.created
             .lock()
@@ -284,4 +307,64 @@ async fn a_closed_event_sink_does_not_block_session_creation() {
         .expect("a missing listener must not fail the session");
 
     assert_eq!(routed.engine_id(), "acp:codex");
+}
+
+#[tokio::test]
+async fn a_cancelled_create_session_is_not_fallback_eligible() {
+    let cancelled = FakeEngine::failing("acp:claude-code", AgentError::Cancelled);
+    let substitute = FakeEngine::new("acp:codex", true);
+    let routing = EngineRouting::new("acp:claude-code", "acp:claude-code");
+    let fallback = FallbackPolicy::new(Some("acp:codex".to_string()), None);
+    let router = router(registry(&[cancelled, substitute]), routing, fallback);
+
+    let error = router
+        .create_session(options(Lane::Chat))
+        .await
+        .expect_err("a cancelled request must surface as cancellation");
+
+    assert!(matches!(error, AgentError::Cancelled));
+}
+
+#[tokio::test]
+async fn a_permission_denial_is_not_fallback_eligible() {
+    let denied = FakeEngine::failing(
+        "acp:claude-code",
+        AgentError::Engine(EngineError::NotFound {
+            engine: "acp:claude-code".to_string(),
+        }),
+    );
+    let substitute = FakeEngine::new("acp:codex", true);
+    let routing = EngineRouting::new("acp:claude-code", "acp:claude-code");
+    let fallback = FallbackPolicy::new(Some("acp:codex".to_string()), None);
+    let router = router(registry(&[denied, substitute]), routing, fallback);
+
+    let error = router
+        .create_session(options(Lane::Chat))
+        .await
+        .expect_err("an engine error must surface as that engine's error");
+
+    assert!(matches!(
+        error,
+        AgentError::Engine(EngineError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_session_creation_failure_does_not_reach_the_fallback_engine() {
+    let cancelled = FakeEngine::failing("acp:claude-code", AgentError::Cancelled);
+    let substitute = FakeEngine::new("acp:codex", true);
+    let routing = EngineRouting::new("acp:claude-code", "acp:claude-code");
+    let fallback = FallbackPolicy::new(Some("acp:codex".to_string()), None);
+    let router = router(
+        registry(&[cancelled, substitute.clone()]),
+        routing,
+        fallback,
+    );
+
+    let _ = router.create_session(options(Lane::Chat)).await;
+
+    assert!(
+        substitute.created_sessions().is_empty(),
+        "the substitute engine must not receive a session request"
+    );
 }
