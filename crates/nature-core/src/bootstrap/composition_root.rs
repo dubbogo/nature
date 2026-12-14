@@ -31,7 +31,7 @@ use super::{Config, LlmSettings};
 #[derive(Debug)]
 pub struct Composition {
     router: RouterEngine,
-    engine_ids: Vec<&'static str>,
+    engine_ids: Vec<String>,
     routing: EngineRouting,
     fallback: FallbackPolicy,
     /// Receiver of the fallback event stream. Phase 3 replaces this with the real bus, but
@@ -47,7 +47,7 @@ impl Composition {
     }
 
     /// Ids of the registered Engines, sorted.
-    pub fn engine_ids(&self) -> &[&'static str] {
+    pub fn engine_ids(&self) -> &[String] {
         &self.engine_ids
     }
 
@@ -72,7 +72,7 @@ pub fn build(config: &Config) -> Composition {
     let registry = build_registry(config);
     let routing = config.routing().clone();
     let fallback = config.fallback().clone();
-    let engine_ids = registry.ids();
+    let engine_ids = registry.ids().into_iter().map(str::to_string).collect();
     let (event_tx, event_rx) = mpsc::channel::<DomainEvent>(64);
     let router = RouterEngine::new(Arc::new(registry), routing.clone(), fallback.clone())
         .with_event_sink(event_tx);
@@ -130,10 +130,11 @@ fn registered_engines(config: &Config) -> Vec<Arc<dyn AgentEnginePort>> {
         )
         .collect();
 
-    if let Some(settings) = config.llm() {
+    for (name, settings) in config.llms() {
         let llm_config = llm_config_from(settings);
-        match ModelProviderEngine::new(llm_engine_id(llm_config.provider_kind()), llm_config, None)
-        {
+        let engine_id = llm_engine_id(llm_config.provider_kind());
+        let engine_id = format!("{engine_id}:{name}");
+        match ModelProviderEngine::new(engine_id, llm_config, None) {
             Ok(engine) => engines.push(Arc::new(engine)),
             Err(error) => {
                 tracing::error!(error = %error, "model-provider engine rejected by validation");

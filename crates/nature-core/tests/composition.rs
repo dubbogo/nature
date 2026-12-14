@@ -99,9 +99,10 @@ fn a_configured_provider_is_registered_under_its_dialect() {
         provider: "openai".to_string(),
     });
 
-    let ids = build(&config).engine_ids().to_vec();
+    let composition = build(&config);
+    let ids = composition.engine_ids();
     assert!(
-        ids.contains(&"llm:openai"),
+        ids.iter().any(|id| id == "llm:openai"),
         "a configured OpenAI endpoint must be reachable: {ids:?}"
     );
 }
@@ -118,11 +119,11 @@ fn a_compatible_provider_does_not_claim_to_be_openai() {
 
     let ids = build(&config).engine_ids().to_vec();
     assert!(
-        ids.contains(&"llm:openai-compatible"),
+        ids.iter().any(|id| id == "llm:openai-compatible"),
         "a compatible endpoint must be addressable as itself: {ids:?}"
     );
     assert!(
-        !ids.contains(&"llm:openai"),
+        !ids.iter().any(|id| id == "llm:openai"),
         "a compatible endpoint must not answer to the OpenAI id: {ids:?}"
     );
 }
@@ -145,8 +146,34 @@ fn the_chat_default_follows_the_configured_dialect() {
 
     assert_eq!(chat, "llm:openai-compatible");
     assert!(
-        composition.engine_ids().contains(&chat),
+        composition.engine_ids().iter().any(|id| id == chat),
         "the Chat Lane must point at an engine that is registered: {:?}",
         composition.engine_ids()
     );
+}
+
+/// Two provider profiles can coexist under distinct names and therefore remain reachable by
+/// distinct Lane bindings.
+#[test]
+fn two_named_providers_can_share_the_same_dialect() {
+    let dir = TempDir::new().expect("temporary directory");
+    let settings = |model: &str| LlmSettings {
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: model.to_string(),
+        api_key_env: None,
+        provider: "openai-compatible".to_string(),
+    };
+    let config = Config::new(dir.path())
+        .with_named_llm("chat", settings("group/flash"))
+        .with_named_llm("task", settings("group/pro"));
+
+    let composition = build(&config);
+    let ids = composition.engine_ids().to_vec();
+
+    assert!(
+        ids.iter().any(|id| id == "llm:openai-compatible"),
+        "the shared dialect must resolve to a registered engine id: {ids:?}"
+    );
+    assert_eq!(composition.routing().chat(), "llm:openai-compatible");
+    assert_eq!(composition.routing().task(), "llm:openai-compatible");
 }

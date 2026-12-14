@@ -99,7 +99,7 @@ pub trait AgentSession: Send + Sync {
 #[async_trait]
 pub trait AgentEnginePort: Send + Sync {
     /// Stable Engine identifier, for example `acp:claude` or `llm:openai`.
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
 
     /// Creates a new Session with the given parameters.
     async fn create_session(
