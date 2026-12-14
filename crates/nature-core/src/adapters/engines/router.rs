@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::contracts::errors::AgentError;
+use crate::contracts::errors::EngineError;
 use crate::contracts::events::DomainEvent;
 use crate::contracts::models::{EngineBinding, Lane, SessionId};
 use crate::contracts::ports::{AgentSession, SessionOptions};
@@ -110,6 +111,16 @@ impl RouterEngine {
             Err(error) => error,
         };
 
+        if !Self::fallback_eligible(&primary) {
+            debug!(
+                lane = lane.as_str(),
+                requested = %requested,
+                reason = %primary,
+                "not a fallback-eligible failure; returning the original error"
+            );
+            return Err(primary);
+        }
+
         let Some(substitute) = self.fallback.target(lane).map(str::to_string) else {
             debug!(
                 lane = lane.as_str(),
@@ -156,6 +167,11 @@ impl RouterEngine {
     }
 
     /// Resolves `id`, checks it, and creates one Session.
+    ///
+    /// Only "the engine cannot be reached" — not registered, unhealthy, or failed to start —
+    /// is a fallback trigger. `create_session` errors (cancelled, timed out, refused by
+    /// permission, protocol violation) are reported to the caller so a cancelled or denied
+    /// request is not silently re-run on a substitute engine.
     async fn try_create(
         &self,
         id: &str,
@@ -165,6 +181,16 @@ impl RouterEngine {
         engine.health_check().await?;
         let session = engine.create_session(options.clone()).await?;
         Ok(session)
+    }
+
+    /// Whether `error` from `try_create` may trigger the fallback engine.
+    fn fallback_eligible(error: &AgentError) -> bool {
+        matches!(
+            error,
+            AgentError::EngineUnavailable { .. }
+                | AgentError::Engine(EngineError::Unhealthy { .. })
+                | AgentError::Engine(EngineError::StartupFailed { .. })
+        )
     }
 
     /// Publishes the fallback as a domain event.
