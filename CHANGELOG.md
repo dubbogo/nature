@@ -6,6 +6,9 @@
 
 ### Added
 
+- [RFC 0012](docs/rfcs/0012-dual-engine.md)：Phase 1 双引擎设计提案（中英双份），定义 Engine id 与
+  注册表、绑定不可变与 fallback 语义、ACP 子进程隔离与终止顺序、`call_mcp_tool` 归一化、
+  `ToolExecutor` 扩展点与 `reasoning_effort` 能力表。
 - **Phase 1：ModelProviderEngine**（RFC 0012 §5）：
   - 新增 `adapters/engines/llm/`：`POST {base_url}/chat/completions`，`stream: true`，按行解析 SSE
     （`data:` 前缀、`[DONE]` 结束，跨 chunk 的半行不会提前解析）；`delta.content` → `TextDelta`，
@@ -38,9 +41,9 @@
     `${data_dir}/agents/<name>/`；stdin/stdout 交给 SDK 的 `ByteStreams`，不用 SDK 的
     `AcpAgent`——它只会 `envs(...)` 追加而不清空，且没有 `current_dir`，会把宿主环境与用户档案
     带进本该隔离的 agent。
-  - `preset`：`acp:claude-code`（`npx -y @agentclientprotocol/claude-agent-acp`）与
-    `acp:codex`（`npx -y @agentclientprotocol/codex-acp`）。旧名
-    `@zed-industries/claude-code-acp` 已弃用，不再使用。
+  - `preset`：`acp:claude-code`（`@agentclientprotocol/claude-agent-acp@0.117.1`）与
+    `acp:codex`（`@agentclientprotocol/codex-acp@2.14.1`），经 `npx -y` 启动并钉到确切版本。
+    旧名 `@zed-industries/claude-code-acp` 已弃用，不再使用。
   - 失败可诊断：子进程秒退时错误里带 stderr（上限 8 KiB，超限标注）与退出状态；握手/`session/new`
     超时报 `AgentError::Timeout` 而不是挂起；SDK 在连接闭包执行前就失败时，由驱动任务补齐同样的
     stderr + 退出状态，不退回通用的「连接已关闭」。
