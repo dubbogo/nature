@@ -187,7 +187,7 @@ impl SpawnedAgent {
         })
     }
 
-    /// Stops the agent: stdin EOF, then `SIGTERM`, then `SIGKILL`, all aimed at the process group.
+    /// Stops the agent: stdin EOF, then `SIGTERM`, then `SIGKILL`, all aimed at the process tree.
     ///
     /// Escalation is bounded in time so `close()` cannot hang on an agent that ignores both EOF
     /// and `SIGTERM`: each stage gets `grace`, and the final `SIGKILL` is followed by a bounded
@@ -203,7 +203,7 @@ impl SpawnedAgent {
             engine = engine_id,
             "agent did not exit after stdin EOF; escalating to SIGTERM"
         );
-        signal_group(&mut self.child, SignalKind::Term);
+        signal_tree(&mut self.child, SignalKind::Term);
 
         if let Ok(status) = timeout(grace, self.child.wait()).await {
             debug!(engine = engine_id, status = ?status.map(|s| s.to_string()), "agent exited after SIGTERM");
@@ -215,7 +215,7 @@ impl SpawnedAgent {
             engine = engine_id,
             "agent ignored SIGTERM; escalating to SIGKILL"
         );
-        signal_group(&mut self.child, SignalKind::Kill);
+        signal_tree(&mut self.child, SignalKind::Kill);
         let _ = timeout(grace, self.child.wait()).await;
         self.finish().await;
     }
@@ -229,8 +229,12 @@ impl SpawnedAgent {
     }
 }
 
-/// Signals the process group the child leads, or the child itself where groups do not exist.
-fn signal_group(child: &mut Child, kind: SignalKind) {
+/// Signals the whole process tree the child leads.
+///
+/// The tree, not the child: an agent launched through `npx` is `npx -> node`, and killing only the
+/// direct child leaves `node` running and holding the pipes, so the transport never sees EOF and
+/// the Session leaks a process it can no longer reach (spec §5.2).
+fn signal_tree(child: &mut Child, kind: SignalKind) {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, Signal};
@@ -247,10 +251,39 @@ fn signal_group(child: &mut Child, kind: SignalKind) {
         // ESRCH just means the group is already gone.
         let _ = rustix::process::kill_process_group(pid, signal);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Windows has no signal a console process can handle the way SIGTERM is handled: an
+        // unforced `taskkill` only posts `WM_CLOSE`, which a Node CLI never sees, and the command
+        // fails without terminating anything. Attempting it would spend a whole grace period on a
+        // stage that cannot succeed, so escalation starts at the forced tree kill. The wait that
+        // precedes it (stdin EOF) is unchanged.
+        if matches!(kind, SignalKind::Term) {
+            return;
+        }
+        // A Job Object is the documented mechanism, but every API that creates one is `unsafe`,
+        // and this crate forbids unsafe code. `taskkill /T /F` is the safe equivalent: it walks
+        // the tree by parent id and terminates every member.
+        let Some(pid) = child.id() else {
+            return;
+        };
+        let killed = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        // `taskkill` missing or refusing: killing the direct child still beats leaving it, even
+        // though the grandchildren are then out of reach.
+        if !killed {
+            let _ = child.start_kill();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = kind;
-        // Windows has no process groups here; killing the direct child is the best effort.
         let _ = child.start_kill();
     }
 }
@@ -329,9 +362,55 @@ mod tests {
             agent.exit_status().is_some(),
             "the child must be reaped after SIGKILL"
         );
+        // Three stages of `grace` are expected. The extra second covers what the stages do not
+        // bound: on Windows the forced kill runs `taskkill`, and the cost of starting that
+        // process is outside this code's control. A teardown that failed to terminate would be
+        // an order of magnitude above this bound, not a few milliseconds.
         assert!(
-            elapsed < grace * 4,
+            elapsed < grace * 4 + Duration::from_secs(1),
             "teardown must stay bounded, took {elapsed:?}"
+        );
+    }
+
+    /// The grandchild is the point: `npx -> node` and `cmd -> ping` both leave a process that
+    /// inherited the pipes.
+    ///
+    /// The assertion does not enumerate processes (which would be racy and platform specific) but
+    /// reads stdout to the end: a leaked grandchild still holds the write end, so the read would
+    /// block instead of seeing EOF. That is exactly the failure the protocol transport shows when
+    /// the tree is not reclaimed. The consequence for a *failing* run is worth knowing: the
+    /// grandchild also holds this test binary's stdout, so the report arrives only once that
+    /// process is gone — the defect being demonstrated is the hang.
+    #[tokio::test]
+    async fn terminate_reclaims_grandchildren_that_hold_the_pipes() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        #[cfg(unix)]
+        let config = AcpEngineConfig::new("sh", dir.path()).args(["-c", "sleep 60 & wait"]);
+        #[cfg(windows)]
+        let config = AcpEngineConfig::new("cmd", dir.path()).args(["/c", "ping -t 127.0.0.1"]);
+
+        let (mut agent, stdin, mut stdout) = SpawnedAgent::spawn(&config, "acp:test", dir.path())
+            .await
+            .expect("spawn succeeds");
+        drop(stdin);
+
+        agent
+            .terminate("acp:test", Duration::from_millis(200))
+            .await;
+
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut sink = Vec::new();
+            let _ = stdout.read_to_end(&mut sink).await;
+        })
+        .await;
+
+        assert!(
+            drained.is_ok(),
+            "a grandchild is still holding the pipe open: the process tree was not reclaimed"
+        );
+        assert!(
+            agent.exit_status().is_some(),
+            "the direct child must be reaped"
         );
     }
 }
