@@ -141,6 +141,64 @@
 - 根许可证落款改为 `nature Authors`；`NOTICE` 记录快照归属与移植清单。
 - 根级与 `.github` 的 CRLF 文件统一为 LF（`LICENSE`、`CODE_OF_CONDUCT.md`、`CLAUDE.md`、`.github/dependabot.yml`）；快照 `reference/` 保持原样。
 
+### Fixed
+
+- **ACP `close()` 的关闭预算覆盖整段流程**（规格 §5.2）：
+  - 原实现先无界等待驱动的 close 回执，之后才启动 `shutdown_grace * 3` 的计时。驱动若卡在向
+    已停止读取的子进程写 stdin，回执永远不来，`close()` 就永久阻塞——而它对外宣称的宽限期从未
+    生效。现在整段关闭共用一个 deadline，投递、回执、进程树回收三步都受它约束，超时只记警告。
+  - 同一 Session 上的第二个 Prompt 改用 `AgentError::SessionBusy`（规格 §7.2 指定的错误名），
+    不再借用 `Protocol` 表达「已有回合在跑」。
+- **ACP 桥接包固定到确切版本**：`npx -y <name>` 会在每次启动时解析 `latest`，同一个 `nature`
+  二进制可能在不同时间面对不同版本的 ACP 方言。两个 preset 现在钉到 `@0.117.1` 与 `@2.14.1`
+  （与 `agent-client-protocol` 5.9.0 一并对齐），并有单元测试防止再次退化为浮动标签。
+
+- **ACP Engine 的三条安全边界**（规格 §5.2、§5.3），都属于「看起来在工作、实际没有生效」的路径：
+  - `allow` 选项选择会把 `AllowOnce` 回退成 `AllowAlways`：agent 不提供一次性选项时，一次授权被
+    扩成长期授权。现在审批只接受 `AllowOnce`，拿不到就拒绝，绝不扩大授权范围；拒绝则优先
+    `RejectOnce`，不让一次拒绝变成长期策略。
+  - 权限请求先按 `tool_call_id` 取缓存工具名，且与请求自身的工具名从未比对。`tool_call_id` 由
+    agent 指定，缓存名因此可以借给另一次调用。现在以请求自身的结构化输入为准，两者不一致即硬
+    拒绝；只有请求未给出名称时才回退到缓存。
+  - `Cancel` / `Close` 在 Prompt 执行期间完全不生效：命令循环被 `run_prompt` 占住，取消通知只能
+    排在队尾。现在用 `select!` 让命令与回合并发推进，取消直达 agent；关闭立即返回并回收进程；
+    同一 Session 上的第二个 Prompt 直接报错而不是排队。
+- **Windows 下的 ACP 子进程隔离与回收**（规格 §5.2）：
+  - 只设 `HOME` 不足以隔离 Node CLI 的用户配置，现补 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、
+    `TEMP`、`TMP`，并预先创建对应目录：变量指向不存在的目录时，agent 会自己挑一个能写的位置，
+    隔离就静默失效。
+  - 只有 `start_kill()` 会留下孙进程：`npx -> node` 的 `node` 继续持有管道，传输层永远等不到
+    EOF。现在 Windows 用 `taskkill /PID <pid> /T /F` 回收整棵树。本 crate 禁止 unsafe，而创建
+    Job Object 的 API 全部是 unsafe，这是安全 Rust 下的等价机制。
+  - 可执行文件解析只试 `dir.join("npx")`，而 Windows 上 npm 装的是 `npx.cmd`：`health_check` 会把
+    装好的 agent 报告成缺失，spawn 同样失败。现在按 `PATHEXT` 试扩展名，并把解析结果用于实际
+    启动，于是健康检查与启动判定同一个事实。
+  - 新增回归用例：`terminate_reclaims_grandchildren_that_hold_the_pipes`（以管道能否 EOF 判定整棵
+    树是否回收）、`a_windows_cmd_file_is_found_for_a_bare_name`、子进程环境指向隔离 profile 的断言。
+- **Task 状态机移除非法边 `WaitingApproval -> Running`**：规格 §8.1 规定审批通过后只能回到
+  `Queued`，由 Scheduler 重新抢锁并重新校验（§10.3、§17.4 同口径），但 `LEGAL_TRANSITIONS`
+  一直带着这条边，等于允许 Approval Handler 直接启动 Task。现已删除，合法边由 15 条收敛为 14 条，
+  `is_allowed` 与测试表同步；新增回归测试 `tests/task_fsm.rs::waiting_approval_cannot_jump_to_running`。
+- **文档与规格对齐**（`docs/PROJECT_SPEC.md` 为唯一需求事实源）：`ARCHITECTURE.md` 的状态机表、
+  门禁描述（二进制而非脚本、当前阶段依赖清单）与配置章节；`AGENTS.md` 的根目录清单、
+  「`docs/` 是文档默认位置」表述、取消传播的阶段边界、Phase 1 依赖允许范围；`docs/README.md`
+  的阅读顺序补入入口三件套；`CONTRIBUTING.md` 的当前阶段表述；`docs/PHASE0_REPORT.md`
+  的状态机边数更正与取消机制阶段。
+
+- ModelProviderEngine 的 Turn 语义补全（RFC 0012 §5.1、§5.5），四条都属于「调用方看着成功、
+  实际已经出错」的路径：
+  - **跨 chunk UTF-8**：SSE 解码改为按字节缓冲，只在行结束时解码；此前每个 chunk 独立
+    `from_utf8_lossy`，一个三字节字符被切断会在两侧各留一个 U+FFFD，而 JSON 解析无法修复。
+  - **取消传播**：`CancellationToken` 参与初始请求、流读取与工具执行的等待（`tokio::select!`，
+    为此 `tokio` 开启 `macros` feature）。此前只在 chunk 之间轮询，供应商中途停止发送数据时
+    `cancel()` 要等到请求超时才返回 `Timeout` 而不是 `Cancelled`。
+  - **失败 Turn 回滚**：失败的 prompt 不再把 user 消息留在历史里；此前失败留下的 user 消息
+    （以及缺配对的 assistant `tool_calls`）会进入下一次请求体，使后续请求无效。
+  - **截断判定**：`finish_reason=length` 与 `content_filter` 返回 `AgentError::Protocol` 并说明原因；
+    此前两者与 `stop` 一样被当作正常完成，调用方拿到截断答案却无法察觉。
+  - 测试：新增 `tests/llm_turn_semantics.rs`（五个用例，每个都做过回退负控），`stream.rs` 增加
+    跨 chunk 多字节字符、非法 UTF-8、`finish_reason` 保真三组单元测试。
+
 ### Removed
 
 - 移除从上游迁入的 `Cargo.toml` / `Cargo.lock`：前者指向不存在的 `pc-mate/` 成员，后者锁定 `rusqlite` 等与本项目技术决策冲突的依赖。两者由 Phase 0 按规格 §3.1 重新创建。

@@ -25,6 +25,16 @@ pub enum AgentError {
         /// The closed Session.
         session_id: String,
     },
+    /// A turn is already running on this Session.
+    ///
+    /// One Session is one conversation. Two turns on it would interleave on the transcript, and
+    /// the rollback a failed turn performs would delete the other turn's messages, so the second
+    /// request is refused rather than queued.
+    #[error("session {session_id} already has a turn in progress")]
+    SessionBusy {
+        /// The busy Session.
+        session_id: String,
+    },
     /// The operation was aborted because it was cancelled.
     #[error("operation cancelled")]
     Cancelled,
