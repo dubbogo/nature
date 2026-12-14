@@ -15,12 +15,12 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use crate::adapters::engines::registry::EngineRegistry;
-use crate::adapters::engines::router::RouterEngine;
-use crate::contracts::events::DomainEvent;
 use crate::adapters::engines::acp::preset;
 use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
+use crate::adapters::engines::registry::EngineRegistry;
+use crate::adapters::engines::router::RouterEngine;
+use crate::contracts::events::DomainEvent;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
