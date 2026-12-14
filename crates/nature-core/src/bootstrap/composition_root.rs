@@ -6,21 +6,26 @@
 //! `main.rs` may only name `contracts` and `bootstrap`; every construction order decision lives
 //! here so there is exactly one file to read when asking "which Engine runs what?".
 //!
-//! Phase 1 statement: the registry starts **empty** until the engine adapters land, and filling
-//! it is this file's job. An empty registry is not a silent success: a Session request fails with
-//! `engine <id> is not registered`, which is exactly what should happen before an adapter exists.
+//! Phase 1 statement: the registry holds the ACP presets this phase ships (Claude Code, Codex
+//! CLI). Registration only builds configuration — no process is started until a Session is
+//! created — so a host without `npx` still boots and fails at session time with the engine's own
+//! diagnosis instead of refusing to start.
 
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use crate::adapters::engines::acp::preset;
+use crate::adapters::engines::llm::ModelProviderEngine;
+use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
 use crate::contracts::events::DomainEvent;
-use crate::contracts::ports::AgentEnginePort;
+use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
+use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 
-use super::Config;
+use super::{Config, LlmSettings};
 
 /// Assembled runtime: the router plus the ids it can reach.
 #[derive(Debug)]
@@ -64,7 +69,7 @@ impl Composition {
 
 /// Builds the runtime from configuration.
 pub fn build(config: &Config) -> Composition {
-    let registry = build_registry();
+    let registry = build_registry(config);
     let routing = config.routing().clone();
     let fallback = config.fallback().clone();
     let engine_ids = registry.ids();
@@ -82,11 +87,11 @@ pub fn build(config: &Config) -> Composition {
 
 /// Engines this phase can offer.
 ///
-/// Deliberately empty: the ACP and model-provider adapters are separate changes, and registering
-/// a placeholder engine here would make `health_check` lie about what the binary can do.
-fn build_registry() -> EngineRegistry {
+/// The model-provider engine is a separate change; when it lands it is registered here and
+/// nothing else in the runtime has to change, because the router resolves engines by id.
+fn build_registry(config: &Config) -> EngineRegistry {
     let mut registry = EngineRegistry::new();
-    for engine in registered_engines() {
+    for engine in registered_engines(config) {
         // A duplicate or malformed id can only come from this file, so failing loudly is correct.
         registry
             .register(engine)
@@ -96,6 +101,73 @@ fn build_registry() -> EngineRegistry {
 }
 
 /// Concrete Engines available in this phase.
-fn registered_engines() -> Vec<Arc<dyn AgentEnginePort>> {
-    Vec::new()
+///
+/// Every engine shares one permission handler: policy is a runtime-wide decision, not a per-engine
+/// one, so two engines cannot end up with different answers to the same tool-call question.
+///
+/// The model-provider engine is registered only when a provider was configured. Registering it
+/// unconditionally would make the chat Lane's default engine resolve to something that cannot
+/// answer a single prompt; leaving it out keeps the failure honest ("not registered" instead of
+/// "no credentials" for a user who never configured one).
+fn registered_engines(config: &Config) -> Vec<Arc<dyn AgentEnginePort>> {
+    let permission: Arc<dyn PermissionHandler> = Arc::new(DenyAllTools);
+    let mut engines: Vec<Arc<dyn AgentEnginePort>> = preset::PRESETS
+        .iter()
+        .filter_map(
+            |preset| match preset.engine(config.data_dir(), permission.clone()) {
+                Ok(engine) => Some(Arc::new(engine) as Arc<dyn AgentEnginePort>),
+                Err(error) => {
+                    // A preset that cannot even be described is a bug in this file, not a user error,
+                    // but one broken preset must not take the other engine down with it.
+                    tracing::error!(
+                        engine = preset.engine_id,
+                        error = %error,
+                        "acp preset rejected by configuration validation"
+                    );
+                    None
+                }
+            },
+        )
+        .collect();
+
+    if let Some(settings) = config.llm() {
+        let llm_config = llm_config_from(settings);
+        match ModelProviderEngine::new(llm_engine_id(llm_config.provider_kind()), llm_config, None)
+        {
+            Ok(engine) => engines.push(Arc::new(engine)),
+            Err(error) => {
+                tracing::error!(error = %error, "model-provider engine rejected by validation");
+            }
+        }
+    }
+
+    engines
+}
+
+/// Turns the parsed settings into the adapter's own configuration.
+///
+/// The mapping lives here and only here: `bootstrap/config.rs` never sees an adapter type, and the
+/// adapter never sees an environment variable.
+fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
+    let provider = if settings.provider == "openai-compatible" {
+        ProviderKind::OpenAiCompatible
+    } else {
+        ProviderKind::OpenAi
+    };
+    let mut config =
+        LlmEngineConfig::new(settings.model.clone(), settings.base_url.clone()).provider(provider);
+    if let Some(name) = &settings.api_key_env {
+        config = config.api_key_env(name.clone());
+    }
+    config
+}
+
+/// Engine id for a configured provider.
+///
+/// The id names the dialect, not the vendor: the routing table can only pick an engine it can
+/// address, and "compatible" endpoints are not OpenAI whatever they imitate. The mapping lives in
+/// `kernel::routing` so the routing default computed at configuration time and the id registered
+/// here cannot drift apart.
+fn llm_engine_id(provider: ProviderKind) -> &'static str {
+    crate::kernel::routing::llm_engine_id(provider.as_str())
 }

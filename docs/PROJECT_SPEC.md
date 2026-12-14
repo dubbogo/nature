@@ -4,11 +4,6 @@
 
 `nature` 是一个 Rust 原生的 Personal Agent Runtime，负责 Agent 执行过程中的调度、权限、安全、资源管理、审批、状态持久化和崩溃恢复。
 
-项目参考：
-
-- Kith Ep02：https://www.cnblogs.com/smilexmr/p/23950562
-- Kith Ep03：https://www.cnblogs.com/smilexmr/p/23954514
-
 `nature` 不只是模型 SDK，也不是某一个 Coding Agent 的包装器。具体 Agent 能力通过可插拔 Engine 提供，Runtime 管理执行生命周期和安全边界。
 
 核心能力：
@@ -36,7 +31,7 @@
 
 ### 2.1 逻辑架构
 
-```
+```text
                          User / Client
                                |
                       Chat Interface / API
@@ -139,7 +134,7 @@
 
 在 Session 创建时根据 Lane 选择 Engine：
 
-```
+```toml
 [engine.routing]
 chat = "llm"
 task = "acp"
@@ -151,12 +146,15 @@ task = "acp"
 - 已创建的 Session 不允许静默切换 Engine。
 - Engine 不可用时，是否允许 fallback 必须由显式配置决定。
 - fallback 必须产生可观察事件和日志。
+- 未显式配置 Chat Lane 引擎时，默认引擎取所配置供应商方言对应的 id（`llm:openai` 或
+  `llm:openai-compatible`）。显式配置的 id 不会被改写：错的显式配置必须可见地失败，而不是被
+  自动纠正。
 
 ### 2.3 EffortRouter
 
 `EffortRouter` 是本地规则路由器，根据任务类型、用户指令和运行策略选择推理档位：
 
-```
+```rust
 pub enum EffortTier {
     Low,
     Medium,
@@ -179,21 +177,24 @@ pub enum EffortTier {
 
 ### 3.1 Cargo Workspace
 
-```
+```text
 nature/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── rust-toolchain.toml
 ├── .gitignore
-├── .gitattributes       # 统一 LF；reference/ 标记为非文本以保持快照逐字节保真
+├── .gitattributes
 ├── AGENTS.md
 ├── ARCHITECTURE.md
 ├── IMPLEMENTATION_PLAN.md
 │
 ├── docs/
+│   ├── README.md
 │   ├── PROJECT_SPEC.md
+│   ├── PHASE0_REPORT.md
 │   ├── MATE_REUSE.md
-│   └── MIGRATION.md
+│   ├── MIGRATION.md
+│   └── rfcs/
 │
 ├── reference/
 │   └── mate/            # 外部实现只读快照，不参与编译
@@ -246,7 +247,7 @@ nature/
 │               └── composition_root.rs
 │
 ├── tools/
-│   └── archcheck/          # 架构门禁：Rust 二进制 nature-archcheck（见 §3.2）
+│   └── archcheck/          # Rust 二进制 nature-archcheck
 │
 ├── tests/
 │
@@ -255,6 +256,12 @@ nature/
 ```
 
 目录结构按阶段逐步实现。尚未进入的阶段不要求提前创建全部实现文件。
+根目录另有一批项目级元数据文件（`README.md` / `README.en.md`、`LICENSE`、`NOTICE`、
+`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`REVIEW.md`、`SECURITY.md`、`CHANGELOG.md`、
+`CLAUDE.md`），树中不逐一列出；`AGENTS.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`
+是入口三件套，固定放根目录。
+
+`.gitattributes` 负责统一 LF；`reference/` 应按只读快照处理，必要时标记为非文本，以保持快照逐字节保真。
 
 ### 3.2 架构依赖规则
 
@@ -268,45 +275,35 @@ nature/
 6. `bootstrap/composition_root.rs` 是唯一允许进行具体 Adapter 装配的地方。
 7. `main.rs` 只负责配置加载和启动，不承载业务逻辑。
 8. 禁止绕过 Permission Handler 直接调用高风险工具。
-9. 所有长时间运行的异步流程必须传播 `CancellationToken`。
+9. 长时间运行的异步流程必须支持协作式取消；从 Phase 1 起统一使用 `CancellationToken` 并传播取消信号。Phase 0 不要求实现该机制，也不得为了满足这一约束提前引入 `tokio-util`。
 
-Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查源码依赖边界
-（`cargo run --locked --quiet -p nature-archcheck`）。不能只依赖开发者自觉遵守。
+Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查源码依赖边界：
+
+```bash
+cargo run --locked --quiet -p nature-archcheck
+```
+
+不能只依赖开发者自觉遵守。
 
 门禁的判定口径必须与本节一致，不得弱化：
 
-- **按代码判定，不按 `use` 判定**：注释与字符串之外，凡是以 `crate::`、`nature_core::`
-  （`super` 链按**书写位置**的模块路径解析，内联 `mod name { … }` 块算作一个层级，模块名按
-  Unicode 标识符读取）出现的路径都算依赖。表达式里的
-  `crate::adapters::storage::SqliteRepo::new()` 与 `use crate::adapters::storage;` 等价。
-- **宏 token tree 不算当前位置的代码**：`macro_rules!` 定义体与 `name!( … )` 调用体里的 `mod`
-  只在展开处成立，不得按定义处解析；其中的 `super` / `self` 链因展开点未定而不作判定（这是已知覆盖
-  缺口，门禁不展开宏），但其中的 `crate::` / 自身 crate 名路径仍须判定，因为它们与展开位置无关。
-- **按文件判定装配点**：第 6 条限制落在文件粒度上，`bootstrap/` 中只有
-  `composition_root.rs` 可以引用 `adapters/`；`bootstrap/` 的其他文件只允许
-  `contracts`、`kernel`、`domain`、`runtime` 与自身。
-- **字面量不算依赖**：任何形式的字符串/字符字面量（含 `r##"…"##` 原始字符串）与嵌套块注释
-  里的文本都不参与判定，既不得漏报代码，也不得把文档示例当违规。
-- **按产品 crate 判定范围**：`crates/` 下每个声明了 `Cargo.toml` 的目录都是一个产品 crate，
-  门禁逐个扫描其 `src/` 并对各自的 manifest 跑依赖清单检查；不得把扫描路径硬编码成
-  `crates/nature-core`。新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate 目录必须
-  直接失败。`tools/` 下是工具 crate，不属于产品，不参与扫描。
-- **raw identifier 归一**：`crate::r#adapters` 与 `crate::adapters` 是同一依赖，
-  `use r#serde_json::json;` 与 `use serde_json::json;` 也是同一外部 crate。判定前必须先剥离
-  `r#` 前缀，否则这种合法写法会比普通写法更容易绕过门禁。
-- **crate 别名归一**：`use crate as k;`、`extern crate self as k;`、`use self as k;`、
-  `use super as k;` 以及分组形式 `use crate::{self as k}` 之后，`k::…` 与别名所指向路径是同一
-  依赖：指向 crate 根的别名按 crate 根解析（含 `k::*` 按所有已注册层展开），指向 `self` / `super`
-  的别名按**书写处**的模块路径解析。别名作用域按文件近似——同一文件（含其中各内联 `mod`）内
-  可见——只允许多报，不得漏报。出现在 `::` 之后的同名词是路径段而非别名根（`crate::k::adapters`
-  不因 `use crate as k;` 而变成 `crate::adapters`）。
-- **`self` 与根 glob**：`self::…` 按书写处的模块路径解析；`crate::*` / 自身 crate 名后的裸
-  `*`（含 `{*}` 分组形式）表示导入 crate 根全部条目，按所有已注册产品层展开。`self::*` /
-  `super::*` 先解析到当前 / 父模块：仍在该文件所属层内时只算该层，落到 crate 根时按所有
-  已注册层展开；crate 根下的内联 `mod` 属于根层，不会因其名字被当成同名产品层。宏 token
-  tree 内的 `self` / `super` 因展开点未定不作判定；`crate::*` 仍在宏内判定。
+- **按代码判定，不按 `use` 判定**：注释与字符串之外，凡是以 `crate::`、`nature_core::` 出现的路径都算依赖。`super` 链按书写位置的模块路径解析；内联 `mod name { ... }` 块算作一个层级，模块名按 Unicode 标识符读取。表达式里的 `crate::adapters::storage::SqliteRepo::new()` 与 `use crate::adapters::storage;` 等价。
+- **宏 token tree 不算当前位置的代码**：`macro_rules!` 定义体与 `name!(...)` 调用体里的 `mod` 只在展开处成立，不得按定义处解析；其中的 `super` / `self` 链因展开点未定而不作判定。这是已知覆盖缺口，门禁不展开宏。但其中的 `crate::` / 自身 crate 名路径仍须判定，因为它们与展开位置无关。
+- **按文件判定装配点**：第 6 条限制落在文件粒度上，`bootstrap/` 中只有 `composition_root.rs` 可以引用 `adapters/`；`bootstrap/` 的其他文件只允许 `contracts`、`kernel`、`domain`、`runtime` 与自身。
+- **字面量不算依赖**：任何形式的字符串/字符字面量（含 `r##"..."##` 原始字符串）与嵌套块注释里的文本都不参与判定，既不得漏报代码，也不得把文档示例当违规。
+- **按产品 crate 判定范围**：`crates/` 下每个声明了 `Cargo.toml` 的目录都是一个产品 crate，门禁逐个扫描其 `src/` 并对各自的 manifest 跑依赖清单检查；不得把扫描路径硬编码成 `crates/nature-core`。新增产品 crate 无需修改门禁即自动纳入，缺 `src/` 的 crate 目录必须直接失败。`tools/` 下是工具 crate，不属于产品，不参与扫描。
+- **raw identifier 归一**：`crate::r#adapters` 与 `crate::adapters` 是同一依赖；`use r#serde_json::json;` 与 `use serde_json::json;` 也是同一外部 crate。判定前必须先剥离 `r#` 前缀，否则这种合法写法会比普通写法更容易绕过门禁。
+- **crate 别名归一**：`use crate as k;`、`extern crate self as k;`、`use self as k;`、`use super as k;` 以及分组形式 `use crate::{self as k}` 之后，`k::...` 与别名所指向路径是同一依赖。指向 crate 根的别名按 crate 根解析（含 `k::*` 按所有已注册层展开）；指向 `self` / `super` 的别名按书写处的模块路径解析。别名作用域按文件近似——同一文件（含其中各内联 `mod`）内可见——只允许多报，不得漏报。出现在 `::` 之后的同名词是路径段而非别名根。
+- **`self` 与根 glob**：`self::...` 按书写处的模块路径解析；`crate::*` / 自身 crate 名后的裸 `*`（含 `{*}` 分组形式）表示导入 crate 根全部条目，按所有已注册产品层展开。`self::*` / `super::*` 先解析到当前 / 父模块：仍在该文件所属层内时只算该层，落到 crate 根时按所有已注册层展开；crate 根下的内联 `mod` 属于根层，不会因其名字被当成同名产品层。宏 token tree 内的 `self` / `super` 因展开点未定不作判定；`crate::*` 仍在宏内判定。
 
 以上各条都必须在 `tools/archcheck/tests/` 中有对应用例；改坏任一条时该用例必须失败。
+
+**Cancellation 约束的阶段边界：**
+
+- Phase 0 只建立基础异步运行环境和核心接口，不实现协作式取消机制。
+- Phase 1 引入 `tokio-util`，并在 ACP Engine、ModelProviderEngine 和 Session 生命周期中建立统一取消机制。
+- `nature-archcheck` 负责静态架构依赖边界与依赖白名单检查，不负责判断业务代码是否正确传播 `CancellationToken`。
+- Cancellation 的行为正确性由 Phase 1 及后续阶段的测试矩阵保证。
 
 ### 3.3 数据目录配置
 
@@ -314,7 +311,7 @@ Phase 0 使用 `tools/archcheck` 中的 Rust 二进制 `nature-archcheck` 检查
 
 运行数据统一通过 `data_dir` 配置：
 
-```
+```toml
 [storage]
 data_dir = "~/.nature/workspace"
 ```
@@ -342,9 +339,7 @@ data_dir = "~/.nature/workspace"
 
 `AgentEvent` 必须使用强类型枚举。禁止使用 `kind: String + payload: serde_json::Value` 作为核心事件契约。
 
-定义：
-
-```
+```rust
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum AgentEvent {
     TextDelta {
@@ -380,7 +375,7 @@ pub enum AgentEvent {
 
 ### 4.2 基础模型
 
-```
+```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Chat,
@@ -409,7 +404,7 @@ pub enum TaskStatus {
 
 ### 4.3 Session 与 Engine Ports
 
-```
+```rust
 #[async_trait]
 pub trait AgentSession: Send + Sync {
     fn session_id(&self) -> &str;
@@ -447,7 +442,7 @@ pub trait AgentEnginePort: Send + Sync {
 
 ### 4.4 Permission Contracts
 
-```
+```rust
 pub enum PermissionDecision {
     AllowOnce,
     Deny { reason: String },
@@ -462,12 +457,12 @@ pub enum PermissionLevel {
 
 `PermissionRequest` 至少包含：
 
-- session_id
-- task_id（Chat Lane 可以为空）
-- lane
-- normalized_tool_name
-- raw_input
-- workdir
+- `session_id`
+- `task_id`（Chat Lane 可以为空）
+- `lane`
+- `normalized_tool_name`
+- `raw_input`
+- `workdir`
 - 所属 MCP Server（如适用）
 
 权限判定必须使用归一化后的工具名称，不能使用未经验证的原始名称。
@@ -496,28 +491,24 @@ pub enum PermissionLevel {
 
 禁止出现下列具体基础设施类型：
 
-```
+```text
 sqlx::Pool          sqlx::SqlitePool    sqlx::Transaction
 sqlx::Row           sqlx::Error         rusqlite::Connection
 reqwest::*          rmcp::*             agent_client_protocol::*
 ```
 
-理由：Ports 是核心与基础设施之间唯一的边界。签名一旦出现具体驱动类型，换驱动（例如把
-`sqlx` 换回 `rusqlite`，或改为只在测试里用内存实现）就要动核心代码，§3.2 第 1 条也就形同虚设。
+理由：Ports 是核心与基础设施之间的边界。签名一旦出现具体驱动类型，换驱动（例如把 `sqlx` 换回 `rusqlite`，或改为只在测试里用内存实现）就要动核心代码，§3.2 第 1 条也就形同虚设。
 
 事务边界同样不得外泄：
 
 - Ports 不得返回或在参数中传入事务句柄。
-- 需要「同一事务」语义时，用端口方法自身的原子语义表达，例如
-  `acquire_batch` 必须在实现内部使用单个 `BEGIN IMMEDIATE` 完成，而不是把 `Transaction` 交给调用方。
-- 需要调用方组合多个写操作时，由 Adapter 提供一个语义明确的高层方法（如
-  `commit_transition`），而不是暴露底层句柄。
+- 需要「同一事务」语义时，用端口方法自身的原子语义表达，例如 `acquire_batch` 必须在实现内部使用单个 `BEGIN IMMEDIATE` 完成，而不是把 `Transaction` 交给调用方。
+- 需要调用方组合多个写操作时，由 Adapter 提供一个语义明确的高层方法（如 `commit_transition`），而不是暴露底层句柄。
 
-`tools/archcheck` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、
-`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径
-（`sqlx::query!`、`SqlitePool::connect` 这类内联路径与 `use sqlx::…` 同样对待）。
-`contracts/` 引用的外部 crate 还必须落在 §16 允许清单内的白名单里，`use` 与内联路径同时检查；
-注释、字符串与块注释里的同名词不算引用。
+`tools/archcheck` 必须对 `contracts/` 维护上述禁止清单（`sqlx`、`rusqlite`、`reqwest`、`rmcp`、`agent_client_protocol`），并检查 `contracts/` 不出现 sqlx 的宏或类型路径（`sqlx::query!`、`SqlitePool::connect` 这类内联路径与 `use sqlx::...` 同样对待）。
+
+`contracts/` 引用的外部 crate 还必须落在 §16 允许清单内的白名单里，`use` 与内联路径同时检查；注释、字符串与块注释里的同名词不算引用。
+
 Phase 0 落地 `contracts/ports.rs` 时即适用。
 
 ## 5. ACP Engine 安全要求
@@ -540,7 +531,7 @@ Phase 0 落地 `contracts/ports.rs` 时即适用。
 
 ACP 可能通过包装工具暴露 MCP 工具，例如：
 
-```
+```text
 call_mcp_tool
 ```
 
@@ -548,18 +539,18 @@ call_mcp_tool
 
 必须从 ACP 对应的结构化参数中解析：
 
-- ServerName
-- ToolName
+- `ServerName`
+- `ToolName`
 
 然后归一化：
 
-```
+```text
 mcp__<server>__<tool>
 ```
 
 ServerName 和 ToolName 分别通过以下规则校验：
 
-```
+```regex
 ^[a-zA-Z0-9._-]+$
 ```
 
@@ -571,6 +562,38 @@ ServerName 和 ToolName 分别通过以下规则校验：
 - 不允许回退到原始工具名继续执行。
 
 禁止通过字符串拼接或未经校验的原始参数绕过权限判断。
+
+### 5.2 Windows 子进程隔离
+
+Windows 环境下，ACP Adapter 必须隔离 Agent CLI 的用户配置和临时目录，至少处理：
+
+- `USERPROFILE`
+- `APPDATA`
+- `LOCALAPPDATA`
+- `TEMP`
+- `TMP`
+
+仅设置 `HOME` 不足以实现 Windows 用户配置隔离。
+
+启动子进程时：
+
+- 使用 `env_clear()`，只注入显式允许的环境变量。
+- 正确处理 npm/npx 在 Windows 下的 `.cmd` 启动入口。
+- 子进程退出或 Session 关闭时，必须回收完整子进程树。
+- 优先使用 Windows Job Object 或等价机制管理进程树。
+- `cancel()` 和 `close()` 不得被正在执行的 Prompt 无限期阻塞。
+
+关于 Job Object 的取舍：本 crate 声明 `#![forbid(unsafe_code)]`，而创建与绑定 Job Object 的
+Windows API 全部是 `unsafe`。Phase 1 因此采用 `taskkill /PID <pid> /T /F` 作为「等价机制」，它按
+父进程 id 遍历整棵树；若将来放宽 unsafe 约束，应改回 Job Object，`taskkill` 无法覆盖根进程先死的
+情形（树已被断开，孤儿进程不再可达）。
+
+### 5.3 ACP Permission 安全
+
+- `AllowOnce` 不得被降级或扩展为 `AllowAlways`。
+- 不得仅凭未经核对的 `tool_call_id` 缓存工具名并据此授权。
+- 每次工具执行前必须校验当前请求的结构化输入，并重新计算归一化工具名。
+- 工具名、参数和权限上下文不一致时必须拒绝执行。
 
 ## 6. MCP Server 与 Scoped Token
 
@@ -590,9 +613,7 @@ Phase 2 首先实现本地 MCP Server：
 
 每个 Task 签发独立 Bearer Token。
 
-服务端维护：
-
-```
+```rust
 struct ScopedToken {
     task_id: TaskId,
     allowed_scopes: HashSet<String>,
@@ -602,7 +623,7 @@ struct ScopedToken {
 
 运行时维护：
 
-```
+```text
 token -> ScopedToken
 ```
 
@@ -616,8 +637,11 @@ token -> ScopedToken
 6. Task Token 绑定唯一 `task_id` 和明确的 `allowed_scopes`。
 7. Token 必须有过期时间。
 8. Task 进入 `Completed`、`Failed`、`Cancelled` 或 `NeedsHumanCheck` 时立即吊销 Token。
-9. 任务取消、恢复失败或被人工接管时，也必须撤销 Token。
-10. 任务恢复后签发新 Token，不复用已撤销 Token。
+9. Task 进入 `WaitingApproval` 时立即吊销所有 Active Token，审批等待期间不得继续使用旧 Token。
+10. 任务取消、恢复失败或被人工接管时，也必须撤销 Token。
+11. 任务恢复后签发新 Token，不复用已撤销 Token。
+
+Token 的撤销状态必须持久化。服务端每次调用都必须检查持久化撤销状态，不能只依赖进程内缓存。
 
 ### 6.3 每次工具调用的服务端校验
 
@@ -625,11 +649,12 @@ MCP Server 必须在工具执行前校验：
 
 1. Bearer Token 是否存在。
 2. Token 是否过期。
-3. Token 绑定的 Task 是否与当前调用上下文一致。
-4. Task 是否仍允许执行。
-5. 当前工具是否属于 `allowed_scopes`。
-6. 当前工具的 `lane_scope` 是否与调用 Lane 匹配。
-7. Permission Handler 是否允许本次操作。
+3. Token 是否已撤销。
+4. Token 绑定的 Task 是否与当前调用上下文一致。
+5. Task 是否仍允许执行。
+6. 当前工具是否属于 `allowed_scopes`。
+7. 当前工具的 `lane_scope` 是否与调用 Lane 匹配。
+8. Permission Handler 是否允许本次操作。
 
 Token 归属和 `lane_scope` 必须双重匹配。不能仅凭客户端传入的 Task ID 或工具参数建立身份。
 
@@ -639,12 +664,12 @@ Token 认证失败时直接拒绝，不得降级为匿名访问。
 
 `InternalToolSpec` 是工具定义的单一事实源，至少包含：
 
-- name
-- description
-- lane_scope
-- permission_level
-- side_effect
-- required_scopes
+- `name`
+- `description`
+- `lane_scope`
+- `permission_level`
+- `side_effect`
+- `required_scopes`
 
 工具暴露阶段和实际执行阶段都必须进行权限检查，防止只在工具列表过滤时检查一次。
 
@@ -680,7 +705,18 @@ Token 认证失败时直接拒绝，不得降级为匿名访问。
 - 异常 Session 清理。
 - Cancellation 传播。
 
-同一个 ACP Session 不允许无约束地并发执行多个 Prompt。默认一个 Session 同一时刻只允许一个活动 Prompt。
+**同一个 AgentSession 在任何时刻最多允许一个活动 Prompt，这是硬性约束，不提供配置项放开。**
+
+行为规则：
+
+- 当 Session 已有活动 Prompt 时，新 Prompt 必须立即拒绝。
+- 返回明确的 `SessionBusy` 错误。
+- 不得在 Session 内部排队。
+- 不得隐式串行化 Prompt。
+- 调用方收到 `SessionBusy` 后可以自行决定是否重试。
+- 不同 AgentSession 之间允许并发执行 Prompt。
+
+该约束由 Session 层强制执行，不能只依赖 ChatSessionPool 的调用约定。
 
 ### 7.3 Task Lane
 
@@ -694,11 +730,11 @@ Token 认证失败时直接拒绝，不得降级为匿名访问。
 
 队列分为三个等级：
 
-| Queue     | 默认并发 | 用途           |
-| --------- | -------- | -------------- |
-| Fast      | 4        | 轻量任务       |
-| Workspace | 2        | 工作区读写任务 |
-| Heavy     | 1        | 重型任务       |
+| Queue | 默认并发 | 用途 |
+|---|---:|---|
+| Fast | 4 | 轻量任务 |
+| Workspace | 2 | 工作区读写任务 |
+| Heavy | 1 | 重型任务 |
 
 并发数必须可配置。
 
@@ -715,7 +751,7 @@ Token 认证失败时直接拒绝，不得降级为匿名访问。
 
 ### 8.1 状态定义
 
-```
+```text
 Created
    |
    v
@@ -725,8 +761,6 @@ Queued
 Running
    |
    +-------> WaitingApproval
-   |                |
-   |                +-------> Running
    |                |
    |                +-------> Queued
    |                |
@@ -742,48 +776,76 @@ Running
 
 NeedsHumanCheck
    |
-   +-------> Queued  (人工确认并完成重新规划/恢复校验)
+   +-------> Queued      (人工确认并完成重新规划/恢复校验)
    |
-   +-------> Cancelled (人工决定取消)
+   +-------> Cancelled   (人工决定取消)
 ```
+
+`WaitingApproval` 审批通过后只能回到 `Queued`，不能直接转为 `Running`。后续由 Scheduler 重新调度。
 
 ### 8.2 状态转换规则
 
-| 当前状态                               | 目标状态        | 条件                                 |
-| -------------------------------------- | --------------- | ------------------------------------ |
-| Created                                | Queued          | Task 入队                            |
-| Queued                                 | Running         | 调度器成功获取资源                   |
-| Running                                | WaitingApproval | 需要人工审批                         |
-| WaitingApproval                        | Running         | 审批通过、锁获取成功、工作区校验通过 |
-| WaitingApproval                        | Queued          | 审批通过，但锁等待超时               |
-| WaitingApproval                        | NeedsHumanCheck | 工作区漂移或恢复条件不满足           |
-| Running                                | Completed       | 执行成功                             |
-| Running                                | Failed          | 执行失败                             |
-| Created/Queued/Running/WaitingApproval | Cancelled       | 用户取消且取消流程完成               |
-| Running/WaitingApproval                | NeedsHumanCheck | 无法安全自动恢复或需要人工判断                     |
-| NeedsHumanCheck                        | Queued          | 人工决定恢复，且重新校验通过         |
-| NeedsHumanCheck                        | Cancelled       | 人工决定取消                         |
+| 当前状态 | 目标状态 | 条件 |
+|---|---|---|
+| Created | Queued | Task 入队 |
+| Queued | Running | Scheduler 成功获取全部资源锁并完成启动校验 |
+| Running | WaitingApproval | 需要人工审批 |
+| WaitingApproval | Queued | 审批通过，等待 Scheduler 重新调度 |
+| WaitingApproval | NeedsHumanCheck | 工作区漂移或恢复条件不满足 |
+| Running | Completed | 执行成功 |
+| Running | Failed | 执行失败 |
+| Created / Queued / Running / WaitingApproval | Cancelled | 用户取消且取消流程完成 |
+| Running / WaitingApproval | NeedsHumanCheck | 无法安全自动恢复或需要人工判断 |
+| NeedsHumanCheck | Queued | 人工决定恢复，且重新校验通过 |
+| NeedsHumanCheck | Cancelled | 人工决定取消 |
 
 所有非法状态转换必须由 `domain/task_fsm.rs` 拒绝。
 
-`NeedsHumanCheck` 表示运行时无法证明可以安全自动继续，属于**等待人工介入的挂起检查态**，不是 Task 终态。Scheduler 不得自动重新入队；只有人工作出显式决策，并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。人工也可以显式决定取消并转入 `Cancelled`。
+`NeedsHumanCheck` 表示运行时无法证明可以安全自动继续，属于等待人工介入的挂起检查态，不是 Task 终态。Scheduler 不得自动重新入队；只有人工作出显式决策，并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。人工也可以显式决定取消并转入 `Cancelled`。
 
 ### 8.3 终态、人工挂起态与资源清理
 
 以下状态为 Task 终态：
 
-- Completed
-- Failed
-- Cancelled
+- `Completed`
+- `Failed`
+- `Cancelled`
 
-`NeedsHumanCheck` 不是终态，而是停止自动执行并等待人工决策的挂起态。Task 进入该状态时：
+`NeedsHumanCheck` 不是终态，而是停止自动执行并等待人工决策的挂起态。
 
-- 立即撤销 Task Token。
+Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
+
+- 立即撤销所有 Active Task Token。
 - 释放所有资源锁。
 - 停止继续发起副作用操作。
-- 持久化挂起原因、相关 Operation/Approval 上下文及人工处理所需信息。
-- 等待人工明确决定重新规划/恢复或取消。
-- 人工决定恢复时，必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
+- 持久化状态、原因、相关 Operation/Approval 上下文及人工处理所需信息。
+- 等待审批或人工明确决定重新规划/恢复或取消。
+- 恢复时必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
+
+### 8.4 Task / Attempt / Session / Operation 的生命周期分离（Phase 3 起）
+
+用一个标识同时表示「用户想完成的工作」和「这一次执行」，会让重试、恢复、审计三件事互相污染：
+重试拿不到干净的起点，恢复分不清该续哪一次执行，审计也说不清某个副作用属于哪一轮。四个实体的
+生命周期因此必须分开：
+
+| 实体 | 表示 | 生命周期边界 |
+| --- | --- | --- |
+| Task | 用户希望完成的工作 | 创建到终态（`Completed` / `Failed` / `Cancelled`），可跨多次执行 |
+| Attempt | 某一次实际执行 | 一次调度尝试：从被选中执行到结束（成功、失败、取消、转挂起） |
+| Session | 一次 Agent 对话上下文 | 一次连接；Attempt 结束即关闭，不跨 Attempt 复用 |
+| Operation | 一次外部副作用 | 一次工具调用；属于某个 Attempt，是账本与对账的最小单位 |
+
+约束：
+
+- 一个 Task 可以有多次 Attempt；重试**新建** Attempt，不把失败的那次「重置」为进行中。
+- Attempt 必须记录：所属 Task、Session、触发原因（首次执行 / 重试 / 人工恢复）、开始与结束时间、
+  结束原因，以及终止时的 `task_events.seq` 位置，使恢复能定位到确定的重放起点。
+- Operation 与 Approval 都挂在 Attempt 上：判断「某次副作用是否已发生」不能跨 Attempt 借证据。
+- 进入 `NeedsHumanCheck` 后重新执行，属于新的 Attempt，而不是原 Attempt 的续跑。
+- Session 复用只允许发生在同一个 Attempt 内（Chat Lane 的会话池不受此约束，它没有 Task）。
+
+Phase 3 引入 `attempts` 表与 Attempt 生命周期；Phase 4 将审批、一次性票据与 Operations 账本
+对齐到 Attempt。在此之前，代码里**没有** Attempt 这一实体，状态机仍以 Task 为唯一主体。
 
 ## 9. ResourceLockManager
 
@@ -791,12 +853,12 @@ NeedsHumanCheck
 
 SQLite 表：
 
-```
+```sql
 CREATE TABLE resource_locks (
     resource_key TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    acquired_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
 );
 ```
 
@@ -807,6 +869,16 @@ CREATE TABLE resource_locks (
 - 主动释放。
 - `release_all(task_id)`。
 - 过期锁清理。
+
+默认参数：
+
+| 参数 | 默认值 |
+|---|---:|
+| Lock TTL | 120 秒 |
+| 续期间隔 | 40 秒 |
+| 锁等待超时 | 60 秒 |
+
+参数允许配置，但必须满足续期周期小于 TTL。
 
 ### 9.2 确定性排序
 
@@ -829,18 +901,11 @@ CREATE TABLE resource_locks (
 5. 对同一 Task 重复获取时，定义幂等语义。
 6. 对已有锁的续期或重新获取，必须验证锁所有权。
 
-SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、busy_timeout 和事务竞争。
+SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、`busy_timeout` 和事务竞争。
 
-锁表结构（过期锁靠同一事务内先删，而不是靠唯一索引表达「未过期」）：
+锁表索引：
 
 ```sql
-CREATE TABLE resource_locks (
-    resource_key TEXT PRIMARY KEY,
-    task_id      TEXT NOT NULL,
-    acquired_at  INTEGER NOT NULL,
-    expires_at   INTEGER NOT NULL
-);
-
 CREATE INDEX idx_resource_locks_task ON resource_locks(task_id);
 CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 ```
@@ -849,30 +914,32 @@ CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 
 ```rust
 // 写路径必须 IMMEDIATE：DEFERRED 会先以读者身份进入，检查后再升级写锁，
-// 并发下直接 SQLITE_BUSY 且 busy_timeout 无法等待。
+// 并发下可能直接 SQLITE_BUSY，busy_timeout 无法解决这种锁升级冲突。
 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-// 1. 清理过期锁（同一事务内，避免与检查之间产生窗口）。
+// 1. 清理过期锁。
 sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
     .bind(now)
     .execute(&mut *tx)
     .await?;
 
-// 2. 查出已存在的持有者（已持有键不算冲突）。
+// 2. 查询已存在的持有者。
 let rows = sqlx::query_as::<_, (String, String)>(
-    "SELECT resource_key, task_id FROM resource_locks WHERE resource_key IN (SELECT value FROM json_each(?))",
+    "SELECT resource_key, task_id
+     FROM resource_locks
+     WHERE resource_key IN (SELECT value FROM json_each(?))",
 )
 .bind(serde_json::to_string(&keys)?)
 .fetch_all(&mut *tx)
 .await?;
 
-// 3. 任一目标键被其他 task_id 占用 → 整体回滚，不留部分锁、也不刷新已有键租约。
+// 3. 任一目标键被其他 Task 占用，整体回滚。
 if rows.iter().any(|(_, owner)| owner != task_id) {
     tx.rollback().await?;
-    return Err(LockError::Conflict { /* 带上被占用的键 */ });
+    return Err(LockError::Conflict { /* 被占用的键 */ });
 }
 
-// 4. 全部可用：新增键归属当前 Task，已有键只刷新租约（幂等）。
+// 4. 全部可用：新增键归属当前 Task，已有键只刷新租约。
 for key in keys {
     sqlx::query(
         "INSERT INTO resource_locks (resource_key, task_id, acquired_at, expires_at)
@@ -893,9 +960,7 @@ tx.commit().await?;
 
 要点：
 
-- 第 4 步的 `ON CONFLICT ... WHERE resource_locks.task_id = excluded.task_id` 是关键：
-  所有权不匹配时不更新任何行，而第 3 步已经拦下了这种情况；即使判断有遗漏，
-  这里也不会静默抢走别人的锁。
+- `ON CONFLICT ... WHERE resource_locks.task_id = excluded.task_id` 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
 - 释放锁与续期必须带 `AND task_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
 - 不要在 `SELECT` 之后依赖 `busy_timeout` 兜住写锁升级；`IMMEDIATE` 才是正确做法。
 
@@ -911,19 +976,24 @@ tx.commit().await?;
 
 ### 10.1 AskHuman 流程
 
-触发 `AskHuman` 时：
+触发 `AskHuman` 时，必须通过一个原子状态转换完成审批挂起：
 
-1. 在一个数据库事务中：
+1. 在同一个 `BEGIN IMMEDIATE` 数据库事务中：
+   - 校验 Task 当前状态为 `Running`。
    - 更新 Task 为 `WaitingApproval`。
    - 插入 Approval 记录。
+   - 撤销该 Task 的所有 Active Scoped Token，并持久化撤销状态。
+   - 释放该 Task 的全部资源锁。
    - 插入对应 `task_events`。
    - 插入 Outbox 事件。
-2. 事务提交后执行 `release_all(task_id)`。
-3. 撤销或暂停当前 Task 的 MCP Token，防止审批等待期间继续调用工具。
+2. 提交事务。
+3. 事务提交后使相关进程内 Token 缓存失效。
 4. 唤醒 Scheduler。
 5. 通知用户等待审批。
 
-必须先确保 Task 状态和 Approval 记录持久化，再释放锁。释放锁失败必须产生可观测错误并进入恢复处理。
+Task 状态、Approval、Token 撤销、资源锁释放、Task Event 和 Outbox 必须处于同一事务，不能拆成多个独立提交。
+
+若事务失败，以上变更必须整体回滚。不得出现 Task 已进入 `WaitingApproval`，但旧 Token 仍有效或资源锁仍被占用的中间状态。
 
 ### 10.2 审批时的工作区快照
 
@@ -944,8 +1014,14 @@ tx.commit().await?;
 - 已跟踪文件的未提交修改。
 - 未跟踪文件。
 - 与本次操作相关的文件内容变化。
+- 显式声明的脚本、配置和直接依赖文件。
+- 符号链接及其目标。
 
-通过 Worktree 状态快照和相关文件摘要实现。快照范围必须明确，不能以 HEAD 相同推断工作区完全未变。
+快照范围必须定义为本次操作的显式输入依赖闭包。不得尝试静态推断任意脚本所有动态文件访问。
+
+动态依赖无法验证时必须进入人工确认，不得假定快照完整。
+
+快照必须限制文件数量、单文件大小和总字节数。超过限制时应明确失败或进入人工确认，不得静默截断。
 
 ### 10.3 Approved 后的恢复流程
 
@@ -955,12 +1031,18 @@ tx.commit().await?;
 2. 校验 Approval 属于该 Task，且尚未失效或处理。
 3. 校验 Worktree 当前 HEAD 与 `base_head` 一致。
 4. 校验审批时记录的相关工作区状态摘要未发生冲突。
-5. 重新竞争该 Task 所需的全部资源锁。
-6. 成功获取全部锁后，再次确认锁所有权。
-7. 原子更新 Task 状态为 `Running`，写入 `task_events` 和 Outbox。
-8. 恢复执行，并为该 Task 签发新的 Scoped MCP Token。
-9. **在即将发起原敏感工具调用之前**，再次校验 Task 仍为 `Running`、资源锁仍属于该 Task、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致；随后在单个数据库事务中签发并原子消费 30 秒一次性执行票据。
-10. 只有上述校验和票据消费成功后，才允许立即调用外部工具。票据不得在 Task 刚切回 `Running` 时提前签发或消费，也不得用于恢复流程中的其他准备步骤。
+5. 将 Task 从 `WaitingApproval` 转换为 `Queued`，持久化审批结果。
+6. 唤醒 Scheduler。
+7. Scheduler 重新调度 Task，并重新竞争该 Task 所需的全部资源锁。
+8. Scheduler 成功获取全部资源锁后，再次确认锁所有权。
+9. Scheduler 校验 Worktree 快照、权限、Approval 有效性和 Operation 参数。
+10. Scheduler 原子更新 Task 状态为 `Running`，写入 `task_events` 和 Outbox。
+11. 恢复执行，并为该 Task 签发新的 Scoped MCP Token。
+12. 在即将发起原敏感工具调用之前，再次校验 Task 仍为 `Running`、资源锁仍属于该 Task、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致。
+13. 在同一个数据库事务中签发并消费 30 秒一次性执行票据。
+14. 只有上述校验和票据消费成功后，才允许立即调用外部工具。
+
+Scheduler 是唯一允许将 `Queued` 转为 `Running` 的组件。Approval Handler 不得直接启动 Task，也不得绕过 Scheduler 获取锁或签发执行许可。
 
 失败动作必须遵守：
 
@@ -977,7 +1059,7 @@ tx.commit().await?;
 
 配置项：
 
-```
+```toml
 [task.approval]
 lock_wait_timeout_seconds = 60
 ```
@@ -994,7 +1076,7 @@ lock_wait_timeout_seconds = 60
 
 1. 不消费执行票据。
 2. 不执行原工具调用。
-3. Task 从 `WaitingApproval` 回退到 `Queued`。
+3. Task 保持或回退到 `Queued`。
 4. Approval 保留为已批准状态，记录授权上下文和有效性。
 5. Scheduler 后续重新调度时，必须重新校验 Worktree 快照、锁所有权和 Approval 有效性。
 6. 只有满足全部条件后才能签发新的短期执行票据。
@@ -1015,12 +1097,15 @@ lock_wait_timeout_seconds = 60
 
 票据绑定：
 
-```
+```text
 task_id
 approval_id
+operation_id
+session_id
 tool_name
 args_hash
 workdir
+snapshot_hash
 allow_network
 expires_at
 consumed_at
@@ -1028,15 +1113,16 @@ consumed_at
 
 要求：
 
-- 有效期 30 秒。
+- 有效期默认 30 秒。
 - 一次性使用。
 - `consumed_at IS NULL` 才可消费。
 - `expires_at > now` 才可消费。
-- 工具名、参数摘要和工作目录必须与实际调用一致。
+- 工具名、参数摘要、工作目录、Session 和快照摘要必须与实际调用一致。
 - 票据签发与消费必须原子化。
 - 票据应在敏感工具调用即将发生、所有前置校验完成后才签发并消费；不得在 Task 恢复为 `Running` 时提前启动 30 秒有效期。
 - 票据消费成功后应立即调用对应工具；若调用前仍需执行可能耗时的准备步骤，应将这些步骤前移到签发票据之前。
 - 票据必须绑定单次具体工具调用；调用失败或进程中断后不得复用已消费票据。
+- 票据消费与 Operation 从 `Pending` 转为 `Executing` 必须在同一个数据库事务内完成。
 
 `args_hash` 必须基于 Canonical JSON 的 SHA-256，不得直接对任意 JSON 序列化结果计算摘要。Canonical JSON 必须明确对象键排序、数值和字符串编码规则。
 
@@ -1058,9 +1144,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ```
 
 - 必须写 `default-features = false`：默认启用的 `any` 多数据库抽象对本项目无用。
-- 必须用 `sqlite-bundled`，**不要**用 `sqlite`。后者会连带开启 `sqlite-deserialize`、
-  `sqlite-unlock-notify` 与 `sqlite-load-extension`；而 0.9 起扩展加载是 `unsafe` API，
-  既扩大攻击面又引入不必要的编译产物体积。
+- 必须用 `sqlite-bundled`，不要用 `sqlite`。后者会连带开启 `sqlite-deserialize`、`sqlite-unlock-notify` 与 `sqlite-load-extension`；而 0.9 起扩展加载是 `unsafe` API，既扩大攻击面又引入不必要的编译产物体积。
 - `sqlite-bundled` 静态链接 SQLite，不依赖系统版本，避免宿主环境差异。
 
 连接配置必须在代码中显式设置，不得依赖默认值：
@@ -1078,10 +1162,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool, StorageError> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
-        // SQLx 默认不改 journal_mode（官方原因是避免无意切换 WAL），必须显式设置。
         .journal_mode(SqliteJournalMode::Wal)
-        // 账本依赖「提交即持久」。WAL 下 FULL 仍有组提交，不得为吞吐降级为 NORMAL：
-        // NORMAL 在掉电时可能丢失最后若干已提交事务，与 §11.2 的不变量冲突。
         .synchronous(SqliteSynchronous::Full)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
@@ -1097,24 +1178,16 @@ pub async fn open(path: &Path) -> Result<SqlitePool, StorageError> {
 
 事务规则：
 
-- **写事务必须 `pool.begin_with("BEGIN IMMEDIATE")`，禁止 `pool.begin()`。**
-  `Pool::begin()` 发出的是 `BEGIN`（DEFERRED）：事务以读者身份开始，首次写入时才申请写锁；
-  若期间其他连接提交过，SQLite 无法升级并立即返回 `SQLITE_BUSY`（busy_timeout 不会等待，
-  因为等待可能死锁）。§9.3 的「先查后写」正是这种模式。
+- **写事务必须 `pool.begin_with("BEGIN IMMEDIATE")`，禁止 `pool.begin()`。** `Pool::begin()` 发出的是 `BEGIN`（DEFERRED）：事务以读者身份开始，首次写入时才申请写锁；若期间其他连接提交过，SQLite 无法升级并立即返回 `SQLITE_BUSY`，`busy_timeout` 不会等待，因为等待可能死锁。
 - 只读查询可直接用 `&pool` 或 `&mut *conn` 执行，不需要事务。
-- SQLite 只有一个写者，提高 `max_connections` 不会提高写吞吐；写路径靠 `BEGIN IMMEDIATE`
-  串行化，连接数保持在 2～4 即可。
-- `sqlx::query*` 的 SQL 参数需要 `&'static str`（`SqlSafeStr`）。动态拼接必须显式
-  `AssertSqlSafe`，且仅限表名/列名等无法参数化的位置；业务值一律 `bind`。
-- 表结构必须通过 `migrations/` 下的编号迁移脚本管理，启动时执行
-  `sqlx::migrate!("./migrations").run(&pool)`。禁止在运行时用 `PRAGMA table_info` 探测后
-  就地加列（那是 mate 的历史做法，不可复刻）。
-- 使用 `sqlx::query!` 编译期校验时，CI 必须设置 `SQLX_OFFLINE=true` 并提交 `cargo sqlx prepare`
-  生成的 `.sqlx/` 目录，否则离线环境与 Phase 4 验收会因缺少数据库连接而失败。
+- SQLite 只有一个写者，提高 `max_connections` 不会提高写吞吐；写路径靠 `BEGIN IMMEDIATE` 串行化，连接数保持在 2～4 即可。
+- `sqlx::query*` 的 SQL 参数需要 `&'static str`（`SqlSafeStr`）。动态拼接必须显式 `AssertSqlSafe`，且仅限表名/列名等无法参数化的位置；业务值一律 `bind`。
+- 表结构必须通过 `migrations/` 下的编号迁移脚本管理，启动时执行 `sqlx::migrate!("./migrations").run(&pool)`。禁止在运行时用 `PRAGMA table_info` 探测后就地加列。
+- 使用 `sqlx::query!` 编译期校验时，CI 必须设置 `SQLX_OFFLINE=true` 并提交 `cargo sqlx prepare` 生成的 `.sqlx/` 目录，否则离线环境与 Phase 4 验收会因缺少数据库连接而失败。
 
 数据库至少包含：
 
-```
+```text
 sessions
 tasks
 task_events
@@ -1141,10 +1214,22 @@ BEGIN IMMEDIATE;
 COMMIT;
 ```
 
+要求：
+
+- Task 状态更新与事件记录不能分开提交。
+- Outbox 记录必须与对应状态变更处于同一事务。
+- 事务失败时三者全部回滚。
+- 不允许先更新 Task，再异步补写事件或 Outbox。
+- 状态迁移必须使用带前置状态的条件更新并校验影响行数，不得先 `SELECT` 校验再无条件 `UPDATE`。
+- `task_events.seq` 在单个 Task 内单调递增，由事务内 `MAX(seq)+1` 或专用计数列产生，并配合唯一索引 `(task_id, seq)` 防重。
+- `seq` 必须在写入事件的同一事务内取号：不得在事务外预取，也不得在事务内写入多个事件时复用同一个号。
+- 唯一索引冲突时必须回滚整个事务并重试，不得忽略冲突或改写既有事件。
+
+示例：
+
 ```rust
 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-// 乐观并发：状态迁移必须带上前置状态，影响行数不为 1 说明已被并发修改。
 let moved = sqlx::query(
     "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
 )
@@ -1158,37 +1243,45 @@ let moved = sqlx::query(
 
 if moved != 1 {
     tx.rollback().await?;
-    return Err(StorageError::ConcurrentStateChange { task_id: task_id.to_owned() });
+    return Err(StorageError::ConcurrentStateChange {
+        task_id: task_id.to_owned(),
+    });
 }
 
-sqlx::query("INSERT INTO task_events (task_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(task_id.as_str())
-    .bind(seq)
-    .bind(kind.as_str())
-    .bind(&payload_json)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+// 在同一事务内取号：单调递增 + 唯一索引 (task_id, seq) 防重。
+let seq: i64 = sqlx::query_scalar(
+    "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
+)
+.bind(task_id.as_str())
+.fetch_one(&mut *tx)
+.await?;
 
-sqlx::query("INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)")
-    .bind(event_id.as_str())
-    .bind(topic)
-    .bind(&event_json)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+// 在同一事务中写入 Task Event 和 Outbox。
+sqlx::query(
+    "INSERT INTO task_events (task_id, seq, kind, payload, created_at)
+     VALUES (?, ?, ?, ?, ?)",
+)
+.bind(task_id.as_str())
+.bind(seq)
+.bind(kind.as_str())
+.bind(&payload_json)
+.bind(now)
+.execute(&mut *tx)
+.await?;
+
+sqlx::query(
+    "INSERT INTO outbox (event_id, topic, payload, created_at)
+     VALUES (?, ?, ?, ?)",
+)
+.bind(event_id.as_str())
+.bind(topic)
+.bind(&event_json)
+.bind(now)
+.execute(&mut *tx)
+.await?;
 
 tx.commit().await?;
 ```
-
-要求：
-
-- Task 状态更新与事件记录不能分开提交。
-- Outbox 记录必须与对应状态变更处于同一事务。
-- 事务失败时三者全部回滚。
-- 不允许先更新 Task，再异步补写事件或 Outbox。
-- 状态迁移必须使用「带前置状态的条件更新 + 校验影响行数」，不得先 `SELECT` 校验再无条件 `UPDATE`。
-- `task_events.seq` 在单个 Task 内单调递增，由事务内 `MAX(seq)+1` 或专用计数列产生，并配合唯一索引 `(task_id, seq)` 防重。
 
 ### 11.3 Outbox 语义
 
@@ -1197,7 +1290,7 @@ Outbox 采用至少一次投递语义：
 - Outbox Publisher 负责发布未处理事件。
 - 发布成功后标记为已处理。
 - 崩溃后允许重复发布。
-- Consumer 必须根据 event_id 实现幂等。
+- Consumer 必须根据 `event_id` 实现幂等。
 - 不得宣称 Exactly Once。
 
 ### 11.4 Operations 副作用账本
@@ -1206,7 +1299,7 @@ Outbox 采用至少一次投递语义：
 
 建议字段：
 
-```
+```text
 operation_id
 task_id
 tool_name
@@ -1223,7 +1316,7 @@ updated_at
 
 状态：
 
-```
+```text
 Pending
 Executing
 Succeeded
@@ -1231,7 +1324,7 @@ Failed
 Unknown
 ```
 
-表结构（状态由数据库约束兜底，避免代码写错状态字符串）：
+表结构：
 
 ```sql
 CREATE TABLE operations (
@@ -1251,6 +1344,7 @@ CREATE TABLE operations (
 );
 
 CREATE INDEX idx_operations_task ON operations(task_id, status);
+
 CREATE UNIQUE INDEX idx_operations_idempotency
     ON operations(task_id, tool_name, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
@@ -1264,26 +1358,68 @@ CREATE UNIQUE INDEX idx_operations_idempotency
 
 **步骤 A：执行前准备**
 
-在数据库事务内：
+在单个数据库事务内完成：
 
-1. 校验 Task 状态。
+1. 校验 Task 状态为 `Running`。
 2. 校验资源锁仍属于当前 Task。
 3. 校验 Permission Decision。
-4. 校验必要的审批票据。
-5. 插入 `operations`，状态为 `Pending`。
-6. 将 Operation 状态更新为 `Executing`。
-7. 写入相应操作事件；需要对外发布时，在同一事务写入 Outbox。
-8. 提交事务。
+4. 校验 Approval 和一次性执行票据的绑定关系。
+5. 校验票据未过期、未消费，且工具名、参数摘要、工作目录、Session 和快照摘要均匹配。
+6. 插入 `operations`，状态为 `Pending`。
+7. 消费一次性执行票据，将其标记为已消费。
+8. 将 Operation 状态从 `Pending` 条件更新为 `Executing`。
+9. 写入 Operation 对应的 Task Event。
+10. 需要对外发布时，在同一事务写入 Outbox。
+11. 提交事务。
 
-`Pending` 到 `Executing` 的状态变化必须持久化后，才能调用外部工具。实现上用条件更新完成，
-不得先查后改：
+**票据消费、Operation 的 `Pending -> Executing`、相关事件和 Outbox 必须处于同一个 `BEGIN IMMEDIATE` 事务。** 任何一步失败，整个事务回滚；不得出现票据已消费但 Operation 尚未进入 `Executing`，或 Operation 已进入 `Executing` 但票据仍可重复消费的情况。
+
+实现骨架：
 
 ```rust
 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
+// 1. 在事务内校验并消费一次性执行票据。
+// UPDATE 必须带上未消费、未过期及绑定字段条件。
+let consumed = sqlx::query(
+    "UPDATE sandbox_tickets
+     SET consumed_at = ?
+     WHERE ticket_id = ?
+       AND consumed_at IS NULL
+       AND expires_at > ?
+       AND task_id = ?
+       AND approval_id = ?
+       AND operation_id = ?
+       AND session_id = ?
+       AND tool_name = ?
+       AND args_hash = ?
+       AND workdir = ?
+       AND snapshot_hash = ?",
+)
+.bind(now)
+.bind(ticket_id)
+.bind(now)
+.bind(task_id.as_str())
+.bind(approval_id.as_str())
+.bind(operation_id.as_str())
+.bind(session_id.as_str())
+.bind(tool_name)
+.bind(args_hash.as_str())
+.bind(workdir)
+.bind(snapshot_hash)
+.execute(&mut *tx)
+.await?
+.rows_affected();
+
+if consumed != 1 {
+    tx.rollback().await?;
+    return Err(OperationError::TicketInvalidOrConsumed);
+}
+
+// 2. 创建 Operation。
 sqlx::query(
-    "INSERT INTO operations (operation_id, task_id, tool_name, args_hash, idempotency_key,
-                             status, created_at, updated_at)
+    "INSERT INTO operations (operation_id, task_id, tool_name, args_hash,
+                             idempotency_key, status, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, 'Pending', ?, ?)",
 )
 .bind(operation_id.as_str())
@@ -1296,9 +1432,10 @@ sqlx::query(
 .execute(&mut *tx)
 .await?;
 
-// 只有本条语句提交成功，才允许发起外部调用。
+// 3. 原子认领 Operation。
 let claimed = sqlx::query(
-    "UPDATE operations SET status = 'Executing', started_at = ?, updated_at = ?
+    "UPDATE operations
+     SET status = 'Executing', started_at = ?, updated_at = ?
      WHERE operation_id = ? AND status = 'Pending'",
 )
 .bind(now)
@@ -1310,30 +1447,58 @@ let claimed = sqlx::query(
 
 if claimed != 1 {
     tx.rollback().await?;
-    return Err(OperationError::NotClaimable { operation_id: operation_id.to_owned() });
+    return Err(OperationError::NotClaimable {
+        operation_id: operation_id.to_owned(),
+    });
 }
 
-sqlx::query("INSERT INTO task_events (task_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)")
-    /* ... */ .execute(&mut *tx).await?;
+// 4. 在同一事务内生成 seq 并写入 Operation Event。
+// seq 必须在事务内按 task_id 取当前最大值加一（见 §11.2），配合唯一索引 (task_id, seq) 防重；
+// 同一事务内后续写入的事件必须重新取号，不得复用本值。
+let seq = sqlx::query_scalar::<_, i64>(
+    "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
+)
+.bind(task_id.as_str())
+.fetch_one(&mut *tx)
+.await?;
+
+sqlx::query(
+    "INSERT INTO task_events (task_id, seq, kind, payload, created_at)
+     VALUES (?, ?, ?, ?, ?)",
+)
+.bind(task_id.as_str())
+.bind(seq)
+.bind("OperationExecuting")
+.bind(&event_payload)
+.bind(now)
+.execute(&mut *tx)
+.await?;
+
+// 如需发布事件，在这里写入 Outbox。
 
 tx.commit().await?;
-// 到这里才允许调用外部工具。
+
+// 只有事务成功提交后，才允许调用外部工具。
 ```
 
 **步骤 B：执行外部工具**
 
-事务提交后，才允许调用实际工具。
+事务成功提交后，才允许调用实际工具。
+
+不得在事务提交前发起外部调用。Adapter 不得绕过 Operation Ledger 或票据消费流程直接执行高风险工具。
 
 **步骤 C：记录结果**
 
 工具返回后，在事务内：
 
-1. 更新 Operation 为 `Succeeded` 或 `Failed`。
+1. 更新 Operation 为 `Succeeded` 或 `Failed`；结果无法确认时记录为 `Unknown`（与 §17.5 第 9 条同一口径）。
 2. 写入 Operation 对应事件。
 3. 如需发布事件，在同一事务写入 Outbox。
 4. 提交事务。
 
 工具返回失败不必然意味着没有产生副作用。对于无法确定外部操作是否已生效的情况，必须记录为 `Unknown`，不能简单归类为 `Failed` 后自动重放。
+
+步骤 C 第 2 条写入的事件与步骤 A 一样需要在同一事务内重新生成 `seq`，不得复用步骤 A 中已用过的序号。
 
 ### 11.6 幂等性
 
@@ -1361,20 +1526,29 @@ tx.commit().await?;
 
 因此，禁止将 `Executing` 自动改回 `Pending`。
 
-`Executing → Unknown` 必须持久化，并记录恢复事件。
+`Executing -> Unknown` 必须持久化，并记录恢复事件。
+
+Pending 能够证明外部调用尚未派发，依赖以下实现不变量：
+
+- 外部调用只能发生在 `Pending -> Executing` 成功提交之后。
+- `Pending -> Executing` 和执行事件在同一事务内提交。
+- Adapter 不得绕过 Operation Ledger 直接调用外部工具。
+- 不得在事务提交之前启动外部调用。
+
+在满足以上不变量时，重启后仍为 `Pending` 才能证明外部工具尚未派发。若实现无法证明这些条件，必须进入 `NeedsHumanCheck`，不得自动重放。
 
 ### 12.2 Task 恢复规则
 
-| Task 情况                                   | 恢复策略        |
-| ------------------------------------------- | --------------- |
-| Running，且没有不确定副作用                 | Queued          |
+| Task 情况 | 恢复策略 |
+|---|---|
+| Running，且没有不确定副作用 | Queued |
 | Running，存在 Executing / Unknown Operation | NeedsHumanCheck |
-| Running，存在已成功副作用且后续状态不确定   | NeedsHumanCheck |
-| WaitingApproval                             | NeedsHumanCheck |
-| Completed                                   | 保持            |
-| Failed                                      | 保持            |
-| Cancelled                                   | 保持            |
-| NeedsHumanCheck                             | 保持            |
+| Running，存在已成功副作用且后续状态不确定 | NeedsHumanCheck |
+| WaitingApproval | NeedsHumanCheck |
+| Completed | 保持 |
+| Failed | 保持 |
+| Cancelled | 保持 |
+| NeedsHumanCheck | 保持 |
 
 只要 Task 存在 `Executing` Operation 在重启对账时被标记为 `Unknown`，所属 Task 必须进入 `NeedsHumanCheck`。
 
@@ -1404,7 +1578,7 @@ Phase 5 才实现，不阻塞 MVP。
 
 Memory 分类：
 
-```
+```text
 workspace/
   memory/
     core.md
@@ -1420,16 +1594,20 @@ workspace/
 - Memory 与程序源码、Task 账本物理隔离。
 - 程序版本回滚不影响用户记忆。
 - ContextManager 负责固定槽位预算、历史压缩、Artifact Offloading 和 Session Rotation。
+- 支持 DLP 检查、Forget 操作和归档。
+- Markdown 是 Memory 的 source of truth；SQLite FTS5 是派生检索索引，不是权威存储。
 
 参考 Token 预算：
 
-| Context Slot  | 参考预算    |
-| ------------- | ----------- |
-| Identity      | 500 tokens  |
-| Core Memory   | 1500 tokens |
+| Context Slot | 参考预算 |
+|---|---:|
+| Identity | 500 tokens |
+| Core Memory | 1500 tokens |
 | Dynamic Scope | 2000 tokens |
 
-Session Rotation 的轮数和字符数不能作为唯一阈值，最终应基于 Token 预算和模型上下文窗口决定。
+采用 4-slot Context Budget 管理上下文预算。Session Rotation 的轮数和字符数不能作为唯一阈值，最终应基于 Token 预算和模型上下文窗口决定。
+
+长内容应通过 Artifact Offloading 保存为外部 Artifact，并在 Context 中保留引用和摘要，避免将大段内容持续堆入 Prompt。
 
 ## 14. Sandbox 与 Worktree（Phase 5～6）
 
@@ -1465,46 +1643,37 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - Approval 恢复前校验 HEAD 和工作区变化。
 - Task 完成后保留必要 Artifact 和 Diff。
 - Worktree 清理不得删除用户源仓库中的未提交修改。
+- 禁止无条件执行 `git reset --hard`。
+- 清理操作必须限定在 Runtime 自己创建和管理的 Worktree 范围内。
 
 ## 15. 技术栈与依赖分阶段引入
 
 ### 15.1 基础技术栈
 
-| 用途           | 技术               |
-| -------------- | ------------------ |
-| Async Runtime  | Tokio              |
-| Cancellation   | tokio-util         |
-| Async Traits   | async-trait        |
-| Serialization  | Serde              |
-| Error          | thiserror + anyhow |
-| Logging        | tracing            |
-| ID             | UUID                |
-| Hash           | SHA-256             |
-| Test Isolation | tempfile           |
+| 用途 | 技术 | 引入阶段 |
+|---|---|---|
+| Async Runtime | Tokio | Phase 0 |
+| Cancellation | tokio-util | Phase 1 |
+| Async Traits | async-trait | Phase 0 |
+| Serialization | Serde / serde_json | Phase 0 |
+| Error | thiserror + anyhow | Phase 0 |
+| Logging | tracing | Phase 0 |
+| ID | UUID（确有需要时） | Phase 0 |
+| Hash | SHA-256 / sha2 | Phase 4 |
+| Test Isolation | tempfile | Phase 0（测试依赖） |
 
 ### 15.2 后续阶段依赖
 
-| 用途        | 技术                  | 引入阶段          |
-| ----------- | --------------------- | ----------------- |
-| ACP         | agent-client-protocol | Phase 1           |
-| MCP         | rmcp                  | Phase 2           |
-| HTTP Client | Reqwest               | Phase 1（需要时） |
-| Database    | sqlx 0.9 + SQLite     | Phase 4           |
-| HTTP Server | Axum                  | Phase 6           |
+| 用途 | 技术 | 引入阶段 |
+|---|---|---|
+| ACP | agent-client-protocol | Phase 1 |
+| MCP | rmcp | Phase 2 |
+| HTTP Client | Reqwest | Phase 1（需要时） |
+| 进程组信号 | rustix（仅 Unix；Windows 无进程组） | Phase 1（ACP 子进程树回收） |
+| Database | sqlx 0.9 + SQLite | Phase 4 |
+| HTTP Server | Axum | Phase 6 |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
-
-**阶段声明**：当前阶段只有一个事实来源——仓库根 `Cargo.toml` 的
-`[workspace.metadata.nature] phase`。`tools/archcheck` 读它选出该阶段的依赖允许清单表。
-
-- 缺少该键等同于 Phase 0：缺省只能让门禁更严，不会让后面的阶段提前放行。
-- 取值必须是本文件定义过的阶段之一（0～6），否则门禁直接 `exit 1`；非整数同样失败。
-- 允许清单按阶段累积：Phase N 的表包含所有 ≤ N 阶段引入的依赖，所以一次查表即可回答
-  「这个 crate 现在能不能用」。
-- 引入新依赖时，同一个 PR 内必须同时更新三处：根 `Cargo.toml` 的 `phase`、
-  `tools/archcheck` 的允许清单表、本节「引入阶段」列或 §16 的对应阶段交付物。
-- 阶段推进只能前进：把 `phase` 改回更早的值等于让已实现的能力失去依赖，门禁会拒绝，
-  因为回退不是「更严」而是与已交付代码矛盾。
 
 ### 15.3 SDK 使用规则
 
@@ -1513,13 +1682,13 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - 依赖版本写入 Cargo.toml 和 Cargo.lock。
 - 对尚未确认的 API，先做最小 Spike，再进入正式 Adapter 实现。
 - 不得根据文档印象猜测 SDK API。
+- 不得为了提前占位而引入尚未使用的依赖。
 
 ## 16. 分阶段交付计划
 
 必须严格按阶段实施。当前阶段测试和架构检查未通过，不得进入下一阶段。
 
-当前处于哪个阶段由根 `Cargo.toml` 的 `[workspace.metadata.nature] phase` 声明，依赖允许清单
-按该值选择（见 §15.2「阶段声明」）。
+本节描述阶段目标、交付内容和验收边界，不维护具体 PR 编号、PR 状态或 Review 记录。这些实施跟踪信息由 `IMPLEMENTATION_PLAN.md` 维护。
 
 ### Phase 0：项目骨架与核心契约
 
@@ -1529,46 +1698,52 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - `ARCHITECTURE.md`。
 - `IMPLEMENTATION_PLAN.md`。
 - `AGENTS.md`。
-- `docs/PROJECT_SPEC.md`（保持在本文件所在位置，不挪动）。
+- `docs/PROJECT_SPEC.md`。
 - Contracts 类型和 Traits。
 - 强类型 `AgentEvent`。
 - `TaskStatus` 和 `task_fsm.rs`。
 - `EffortRouter`。
-- `tools/archcheck`（`nature-archcheck` 二进制）：对 `crates/` 下每个产品 crate 逐个检查——
-  全量代码路径扫描下的分层依赖方向（含内联路径、raw identifier 与 `super` 链）、
-  `bootstrap/` 装配点文件级限制、`contracts/` 纯度、存储驱动位置、
-  Phase 0 依赖范围与 workspace `exclude` 检查，附录制语料与负控测试。
+- `tools/archcheck`（`nature-archcheck` 二进制）：对 `crates/` 下每个产品 crate 逐个检查：
+  - 全量代码路径扫描下的分层依赖方向（含内联路径、raw identifier 与 `super` 链）。
+  - `bootstrap/` 装配点文件级限制。
+  - `contracts/` 纯度。
+  - 存储驱动位置。
+  - Phase 0 依赖范围与 workspace `exclude` 检查。
+  - 录制语料与负控测试。
 - 基础单元测试。
 
-Phase 0 允许的直接依赖：
+Phase 0 允许的产品 crate 直接依赖：
 
 - `tokio`
-- `tokio-util`
 - `async-trait`
 - `serde`
 - `serde_json`
 - `thiserror`
 - `anyhow`
 - `tracing`
-- `uuid`：**仅当 Phase 0 的领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入**。如果 Phase 0 使用字符串 ID 或尚不需要生成 ID，则不得为了预先占位而引入。
+- `uuid`：仅当 Phase 0 的领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入。如果 Phase 0 使用字符串 ID 或尚不需要生成 ID，则不得为了预先占位而引入。
 
 测试依赖：
 
 - `tempfile`
 
-Phase 0 **不得引入 `sha2`**。Canonical JSON 摘要及其 SHA-256 计算属于 Phase 4 的审批票据/副作用安全实现；届时再引入 `sha2`，并与 Canonical JSON 规范及测试一起实现。
+**Phase 0 不得引入 `tokio-util`，也不实现 `CancellationToken` 机制。** Phase 0 尚无需要支持统一协作式取消的长时间运行 Agent 执行流程；相关能力在 Phase 1 随 Engine 实现一并引入。
+
+Phase 0 不得引入 `sha2`。Canonical JSON 摘要及其 SHA-256 计算属于 Phase 4 的审批票据/副作用安全实现；届时再引入 `sha2`，并与 Canonical JSON 规范及测试一起实现。
 
 除上述明确列出的依赖外，只有在 Phase 0 的实际代码确实需要时才增加其他依赖，并必须在交付报告中说明原因。不得提前引入 Phase 1～6 才使用的 Crate，也不得为了“基础技术栈完整”而提前添加尚未使用的依赖。
 
-上述清单管辖 `crates/` 下的产品 crate。`tools/` 下的工具 crate（当前为 `tools/archcheck`）不参与产品运行，其依赖只服务构建与门禁，不受清单限制；但依赖名称、锁定版本、用途与许可证必须在 PR 中列明，且不得被 `crates/` 引用。
+上述清单管辖 `crates/` 下的产品 crate。`tools/` 下的工具 crate（当前为 `tools/archcheck`）不参与产品运行，其依赖只服务构建与门禁，不受产品依赖清单限制；但依赖名称、锁定版本、用途与许可证必须在 PR 中列明，且不得被 `crates/` 引用。
 
 Phase 0 禁止引入：
 
+- `tokio-util`
 - `agent-client-protocol`
 - `rmcp`
 - `sqlx`
 - `axum`
 - `reqwest`
+- `sha2`
 
 不实现：
 
@@ -1578,8 +1753,9 @@ Phase 0 禁止引入：
 - Scheduler。
 - ResourceLockManager。
 - ApprovalGate。
+- 统一 CancellationToken 机制。
 
-### Phase 1：双引擎
+### Phase 1：双引擎与取消传播
 
 交付：
 
@@ -1592,8 +1768,10 @@ Phase 0 禁止引入：
 - ACP Tool Name 归一化。
 - Engine Event 转换。
 - Effort 不支持时的降级行为。
+- 统一 CancellationToken 机制。
+- ACP 子进程、ModelProvider 请求、Tool Loop 和 Session 生命周期的 Cancellation 传播。
 
-引入 ACP SDK；仅在 ModelProviderEngine 实际需要时引入 Reqwest。
+引入 `tokio-util` 和 ACP SDK；仅在 ModelProviderEngine 实际需要时引入 Reqwest。
 
 ### Phase 2：MCP 与权限
 
@@ -1606,6 +1784,7 @@ Phase 0 禁止引入：
 - Lane Scope 校验。
 - Permission Interceptor。
 - AutoAllow / HardDeny / AskHuman。
+- Token 撤销与持久化状态检查接口。
 
 引入 RMCP SDK。
 
@@ -1619,7 +1798,8 @@ Phase 0 禁止引入：
 - Fast / Workspace / Heavy 队列。
 - FIFO + 冲突感知调度。
 - Cancellation 传播。
-- Session 并发约束。
+- 同 Session 并发 Prompt 拒绝机制。
+- SessionBusy 错误及其测试。
 
 ### Phase 4：持久化与安全恢复
 
@@ -1648,9 +1828,12 @@ Phase 0 禁止引入：
 交付：
 
 - ContextManager。
+- 4-slot Context Budget。
 - Session Rotation。
+- Artifact Offloading。
 - Markdown Memory。
 - Git 审计。
+- DLP / Forget / Archive。
 - SQLite FTS5。
 - Git Worktree Adapter。
 
@@ -1675,6 +1858,8 @@ Phase 0 禁止引入：
 - 强类型 AgentEvent 编译和序列化测试。
 - 架构依赖检查。
 - Phase 0 依赖范围检查。
+- Phase 0 不引入 `tokio-util` 的依赖检查。
+- Phase 0 不引入 `sha2` 的依赖检查。
 
 ### 17.2 Phase 1～2
 
@@ -1684,18 +1869,27 @@ Phase 0 禁止引入：
 - ACP Tool Name 归一化测试。
 - 非法 ServerName / ToolName HardDeny 测试。
 - ModelProvider Tool Loop 测试。
+- SSE 跨 Chunk UTF-8 解码测试。
+- Cancellation 从上层传播到网络请求、流式响应和工具执行的测试。
+- 失败 Turn 不污染会话历史的测试。
+- `finish_reason=length` / `content_filter` 不得误判为正常完成。
 - 不支持 reasoning_effort 的模型降级测试。
 - MCP Token 过期测试。
+- MCP Token 撤销后调用必须拒绝。
 - Task A Token 调用 Task B 工具必须拒绝。
 - Chat Token 调用 Task 专属工具必须拒绝。
-- Task 进入终止执行状态后 Token 立即撤销。
+- Task 进入 `WaitingApproval` 或挂起/终止执行状态后 Token 立即撤销。
 - 工具暴露和执行阶段双重权限测试。
 
 ### 17.3 Phase 3
 
 - Chat Lane 写操作拒绝测试。
 - Chat 到 Task 派单测试。
-- 同一 Session 并发 Prompt 限制测试。
+- 同一 Session 首个 Prompt 正常执行测试。
+- 同一 Session 活动 Prompt 期间再次调用必须立即返回 `SessionBusy`。
+- `SessionBusy` 请求不得进入内部队列。
+- 前一个 Prompt 结束后，新的 Prompt 可以正常执行。
+- 不同 Session 之间允许并发 Prompt。
 - Cancellation 传播测试。
 - 三类队列并发上限测试。
 - 冲突任务跳过测试。
@@ -1708,17 +1902,26 @@ Phase 0 禁止引入：
 - 原子批量锁：冲突时不得留下部分锁。
 - 锁续期失败后停止新副作用操作。
 - 锁 TTL 过期清理。
-- Approval 进入 WaitingApproval 后释放锁。
-- 批准后重新获取锁成功。
-- 批准后锁竞争超时回退 Queued。
+- Approval 进入 `WaitingApproval` 后，在同一事务中撤销 Token 并释放锁。
+- 审批事务失败时 Task、Approval、Token、资源锁、Event 和 Outbox 整体回滚。
+- 批准后 Task 先进入 `Queued`，不得由 Approval Handler 直接转为 `Running`。
+- Scheduler 重新获取锁成功后才能进入 `Running`。
+- 批准后锁竞争超时保持/回退 `Queued`。
 - 锁等待期间 Cancellation。
-- 锁等待期间 Task 已 Cancelled 或 Failed 时终止恢复。
-- HEAD 漂移进入 NeedsHumanCheck。
-- 未提交修改或未跟踪文件变化进入 NeedsHumanCheck。
+- 锁等待期间 Task 已 `Cancelled` 或 `Failed` 时终止恢复。
+- HEAD 漂移进入 `NeedsHumanCheck`。
+- 未提交修改或未跟踪文件变化进入 `NeedsHumanCheck`。
+- 快照文件数、单文件大小和总字节数限制测试。
+- 动态依赖无法验证时不得自动通过审批恢复。
 - 30 秒票据过期测试。
 - 票据一次性消费测试。
-- args_hash 不匹配拒绝测试。
-- workdir 不匹配拒绝测试。
+- 票据重复消费必须拒绝。
+- 票据与 Operation 状态转换原子性测试。
+- 票据消费成功但 Operation 更新失败时事务整体回滚。
+- Operation 状态转换成功但票据消费失败时事务整体回滚。
+- `args_hash` 不匹配拒绝测试。
+- `workdir` 不匹配拒绝测试。
+- Session / Task / Approval / Snapshot 绑定不匹配拒绝测试。
 - Operation 幂等测试。
 - Outbox 重复发布与 Consumer 幂等测试。
 - Executing Operation 崩溃后标记 Unknown。
@@ -1738,10 +1941,11 @@ Phase 0 禁止引入：
 2. Task 状态事务提交后、Outbox 发布前。
 3. Operation 从 Pending 更新为 Executing 后、调用外部工具前。
 4. 外部工具执行成功后、Operation 结果落库前。
-5. Approval 批准后、重新获取资源锁前。
-6. 获取资源锁后、票据消费前。
-7. 票据消费后、外部工具执行前。
-8. 外部工具返回后、Succeeded 落库前。
+5. Approval 批准后、Scheduler 重新调度前。
+6. Scheduler 获取资源锁后、签发执行票据前。
+7. 票据消费和 Operation 状态转换事务提交前。
+8. 票据消费和 Operation 状态转换事务提交后、外部工具执行前。
+9. 外部工具返回后、结果状态（`Succeeded` / `Failed` / `Unknown`）落库前。
 
 验收原则：
 
@@ -1749,17 +1953,23 @@ Phase 0 禁止引入：
 - 不因 Outbox 重试产生不可控重复副作用。
 - 不确定的外部操作不得自动重放。
 - 资源锁最终能够清理。
-- Token 不会在 Task 终止执行后继续有效。
+- Token 不会在 Task 进入挂起或终止执行状态后继续有效。
+- 一次性执行票据不能重复消费。
+- 票据消费与 Operation 执行状态不能出现事务不一致。
 - 无法证明安全恢复时进入 NeedsHumanCheck。
 
 ## 18. Phase 0 执行任务
 
 当前只执行 Phase 0，不得提前实现 Phase 1～6。
 
+本文件（`docs/PROJECT_SPEC.md`）是贯穿 Phase 0～6 的总规格，本节只是**当前执行阶段（Phase 0）的任务约束**，
+不改变其他章节定义的长期要求。Phase 0 完成后本节的任务约束不再适用，后续阶段按 §16 的交付物与 §17 的
+验收标准推进；规格本身不随阶段推进而作废。
+
 ### 18.1 执行前检查
 
 1. 检查当前工作目录及仓库状态，确认目标项目根目录。
-2. 若当前工作目录已经是目标项目根目录（例如其中已有 `.git`，或它是用户指定的空项目目录），**直接在当前目录初始化 Cargo Workspace**；不得再创建一层 `nature/` 子目录，避免形成 `nature/nature/` 等多余嵌套。
+2. 若当前工作目录已经是目标项目根目录（例如其中已有 `.git`，或它是用户指定的空项目目录），直接在当前目录初始化 Cargo Workspace；不得再创建一层 `nature/` 子目录，避免形成 `nature/nature/` 等多余嵌套。
 3. 只有当用户明确指定的父目录确实用于容纳项目子目录，且当前目录并非项目根目录时，才在该父目录下创建 `nature/`。
 4. 检查是否存在已有用户文件和未提交修改。
 5. 不得覆盖已有用户文件。
@@ -1781,12 +1991,12 @@ Phase 0 禁止引入：
 11. 实现 `tools/archcheck`：Rust 架构门禁二进制 + 录制语料，替代早期脚本实现。
 12. 创建 `workspace/.gitkeep`，并正确配置 `.gitignore`。
 13. 测试不得访问用户默认数据目录。
-14. 严格遵守 Phase 0 依赖范围；`uuid` 仅在本阶段实际需要时引入，禁止引入 `sha2`。
+14. 严格遵守 Phase 0 依赖范围；`uuid` 仅在本阶段实际需要时引入，禁止引入 `tokio-util` 和 `sha2`。
 15. 确认 `rust-toolchain.toml` 位于项目根目录，固定 Rust Stable 版本并包含 `clippy`、`rustfmt` 组件。
 
 ### 18.3 验收命令
 
-```
+```bash
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
@@ -1818,9 +2028,13 @@ cargo run --locked --quiet -p nature-archcheck
 - 不要提前实现 Scheduler。
 - 不要提前实现 ResourceLockManager。
 - 不要提前实现 ApprovalGate。
+- 不要提前实现统一 CancellationToken 机制。
 - 不要提前引入 Phase 1～6 的重型 SDK。
 - 不要为了通过测试而删除或弱化架构约束。
 - 不要伪造测试通过结果。
 - 不要擅自修改本规格中定义的核心状态和安全不变量。
+- 不得放宽同 Session 并发 Prompt 的 `SessionBusy` 拒绝策略。
+- 不得绕过 Scheduler 直接将 `Queued` 转为 `Running`。
+- 不得拆分票据消费与 Operation `Pending -> Executing` 的数据库事务。
 
 Phase 0 完成并通过 Review 后，等待下一阶段指令。

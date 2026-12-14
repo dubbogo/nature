@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::contracts::models::EngineKind;
-use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::kernel::routing::{EngineRouting, FallbackPolicy, llm_engine_id};
 
 /// Environment variable that explicitly sets the data directory.
 pub const ENV_DATA_DIR: &str = "NATURE_DATA_DIR";
@@ -32,12 +32,42 @@ pub const ENV_ENGINE_FALLBACK_CHAT: &str = "NATURE_ENGINE_FALLBACK_CHAT";
 /// Environment variable selecting the Task Lane fallback Engine; empty disables it.
 pub const ENV_ENGINE_FALLBACK_TASK: &str = "NATURE_ENGINE_FALLBACK_TASK";
 
+/// Environment variable holding the model-provider endpoint; unset means "no LLM Engine".
+pub const ENV_LLM_BASE_URL: &str = "NATURE_LLM_BASE_URL";
+
+/// Environment variable holding the model name for the provider endpoint.
+pub const ENV_LLM_MODEL: &str = "NATURE_LLM_MODEL";
+
+/// Environment variable holding the **name** of the variable that carries the API key.
+pub const ENV_LLM_API_KEY_ENV: &str = "NATURE_LLM_API_KEY_ENV";
+
+/// Environment variable selecting the provider dialect (`openai` or `openai-compatible`).
+pub const ENV_LLM_PROVIDER: &str = "NATURE_LLM_PROVIDER";
+
 /// Runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     data_dir: PathBuf,
     routing: EngineRouting,
     fallback: FallbackPolicy,
+    llm: Option<LlmSettings>,
+}
+
+/// Model-provider settings, as plain values.
+///
+/// Deliberately **not** the adapter's own configuration type: `bootstrap/config.rs` may not name
+/// an adapter (spec §3.2 item 6), so it parses and validates the environment here and leaves
+/// turning these values into an engine to `composition_root.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmSettings {
+    /// Endpoint root, for example `https://api.openai.com/v1`.
+    pub base_url: String,
+    /// Model name.
+    pub model: String,
+    /// Name of the variable holding the API key, never the key itself.
+    pub api_key_env: Option<String>,
+    /// Provider dialect: `openai` or `openai-compatible`.
+    pub provider: String,
 }
 
 impl Config {
@@ -47,7 +77,38 @@ impl Config {
             data_dir: data_dir.into(),
             routing: EngineRouting::default(),
             fallback: FallbackPolicy::default(),
+            llm: None,
         }
+    }
+
+    /// Configures the model-provider engine.
+    ///
+    /// A provider endpoint is opt-in: without it the runtime has no LLM Engine registered, which
+    /// is honest for a build that was never given a model to call.
+    pub fn with_llm(mut self, llm: LlmSettings) -> Self {
+        self.llm = Some(llm);
+        self.apply_llm_chat_default(false);
+        self
+    }
+
+    /// Points a Chat Lane that was left at its default at the engine the provider registers.
+    ///
+    /// A provider is registered under its dialect id (`llm:openai-compatible` for a compatible
+    /// endpoint), so the built-in default `llm:openai` would name an engine that does not exist and
+    /// every Chat turn would fail with "not found". Only a Lane still holding the default is
+    /// touched: an id the operator configured is never rewritten, because a wrong explicit id has
+    /// to fail visibly instead of being quietly corrected.
+    fn apply_llm_chat_default(&mut self, chat_configured: bool) {
+        if chat_configured || self.routing.chat() != EngineRouting::default().chat() {
+            return;
+        }
+        let Some(settings) = &self.llm else {
+            return;
+        };
+        self.routing = EngineRouting::new(
+            llm_engine_id(&settings.provider),
+            self.routing.task().to_string(),
+        );
     }
 
     /// Replaces the engine routing and fallback policy.
@@ -78,10 +139,31 @@ impl Config {
             fallback_chat.as_deref(),
             fallback_task.as_deref(),
         )?;
+        let base_url = std::env::var(ENV_LLM_BASE_URL).ok();
+        let model = std::env::var(ENV_LLM_MODEL).ok();
+        let api_key_env = std::env::var(ENV_LLM_API_KEY_ENV).ok();
+        let provider = std::env::var(ENV_LLM_PROVIDER).ok();
+        let llm = llm_engine_from_values(
+            base_url.as_deref(),
+            model.as_deref(),
+            api_key_env.as_deref(),
+            provider.as_deref(),
+        )?;
+        // A configured provider is registered under its own dialect id, so the Chat Lane default
+        // has to follow it (see `apply_llm_chat_default`). An explicitly configured id is only
+        // respected, never rewritten.
+        let routing = match (&llm, chat.is_none()) {
+            (Some(settings), true) => EngineRouting::new(
+                llm_engine_id(&settings.provider),
+                routing.task().to_string(),
+            ),
+            _ => routing,
+        };
         Ok(Self {
             data_dir,
             routing,
             fallback,
+            llm,
         })
     }
 
@@ -103,6 +185,11 @@ impl Config {
     /// Substitute Engine per Lane, when one is configured.
     pub fn fallback(&self) -> &FallbackPolicy {
         &self.fallback
+    }
+
+    /// Model-provider configuration, when one was given.
+    pub fn llm(&self) -> Option<&LlmSettings> {
+        self.llm.as_ref()
     }
 }
 
@@ -131,6 +218,56 @@ pub fn engine_config_from_values(
         parse_engine_id(ENV_ENGINE_FALLBACK_TASK, fallback_task)?,
     );
     Ok((routing, fallback))
+}
+
+/// [`Config::from_env`]'s model-provider section with the environment injected.
+///
+/// Both the endpoint and the model must be present: an endpoint without a model (or the reverse)
+/// is a half-configured provider that could only fail later, so it is rejected here instead of
+/// registering an engine that cannot serve a single turn.
+pub fn llm_engine_from_values(
+    base_url: Option<&str>,
+    model: Option<&str>,
+    api_key_env: Option<&str>,
+    provider: Option<&str>,
+) -> Result<Option<LlmSettings>, ConfigError> {
+    let base_url = base_url.map(str::trim).filter(|value| !value.is_empty());
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
+
+    let configured = match (base_url, model) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => {
+            return Err(ConfigError::IncompleteLlmConfig {
+                missing: ENV_LLM_MODEL,
+            });
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::IncompleteLlmConfig {
+                missing: ENV_LLM_BASE_URL,
+            });
+        }
+        (Some(base_url), Some(model)) => (base_url, model),
+    };
+
+    let provider = match provider.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("openai") => "openai",
+        Some("openai-compatible") => "openai-compatible",
+        Some(other) => {
+            return Err(ConfigError::InvalidLlmProvider {
+                value: other.to_string(),
+            });
+        }
+    };
+
+    Ok(Some(LlmSettings {
+        base_url: configured.0.to_string(),
+        model: configured.1.to_string(),
+        api_key_env: api_key_env
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        provider: provider.to_string(),
+    }))
 }
 
 /// Validates one optional engine id.
@@ -221,6 +358,18 @@ pub enum ConfigError {
         /// Name of the environment variable that was rejected.
         env: &'static str,
         /// The rejected value, for the operator to recognise.
+        value: String,
+    },
+    /// The model-provider endpoint and model were not given together.
+    #[error("model-provider configuration is incomplete: {missing} is not set")]
+    IncompleteLlmConfig {
+        /// The environment variable that is missing.
+        missing: &'static str,
+    },
+    /// `NATURE_LLM_PROVIDER` holds an unknown dialect.
+    #[error("NATURE_LLM_PROVIDER must be `openai` or `openai-compatible`, found {value}")]
+    InvalidLlmProvider {
+        /// The rejected value.
         value: String,
     },
 }

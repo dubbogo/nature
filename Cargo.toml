@@ -22,18 +22,36 @@ repository = "https://github.com/dubbogo/nature"
 # introduces the new phase's dependencies, together with the allowlist table in
 # tools/archcheck/src/lib.rs.
 [workspace.metadata.nature]
-phase = 0
+phase = 1
 
-# Phase 0 dependency scope (spec §16): only crates actually used in this phase.
-# agent-client-protocol / rmcp / reqwest / sqlx / axum / sha2 are introduced with their phase.
+# Phase 1 dependency scope (spec §16): the Phase 0 set plus what the engine adapters need.
+# rmcp / sqlx / axum / sha2 are introduced with their own phase. `reqwest` belongs to the
+# model-provider engine and is not pulled in by the ACP engine.
 [workspace.dependencies]
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 anyhow = "1"
-tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio = { version = "1", default-features = false, features = ["sync", "process", "io-util", "time", "rt", "macros"] }
 tracing = "0.1"
+tokio-util = { version = "0.7", features = ["compat"] }
+
+# Phase 1 engine SDKs (spec §15.2). `agent-client-protocol` enables no feature: this project owns
+# the child process (env_clear + allowlist + process group) and feeds the SDK's `ByteStreams`
+# transport instead of using its `process` feature, which cannot clear the environment.
+agent-client-protocol = { version = "5.9", default-features = false }
+
+# Safe wrappers for process-group signalling (spec §5 item 9). `libc` would need `unsafe`, which
+# the crate forbids; `rustix` exposes the same calls safely. Unix only: Windows has no groups.
+rustix = { version = "1", default-features = false, features = ["process"] }
+
+# Model-provider HTTP client (RFC 0012 §5.1). `rustls-tls` keeps the build free of OpenSSL system
+# dependencies; `json` and `stream` are what the SSE turn loop needs.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+# JSON is a first-class dependency now: the provider adapter serializes requests and parses stream
+# chunks, so it is no longer test-only (RFC 0012 §7).
+serde_json = "1"
 
 # Test dependencies
-serde_json = "1"
 tempfile = "3"

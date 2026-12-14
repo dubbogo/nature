@@ -13,8 +13,8 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use nature_core::bootstrap::{
-    Config, ConfigError, ENV_ENGINE_CHAT, ENV_ENGINE_TASK, default_data_dir, default_data_dir_from,
-    engine_config_from_values,
+    Config, ConfigError, ENV_ENGINE_CHAT, ENV_ENGINE_TASK, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
+    default_data_dir, default_data_dir_from, engine_config_from_values, llm_engine_from_values,
 };
 
 #[test]
@@ -191,5 +191,88 @@ fn malformed_engine_id_names_the_variable() {
             value: "acp:".to_string(),
         },
         "the task routing id is validated before the fallback ids"
+    );
+}
+
+#[test]
+fn an_unconfigured_provider_registers_nothing() {
+    assert!(
+        llm_engine_from_values(None, None, None, None)
+            .expect("absence is not an error")
+            .is_none(),
+        "a build with no provider must not pretend to have one"
+    );
+
+    // Empty and whitespace-only values mean the same as absent, so an empty exported variable in a
+    // shell profile cannot produce a broken engine.
+    assert!(
+        llm_engine_from_values(Some("   "), Some("  "), None, None)
+            .expect("blank is not an error")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_half_configured_provider_is_rejected_with_the_missing_variable() {
+    let missing_model = llm_engine_from_values(Some("https://api.example/v1"), None, None, None)
+        .expect_err("an endpoint without a model cannot serve a turn");
+    assert_eq!(
+        missing_model,
+        ConfigError::IncompleteLlmConfig {
+            missing: ENV_LLM_MODEL
+        }
+    );
+
+    let missing_endpoint = llm_engine_from_values(None, Some("gpt-4o"), None, None)
+        .expect_err("a model without an endpoint has nowhere to go");
+    assert_eq!(
+        missing_endpoint,
+        ConfigError::IncompleteLlmConfig {
+            missing: ENV_LLM_BASE_URL
+        }
+    );
+}
+
+#[test]
+fn a_complete_provider_is_parsed_with_its_dialect() {
+    let config = llm_engine_from_values(
+        Some("https://api.example/v1"),
+        Some("gpt-4o"),
+        Some("OPENAI_API_KEY"),
+        Some("openai-compatible"),
+    )
+    .expect("complete configuration")
+    .expect("a provider is configured");
+
+    assert_eq!(config.provider, "openai-compatible");
+    assert_eq!(config.model, "gpt-4o");
+    assert_eq!(config.base_url, "https://api.example/v1");
+    assert_eq!(config.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+
+    let defaulted =
+        llm_engine_from_values(Some("https://api.example/v1"), Some("o3-mini"), None, None)
+            .expect("complete configuration")
+            .expect("a provider is configured");
+    assert_eq!(
+        defaulted.provider, "openai",
+        "the dialect defaults to OpenAI when it is not stated"
+    );
+}
+
+#[test]
+fn an_unknown_dialect_is_rejected_instead_of_guessed() {
+    let error = llm_engine_from_values(
+        Some("https://api.example/v1"),
+        Some("some-model"),
+        None,
+        Some("anthropic"),
+    )
+    .expect_err("an unknown dialect must not be silently treated as OpenAI");
+
+    assert_eq!(
+        error,
+        ConfigError::InvalidLlmProvider {
+            value: "anthropic".to_string()
+        }
     );
 }
