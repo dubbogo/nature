@@ -150,10 +150,9 @@ fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
 /// Engine id for a configured provider.
 ///
 /// The id names the dialect, not the vendor: the routing table can only pick an engine it can
-/// address, and "compatible" endpoints are not OpenAI whatever they imitate.
+/// address, and "compatible" endpoints are not OpenAI whatever they imitate. The mapping lives in
+/// `kernel::routing` so the routing default computed at configuration time and the id registered
+/// here cannot drift apart.
 fn llm_engine_id(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::OpenAi => "llm:openai",
-        ProviderKind::OpenAiCompatible => "llm:openai-compatible",
-    }
+    crate::kernel::routing::llm_engine_id(provider.as_str())
 }

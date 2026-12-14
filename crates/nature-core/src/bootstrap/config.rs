@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::contracts::models::EngineKind;
-use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::kernel::routing::{EngineRouting, FallbackPolicy, llm_engine_id};
 
 /// Environment variable that explicitly sets the data directory.
 pub const ENV_DATA_DIR: &str = "NATURE_DATA_DIR";
@@ -87,7 +87,28 @@ impl Config {
     /// is honest for a build that was never given a model to call.
     pub fn with_llm(mut self, llm: LlmSettings) -> Self {
         self.llm = Some(llm);
+        self.apply_llm_chat_default(false);
         self
+    }
+
+    /// Points a Chat Lane that was left at its default at the engine the provider registers.
+    ///
+    /// A provider is registered under its dialect id (`llm:openai-compatible` for a compatible
+    /// endpoint), so the built-in default `llm:openai` would name an engine that does not exist and
+    /// every Chat turn would fail with "not found". Only a Lane still holding the default is
+    /// touched: an id the operator configured is never rewritten, because a wrong explicit id has
+    /// to fail visibly instead of being quietly corrected.
+    fn apply_llm_chat_default(&mut self, chat_configured: bool) {
+        if chat_configured || self.routing.chat() != EngineRouting::default().chat() {
+            return;
+        }
+        let Some(settings) = &self.llm else {
+            return;
+        };
+        self.routing = EngineRouting::new(
+            llm_engine_id(&settings.provider),
+            self.routing.task().to_string(),
+        );
     }
 
     /// Replaces the engine routing and fallback policy.
@@ -128,6 +149,16 @@ impl Config {
             api_key_env.as_deref(),
             provider.as_deref(),
         )?;
+        // A configured provider is registered under its own dialect id, so the Chat Lane default
+        // has to follow it (see `apply_llm_chat_default`). An explicitly configured id is only
+        // respected, never rewritten.
+        let routing = match (&llm, chat.is_none()) {
+            (Some(settings), true) => EngineRouting::new(
+                llm_engine_id(&settings.provider),
+                routing.task().to_string(),
+            ),
+            _ => routing,
+        };
         Ok(Self {
             data_dir,
             routing,

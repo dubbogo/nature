@@ -126,3 +126,27 @@ fn a_compatible_provider_does_not_claim_to_be_openai() {
         "a compatible endpoint must not answer to the OpenAI id: {ids:?}"
     );
 }
+
+/// A compatible endpoint is registered as `llm:openai-compatible`. Leaving the Chat Lane on the
+/// built-in `llm:openai` default would make every turn fail with "not found" on a runtime that was
+/// configured correctly, so the default has to follow the dialect.
+#[test]
+fn the_chat_default_follows_the_configured_dialect() {
+    let dir = TempDir::new().expect("temporary directory");
+    let config = Config::new(dir.path()).with_llm(LlmSettings {
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "local-model".to_string(),
+        api_key_env: None,
+        provider: "openai-compatible".to_string(),
+    });
+
+    let composition = build(&config);
+    let chat = composition.routing().for_lane(Lane::Chat);
+
+    assert_eq!(chat, "llm:openai-compatible");
+    assert!(
+        composition.engine_ids().contains(&chat),
+        "the Chat Lane must point at an engine that is registered: {:?}",
+        composition.engine_ids()
+    );
+}
