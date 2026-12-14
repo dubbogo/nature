@@ -12,6 +12,8 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Interpreter used to record the oracle cases | CPython 3.13.12 |
 | Recorded on | 2026-12-13 |
 | Spec-derived cases reviewed on | 2026-12-13 (review rounds `PR #2`, `PR #7`, and the self/glob follow-up) |
+| Phase-scope cases `v28`–`v31` recorded on | 2026-12-14 (phase-aware allowlist, spec §15.2) |
+| Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
 
 A case's `expected/` files come from one of two sources, marked in the table below:
 
@@ -79,11 +81,19 @@ tests/fixtures/<case>/
 | `v25_self_path` | spec | `use self::adapters::storage;` in `src/lib.rs` is `crate::adapters` and is reported; the same spelling inside `domain/mod.rs` stays in `domain` |
 | `v26_root_glob` | spec | `use crate::{*};` has no first segment; it expands to every registered product layer, so the root layer is reported against `domain`, `kernel`, `runtime` and `adapters` |
 | `v27_crate_alias` | spec | `use crate as k;` then `k::adapters::storage` in `domain/`: the alias is the crate root, so the reverse dependency is reported |
+| `v28_phase1_allowlist` | spec | Root manifest declares `phase = 1`: `agent-client-protocol` and `reqwest` (Phase 1, spec §15.2) pass, summary names Phase 1 |
+| `v29_phase1_denied` | spec | `phase = 1` with `rmcp` (Phase 2): rejected as outside the Phase 1 allowlist |
+| `v30_phase_undefined` | spec | `phase = 7`, outside the phases defined by spec §16: `exit 1` lists the defined phases |
+| `v31_phase_not_integer` | spec | `phase = "one"`: `exit 1` on the type instead of silently reading Phase 0 |
+| `v32_target_dep_denied` | spec | `[target.'cfg(unix)'.dependencies]` with `sqlx` under `phase = 1`: rejected, and the diagnostic names the target |
+| `v33_target_dev_dep_denied` | spec | `[target.'cfg(unix)'.dev-dependencies]` with `sha2` under `phase = 1`: rejected as a target-conditional dev-dependency |
+| `v34_build_dep_denied` | spec | `[build-dependencies]` with `sha2` under `phase = 1`: rejected, because a build script is compiled with the crate |
+| `v35_phase_undeclared` | spec | No `[workspace.metadata.nature]` table at all, with `reqwest` (Phase 1) declared: the gate falls back to Phase 0 and rejects it |
 
 ## Deltas from the oracle
 
 The port keeps the oracle's rules, message wording and finding order, and deliberately differs in
-twelve places. Each difference is pinned by a case, so reverting one breaks the corpus:
+thirteen places. Each difference is pinned by a case, so reverting one breaks the corpus:
 
 1. **One-pass lexing.** The oracle removed line comments before string literals, so a `//` inside
    a string truncated the line. Code after such a string became invisible (`v11` used to pass
@@ -139,6 +149,21 @@ twelve places. Each difference is pinned by a case, so reverting one breaks the 
     `use`. Scope is approximated per file — visible throughout the file, including sibling inline
     `mod` blocks — which can only add a finding. A same-named mention after `::` stays a path
     segment (`crate::k::adapters` is not `crate::adapters`).
+13. **Phase-scoped dependency allowlist.** The oracle (and the first port) had one hard-coded
+    Phase 0 list, so introducing the next phase's dependency would either fail the gate or force
+    the list to be widened for every phase at once. The current phase is now declared by
+    `[workspace.metadata.nature] phase` in the root manifest and selects one cumulative row of
+    `PHASE_SCOPES`; a missing key stays at Phase 0, and a non-integer or undefined phase is an
+    error. `v28`–`v31` pin the four behaviours (allowed, denied, undefined, non-integer).
+14. **Dependency-table coverage.** The phase check read only `[dependencies]` and
+    `[dev-dependencies]`, so a crate declared under `[target.<spec>]` or `[build-dependencies]`
+    was compiled into the product while the gate reported success — the live instance was
+    `rustix` under `[target.'cfg(unix)'.dependencies]`. All four tables are now read and judged
+    against the same rows, and the diagnostic names the target when the table is conditional.
+    `[workspace.dependencies]` stays out of scope by design: a version declared at the workspace
+    root is not a dependency of any product crate until that crate lists it, which is where this
+    check sees it. `v32`–`v35` pin a target dependency, a target dev-dependency, a build
+    dependency and the undeclared-phase fallback.
 
 Two smaller consequences:
 
@@ -173,6 +198,14 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Treat `self` as an unrecognised root | `v25_self_path` (exit 1 → 0) |
 | Drop a bare root glob | `v26_root_glob` (exit 1 → 0) |
 | Stop collecting `use … as …` root aliases | `v27_crate_alias` (exit 1 → 0) |
+| Read the phase as a constant instead of from the root manifest | `v28_phase1_allowlist` (exit 0 → 1) |
+| Fall back to Phase 0 for a phase the plan does not define | `v30_phase_undefined` (exit 1 → 0) |
+| Coerce a non-integer `phase` to the default | `v31_phase_not_integer` (exit 1 → 0) |
+| Read only `[dependencies]` / `[dev-dependencies]`, as before | `v32_target_dep_denied` (exit 1 → 0) |
+| Skip `[target.<spec>.dev-dependencies]` | `v33_target_dev_dep_denied` (exit 1 → 0) |
+| Skip `[build-dependencies]` | `v34_build_dep_denied` (exit 1 → 0) |
+| Fall back to the newest phase row when `phase` is absent | `v35_phase_undeclared` (exit 1 → 0) |
+| Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
 `super` chains, inline `mod` resolution, macro token trees, Unicode module names, brace-group

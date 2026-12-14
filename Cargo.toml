@@ -16,6 +16,14 @@ rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/dubbogo/nature"
 
+# Declaration of the current phase (spec §15.2, §16). `nature-archcheck` reads this key to pick
+# the dependency allowlist; when the key is missing the gate assumes Phase 0, which is the
+# strictest row, so an unfinished manifest can only fail closed. Bump it in the same PR that
+# introduces the new phase's dependencies, together with the allowlist table in
+# tools/archcheck/src/lib.rs.
+[workspace.metadata.nature]
+phase = 0
+
 # Phase 0 dependency scope (spec §16): only crates actually used in this phase.
 # agent-client-protocol / rmcp / reqwest / sqlx / axum / sha2 are introduced with their phase.
 [workspace.dependencies]

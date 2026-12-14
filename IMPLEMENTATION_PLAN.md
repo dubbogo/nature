@@ -32,7 +32,9 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 **入口前置（缺一不得开工）**
 
 - `docs/rfcs/` 提交 Phase 1 设计提案（中英双份）：Engine 选型与 Session 绑定语义、ACP 握手与进程回收、工具名归一化规则、`reasoning_effort` 能力协商。设计需细到「非作者可据此实现」。
-- 把门禁的 Phase 0 依赖允许清单相位化（同一 PR 更新规格 §16），否则新增 `agent-client-protocol` 会直接被 architecture job 拒绝。
+- ~~把门禁的 Phase 0 依赖允许清单相位化（同一 PR 更新规格 §16）~~：已完成（`PHASE_SCOPES` + 根
+  `[workspace.metadata.nature] phase`，见规格 §15.2「阶段声明」）。Phase 1 引入依赖时只需把 `phase`
+  改成 `1`，并在同一 PR 里确认 `PHASE_SCOPES` 的 Phase 1 行包含该依赖。
 - 对 `agent-client-protocol` 与模型供应商 API 各做一次最小 Spike，记录核实日期、版本、MSRV 与 feature；未确认的 API 不进正式实现。
 
 - 引入 `agent-client-protocol` 与 `reqwest`（后者仅在确实需要时）。
@@ -98,15 +100,15 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 - 运行：根目录 `cargo run --locked --quiet -p nature-archcheck`；子树或任意目录用 `nature-archcheck --root <dir>`。
 - 退出码：`0` 干净、`1` 有违规、`2` 参数错误；CI 与本地都以 exit code 判定。
 - 范围：`crates/` 下按目录发现的每个产品 crate；不扫描 `tools/`、`reference/`、`target/`；产品 crate 缺 `src/` 视为失败。
-- 判定：依赖方向（§3.2，含 `main.rs` 根层限制）、Ports 纯度（§4.6）、存储驱动位置（§11.1）、`composition_root.rs` 唯一装配、当前阶段的依赖允许清单。
+- 判定：依赖方向（§3.2，含 `main.rs` 根层限制）、Ports 纯度（§4.6）、存储驱动位置（§11.1）、`composition_root.rs` 唯一装配、当前阶段的依赖允许清单（阶段取自根 `Cargo.toml` 的 `[workspace.metadata.nature] phase`）。
 - 规则与语料同步：新增规则必须补 `tests/fixtures/vNN_*` 与 `FIXTURES.md` 的用例行、负控行，保持 `EXPECTED_CASES` 与实际用例数相等；期望输出由真实二进制生成。
-- 阶段切换：引入新阶段依赖时，在**同一个 PR** 内把允许清单相位化并更新规格 §16，否则 architecture job 直接失败。
+- 阶段切换：引入新阶段依赖时，在**同一个 PR** 内做三件事——把根 `Cargo.toml` 的 `[workspace.metadata.nature] phase` 改成目标阶段、确认 `PHASE_SCOPES` 对应行包含该依赖、更新规格 §15.2/§16；漏任何一件，architecture job 直接失败。
 - 门禁自身有效性：每次改动门禁后，都要在一次性副本里注入一条对应违规确认 `exit 1`；只跑一次绿不能证明门禁有效。
 
 ## 跨阶段约束
 
-- **依赖按阶段引入**：新增依赖必须在 `Cargo.toml` 与服务报告里说明用途，并同步更新
-  `tools/archcheck` 的允许清单（否则架构检查会拒绝）。
+- **依赖按阶段引入**：新增依赖必须在 `Cargo.toml` 与服务报告里说明用途，并在同一 PR 内把根
+  `Cargo.toml` 的 `phase` 与 `tools/archcheck` 的 `PHASE_SCOPES` 一起改到位（否则架构检查会拒绝）。
 - **规格优先**：实现与规格冲突时先改规格（同 PR），不得在代码里静默偏离。
 - **不伪造验证**：未运行的检查必须明说；脚本化夹具通过不代表真实 Engine / 宿主已验证。
 - **快照只读**：`reference/mate/` 只在移植时读取，不就地修改，也不参与编译与检查。

@@ -149,21 +149,171 @@ const CONTRACTS_ALLOWED_EXTERNAL: &[&str] = &[
     "tracing",
 ];
 
-/// Direct and dev dependencies allowed in Phase 0 (spec §16).
-const PHASE0_ALLOWED_DEPS: &[&str] = &[
-    "tokio",
-    "tokio-util",
-    "async-trait",
-    "serde",
-    "serde_json",
-    "thiserror",
-    "anyhow",
-    "tracing",
-    "uuid",
+/// One phase of the delivery plan and the dependencies it makes available (spec §15.2, §16).
+///
+/// Rows are **cumulative**: phase `N` lists every dependency introduced in phases `<= N`, so a
+/// single lookup answers "may a product crate use this crate now?". Reading a row as "what phase
+/// `N` adds" would make every later phase restate the earlier ones and invite contradictions.
+struct PhaseScope {
+    phase: u32,
+    deps: &'static [&'static str],
+    dev_deps: &'static [&'static str],
+}
+
+/// The delivery plan's dependency allowlists, one row per phase (spec §16).
+///
+/// Adding a dependency means adding it to the phase that introduces it **and** bumping
+/// `[workspace.metadata.nature] phase` in the root manifest to that phase in the same PR. The
+/// phase number is not inferred from the table's last row: a repository that has not declared a
+/// phase is still at Phase 0, so nothing later can be used by accident.
+const PHASE_SCOPES: &[PhaseScope] = &[
+    PhaseScope {
+        phase: 0,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 1,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            // Phase 1 introduces the two engines (spec §15.2, RFC 0012).
+            "agent-client-protocol",
+            "reqwest",
+            // Process-group signalling for ACP child reclamation (spec §15.2). Unix only: Windows
+            // has no process groups, so the dependency is target-conditional.
+            "rustix",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 2,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            // Phase 2 introduces the MCP server (spec §15.2).
+            "rmcp",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 3,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 4,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+            // Phase 4 introduces SQLite and the content digest (spec §15.2).
+            "sqlx",
+            "sha2",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 5,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+            "sqlx",
+            "sha2",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
+    PhaseScope {
+        phase: 6,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+            "sqlx",
+            "sha2",
+            // Phase 6 introduces the HTTP entry point (spec §15.2).
+            "axum",
+        ],
+        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+    },
 ];
 
-/// Dev dependencies allowed in Phase 0 (spec §16).
-const PHASE0_ALLOWED_DEV_DEPS: &[&str] = &["serde_json", "tempfile", "tokio", "async-trait"];
+/// Phase declared in `[workspace.metadata.nature] phase`, or Phase 0 when the key is absent.
+///
+/// Absence means Phase 0 rather than "the newest row": a missing declaration can only make the
+/// gate stricter, never more permissive, so an unfinished or reverted manifest fails closed.
+const DEFAULT_PHASE: u32 = 0;
 
 /// Path roots that are never external crates. The crate's own name is not listed here: it is
 /// derived from the manifest per crate, so a second product crate does not need a code change.
@@ -487,6 +637,19 @@ pub fn run(root: &Path) -> Outcome {
         };
     }
 
+    let root_manifest = root.join("Cargo.toml");
+    let phase = match declared_phase(&root_manifest) {
+        Ok(phase) => phase,
+        Err(message) => {
+            return Outcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: message,
+            };
+        }
+    };
+    let scope = phase_scope(phase).expect("declared_phase only returns defined phases");
+
     let mut report = Report::default();
 
     for product in &crates {
@@ -499,7 +662,7 @@ pub fn run(root: &Path) -> Outcome {
         }
 
         let manifest_rel = rel(root, &product.manifest);
-        let (deps, dev) = match manifest_dependencies(&product.manifest, &manifest_rel) {
+        let declared_deps = match manifest_dependencies(&product.manifest, &manifest_rel) {
             Ok(value) => value,
             Err(message) => {
                 return Outcome {
@@ -509,11 +672,11 @@ pub fn run(root: &Path) -> Outcome {
                 };
             }
         };
-        check_phase0_dependencies(&mut report, &manifest_rel, &deps, &dev);
+        check_phase_dependencies(&mut report, &manifest_rel, scope, &declared_deps);
 
         let mut declared = DeclaredDependencies::default();
-        for name in deps.iter().chain(dev.iter()) {
-            declared.insert(name);
+        for dep in &declared_deps {
+            declared.insert(&dep.name);
         }
 
         for path in rust_files(&product.src) {
@@ -542,18 +705,18 @@ pub fn run(root: &Path) -> Outcome {
         }
     }
 
-    check_workspace_manifest(&mut report, &root.join("Cargo.toml"));
+    check_workspace_manifest(&mut report, &root_manifest);
 
-    render(&report)
+    render(&report, phase)
 }
 
-fn render(report: &Report) -> Outcome {
+fn render(report: &Report, phase: u32) -> Outcome {
     if report.violations.is_empty() {
         let mut stdout = String::new();
         let _ = writeln!(
             stdout,
             "architecture check passed: {} source files, {} layer dependency edges; \
-             contracts/ purity, Phase 0 dependency scope and workspace exclude all match the spec",
+             contracts/ purity, Phase {phase} dependency scope and workspace exclude all match the spec",
             report.files,
             report.edges.len()
         );
@@ -1567,14 +1730,57 @@ fn is_allowed_root(root_name: &str, own_name: &str) -> bool {
         || root_name == own_name
 }
 
-/// Parses dependency and dev-dependency names from a crate manifest.
+/// Which allowlist row judges a dependency (`spec §15.2`).
+///
+/// The distinction matters because a manifest can declare the same crate name in up to four
+/// places, and only the plain `[dependencies]` table used to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DepKind {
+    /// `[dependencies]` or `[target.<spec>.dependencies]`.
+    Normal,
+    /// `[dev-dependencies]` or `[target.<spec>.dev-dependencies]`.
+    Dev,
+    /// `[build-dependencies]` or `[target.<spec>.build-dependencies]`.
+    Build,
+}
+
+impl DepKind {
+    /// Label used in diagnostics, matching the table the reader sees.
+    fn label(self) -> &'static str {
+        match self {
+            DepKind::Normal => "dependency",
+            DepKind::Dev => "dev-dependency",
+            DepKind::Build => "build-dependency",
+        }
+    }
+}
+
+/// One dependency declaration, with the table it came from.
+///
+/// `target` holds the `[target.<spec>]` key when the table is target-conditional. A crate declared
+/// both unconditionally and per-target yields one entry, so a name outside the allowlist is
+/// reported once per kind rather than once per table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeclaredDep {
+    name: String,
+    kind: DepKind,
+    target: Option<String>,
+}
+
+/// Parses every dependency table of a crate manifest.
+///
+/// Covers the four places cargo accepts a dependency: `[dependencies]`, `[dev-dependencies]`,
+/// `[build-dependencies]` and each of those under `[target.<spec>]`. Reading only the first two
+/// (as an earlier version did) left a target-conditional or build-time crate outside the phase
+/// allowlist entirely, so the gate passed without judging it.
+///
+/// `[workspace.dependencies]` is deliberately not read: declaring a version at the workspace root
+/// does not put the crate in a product crate's dependency graph. A product crate that actually
+/// uses it must still list it, which is where this check sees it.
 ///
 /// `rel_path` is used only in diagnostics, so a missing or malformed manifest is reported the way
 /// a reader sees the repository instead of with an absolute path.
-fn manifest_dependencies(
-    path: &Path,
-    rel_path: &str,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+fn manifest_dependencies(path: &Path, rel_path: &str) -> Result<Vec<DeclaredDep>, String> {
     if !path.is_file() {
         return Err(format!("manifest not found: {rel_path}\n"));
     }
@@ -1583,41 +1789,173 @@ fn manifest_dependencies(
     let value: Value =
         toml::from_str(&text).map_err(|error| format!("cannot parse {rel_path}: {error}\n"))?;
 
-    let table_keys = |name: &str| -> BTreeSet<String> {
-        value
-            .get(name)
-            .and_then(|entry| entry.as_table())
-            .map(|table| table.keys().cloned().collect())
-            .unwrap_or_default()
+    let Some(root_table) = value.as_table() else {
+        return Err(format!(
+            "cannot parse {rel_path}: the document is not a table\n"
+        ));
     };
 
-    let dev = if value.get("dev-dependencies").is_some() {
-        table_keys("dev-dependencies")
+    let mut found = Vec::new();
+    collect_dependencies(
+        &mut found,
+        root_table,
+        "dependencies",
+        DepKind::Normal,
+        None,
+    );
+    // Cargo only reads `dev-dependencies`; `dev_dependencies` is the underscore spelling older
+    // manifests used and is accepted here so a manifest cannot hide a crate behind it.
+    let dev_key = if root_table.get("dev-dependencies").is_some() {
+        "dev-dependencies"
     } else {
-        table_keys("dev_dependencies")
+        "dev_dependencies"
     };
-    Ok((table_keys("dependencies"), dev))
-}
+    collect_dependencies(&mut found, root_table, dev_key, DepKind::Dev, None);
+    collect_dependencies(
+        &mut found,
+        root_table,
+        "build-dependencies",
+        DepKind::Build,
+        None,
+    );
 
-fn check_phase0_dependencies(
-    report: &mut Report,
-    rel_path: &str,
-    deps: &BTreeSet<String>,
-    dev: &BTreeSet<String>,
-) {
-    for name in deps {
-        if !PHASE0_ALLOWED_DEPS.contains(&name.as_str()) {
-            report.fail(format!(
-                "{rel_path}: dependency `{name}` is outside the Phase 0 allowlist (§16)"
-            ));
+    if let Some(targets) = root_table.get("target").and_then(Value::as_table) {
+        for (spec, entry) in targets {
+            let Some(table) = entry.as_table() else {
+                continue;
+            };
+            collect_dependencies(
+                &mut found,
+                table,
+                "dependencies",
+                DepKind::Normal,
+                Some(spec),
+            );
+            collect_dependencies(
+                &mut found,
+                table,
+                "dev-dependencies",
+                DepKind::Dev,
+                Some(spec),
+            );
+            collect_dependencies(
+                &mut found,
+                table,
+                "build-dependencies",
+                DepKind::Build,
+                Some(spec),
+            );
         }
     }
-    for name in dev {
-        if !PHASE0_ALLOWED_DEV_DEPS.contains(&name.as_str()) {
-            report.fail(format!(
-                "{rel_path}: dev-dependency `{name}` is outside the Phase 0 allowlist (§16)"
-            ));
+
+    // Stable order independent of manifest layout: the corpus compares output byte for byte, and
+    // TOML tables do not promise iteration order.
+    found.sort_by(|left, right| left.name.cmp(&right.name).then(left.kind.cmp(&right.kind)));
+    found.dedup_by(|left, right| left.name == right.name && left.kind == right.kind);
+    Ok(found)
+}
+
+/// Appends the entries of one dependency table, if it exists.
+fn collect_dependencies(
+    out: &mut Vec<DeclaredDep>,
+    table: &toml::map::Map<String, Value>,
+    key: &str,
+    kind: DepKind,
+    target: Option<&str>,
+) {
+    let Some(entries) = table.get(key).and_then(Value::as_table) else {
+        return;
+    };
+    for name in entries.keys() {
+        out.push(DeclaredDep {
+            name: name.clone(),
+            kind,
+            target: target.map(str::to_string),
+        });
+    }
+}
+
+/// Returns the allowlist for `phase`, or `None` when the delivery plan has no such phase.
+fn phase_scope(phase: u32) -> Option<&'static PhaseScope> {
+    PHASE_SCOPES.iter().find(|scope| scope.phase == phase)
+}
+
+/// Reads the phase the repository declares, defaulting to [`DEFAULT_PHASE`].
+///
+/// Only the phase key is judged here. A missing, unreadable or unparsable root manifest is left to
+/// [`check_workspace_manifest`], which already reports it, so the two checks never disagree about
+/// the same file or emit two messages for one defect.
+fn declared_phase(root_manifest: &Path) -> Result<u32, String> {
+    if !root_manifest.is_file() {
+        return Ok(DEFAULT_PHASE);
+    }
+    let Ok(text) = std::fs::read_to_string(root_manifest) else {
+        return Ok(DEFAULT_PHASE);
+    };
+    let Ok(value) = toml::from_str::<Value>(&text) else {
+        return Ok(DEFAULT_PHASE);
+    };
+
+    let Some(declared) = value
+        .get("workspace")
+        .and_then(|workspace| workspace.get("metadata"))
+        .and_then(|metadata| metadata.get("nature"))
+        .and_then(|nature| nature.get("phase"))
+    else {
+        return Ok(DEFAULT_PHASE);
+    };
+
+    let Some(raw) = declared.as_integer() else {
+        return Err(format!(
+            "workspace.metadata.nature.phase must be an integer, found {declared}\n"
+        ));
+    };
+    let Ok(phase) = u32::try_from(raw) else {
+        return Err(format!(
+            "workspace.metadata.nature.phase {raw} is not a phase of docs/PROJECT_SPEC.md §16\n"
+        ));
+    };
+    if phase_scope(phase).is_none() {
+        let defined: Vec<String> = PHASE_SCOPES.iter().map(|s| s.phase.to_string()).collect();
+        return Err(format!(
+            "workspace.metadata.nature.phase {phase} is not a phase of docs/PROJECT_SPEC.md §16; \
+             expected one of {}\n",
+            defined.join(", ")
+        ));
+    }
+    Ok(phase)
+}
+
+/// Rejects any declared dependency the current phase does not allow.
+///
+/// `build-dependencies` are judged against the runtime allowlist: a build script is still compiled
+/// with the crate, so the phase that may introduce it is the same one. Target-conditional tables
+/// are judged the same way and named in the diagnostic, because a violation that only appears on
+/// one platform is otherwise hard to locate.
+fn check_phase_dependencies(
+    report: &mut Report,
+    rel_path: &str,
+    scope: &PhaseScope,
+    deps: &[DeclaredDep],
+) {
+    for dep in deps {
+        let allowed = match dep.kind {
+            DepKind::Normal | DepKind::Build => scope.deps,
+            DepKind::Dev => scope.dev_deps,
+        };
+        if allowed.iter().any(|name| *name == dep.name) {
+            continue;
         }
+        let target = match &dep.target {
+            Some(spec) => format!(" (target `{spec}`)"),
+            None => String::new(),
+        };
+        report.fail(format!(
+            "{rel_path}: {label} `{name}`{target} is outside the Phase {phase} allowlist (§16)",
+            label = dep.kind.label(),
+            name = dep.name,
+            phase = scope.phase,
+        ));
     }
 }
 
