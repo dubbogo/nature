@@ -37,11 +37,14 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
 - 引入 `agent-client-protocol` 与 `reqwest`（后者仅在确实需要时）。
 - `adapters/engines/registry.rs`：Engine 注册与按 id 查找；`router.rs`：任务类型 → Engine。
+  **已交付**：注册表校验 id 形态并拒绝重复注册；路由器按 Lane 选中 Engine，返回 Engine 自己的
+  Session（不包装，所以「会话中途换 Engine」无法表达），fallback 只在显式配置且仅发生在创建路径上，
+  并发出 `DomainEvent::EngineFallback` + WARN 日志；root cause 不被替换失败掩盖。
 - `adapters/engines/acp/`：子进程启动（`env_clear()` + 显式白名单）、协议握手、
   两级终止（TERM → KILL）、整棵进程树回收、stderr 捕获。
 - `adapters/engines/llm/`：工具调用循环；仅在确认供应商支持时发送 `reasoning_effort`。
-- `bootstrap/composition_root.rs`：唯一装配点。
-- 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。
+- `bootstrap/composition_root.rs`：唯一装配点。**已交付**（注册表当前为空，ACP/LLM 落地时在此登记）。
+- 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。**已交付**。
 
 验收重点：子进程秒退、握手超时、stderr 捕获、工具名归一化、不支持 `set_effort` 的模型降级。
 

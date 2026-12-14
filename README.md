@@ -8,7 +8,9 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0 已交付**：骨架、核心契约、Task 状态机、EffortRouter 与架构门禁（`tools/archcheck`）已落地；Phase 1 未开始。
+**Phase 0 已交付，Phase 1 进行中**：骨架、核心契约、Task 状态机、EffortRouter 与架构门禁
+（`tools/archcheck`）已落地；Phase 1 的 Engine 注册表、路由器与唯一装配点已落地，ACP Engine 与
+ModelProviderEngine 尚未接入（注册表为空，任何 Session 请求会明确报 `engine … is not registered`）。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -19,9 +21,11 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 快照迁入记录 | [docs/MIGRATION.md](docs/MIGRATION.md) | 已定稿 |
 | 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
 | 契约层与领域逻辑 | `crates/nature-core/src/` | Phase 0 已交付 |
+| Engine 注册表与路由器 | `crates/nature-core/src/adapters/engines/` | Phase 1 已交付 |
 | 架构检查 | `tools/archcheck`（二进制 `nature-archcheck`） | Phase 0 已交付 |
 | 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
-| Engine / 持久化 / 调度 | — | Phase 1～4 |
+| ACP Engine / ModelProviderEngine | `crates/nature-core/src/adapters/engines/` | Phase 1 进行中 |
+| 持久化 / 调度 | — | Phase 3～4 |
 
 ## 设计要点
 

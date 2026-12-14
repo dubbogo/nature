@@ -8,7 +8,11 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phase 0 is delivered**: workspace skeleton, core contracts, the Task state machine, EffortRouter and the architecture checker are in place; Phase 1 has not started.
+**Phase 0 is delivered and Phase 1 is in progress**: the workspace skeleton, core contracts, the Task
+state machine, EffortRouter and the architecture checker are in place. Phase 1 has delivered the engine
+registry, the router and the single composition root; the ACP engine and the model-provider engine are not
+wired yet, so the registry is empty and any Session request fails explicitly with
+`engine … is not registered`.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -19,9 +23,11 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 | Snapshot import record | [docs/MIGRATION.md](docs/MIGRATION.md) | Final |
 | Collaboration and execution rules | [AGENTS.md](AGENTS.md) | Final |
 | Contracts and domain logic | `crates/nature-core/src/` | Delivered in Phase 0 |
+| Engine registry and router | `crates/nature-core/src/adapters/engines/` | Delivered in Phase 1 |
 | Architecture checker | `tools/archcheck` (binary `nature-archcheck`) | Delivered in Phase 0 |
 | Read-only snapshot of an external implementation | `reference/mate/` | Read-only, not compiled |
-| Engine / persistence / scheduling | — | Phase 1–4 |
+| ACP engine / model-provider engine | `crates/nature-core/src/adapters/engines/` | Phase 1 in progress |
+| Persistence / scheduling | — | Phase 3–4 |
 
 ## Design highlights
 

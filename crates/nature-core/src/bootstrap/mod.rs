@@ -3,10 +3,16 @@
 
 //! Bootstrap and composition layer.
 //!
-//! Phase 0 has configuration loading only; `composition_root.rs` is the single place allowed
-//! to wire concrete adapters, and it gains content once Phase 1 brings the first Engine
-//! adapter (spec §3.2 item 6).
+//! `composition_root.rs` is the single place allowed to wire concrete adapters (spec §3.2 item
+//! 6). Phase 0 had configuration loading only; Phase 1 adds the composition root and the engine
+//! routing configuration.
 
+pub mod composition_root;
 pub mod config;
 
-pub use config::{Config, ConfigError, ENV_DATA_DIR, default_data_dir, default_data_dir_from};
+pub use composition_root::{Composition, build};
+pub use config::{
+    Config, ConfigError, ENV_DATA_DIR, ENV_ENGINE_CHAT, ENV_ENGINE_FALLBACK_CHAT,
+    ENV_ENGINE_FALLBACK_TASK, ENV_ENGINE_TASK, default_data_dir, default_data_dir_from,
+    engine_config_from_values,
+};
