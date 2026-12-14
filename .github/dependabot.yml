@@ -1,3 +1,24 @@
+# Dependency updates cover the product workspace only.
+#
+# `reference/mate/` is a byte-for-byte read-only snapshot of the Mate project
+# (docs/MIGRATION.md). The root `Cargo.toml` excludes it from the workspace
+# (`exclude = ["reference"]`), so nothing under it is compiled, tested or
+# shipped. It still carries its own manifest and lockfile, and the dependency
+# graph reads those on its own, so security alerts can be raised against a
+# crate that exists only inside the snapshot. The `jsonwebtoken < 10.3.0`
+# advisories were exactly this case: the product `Cargo.lock` contains no
+# `jsonwebtoken` at all, and both alerts were dismissed as `not_used`.
+#
+# Do not "fix" such an alert by editing the snapshot: it is pinned so that it
+# stays verifiable against upstream, and a hand edit destroys that. The fix
+# belongs upstream in Mate; once the snapshot is refreshed to a Mate revision
+# carrying the patched crate, the alert stops applying. When a new alert
+# points into `reference/`, check the product `Cargo.lock` for the crate
+# before treating it as real exposure.
+#
+# `exclude-paths` is not the answer here either: it narrows version-update
+# scans, while these alerts come from the dependency graph and can only be
+# dismissed with a recorded reason.
 version: 2
 updates:
   - package-ecosystem: github-actions
