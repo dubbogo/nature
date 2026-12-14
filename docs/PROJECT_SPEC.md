@@ -146,6 +146,9 @@ task = "acp"
 - 已创建的 Session 不允许静默切换 Engine。
 - Engine 不可用时，是否允许 fallback 必须由显式配置决定。
 - fallback 必须产生可观察事件和日志。
+- 未显式配置 Chat Lane 引擎时，默认引擎取所配置供应商方言对应的 id（`llm:openai` 或
+  `llm:openai-compatible`）。显式配置的 id 不会被改写：错的显式配置必须可见地失败，而不是被
+  自动纠正。
 
 ### 2.3 EffortRouter
 
@@ -580,6 +583,11 @@ Windows 环境下，ACP Adapter 必须隔离 Agent CLI 的用户配置和临时�
 - 优先使用 Windows Job Object 或等价机制管理进程树。
 - `cancel()` 和 `close()` 不得被正在执行的 Prompt 无限期阻塞。
 
+关于 Job Object 的取舍：本 crate 声明 `#![forbid(unsafe_code)]`，而创建与绑定 Job Object 的
+Windows API 全部是 `unsafe`。Phase 1 因此采用 `taskkill /PID <pid> /T /F` 作为「等价机制」，它按
+父进程 id 遍历整棵树；若将来放宽 unsafe 约束，应改回 Job Object，`taskkill` 无法覆盖根进程先死的
+情形（树已被断开，孤儿进程不再可达）。
+
 ### 5.3 ACP Permission 安全
 
 - `AllowOnce` 不得被降级或扩展为 `AllowAlways`。
@@ -813,6 +821,31 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - 持久化状态、原因、相关 Operation/Approval 上下文及人工处理所需信息。
 - 等待审批或人工明确决定重新规划/恢复或取消。
 - 恢复时必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
+
+### 8.4 Task / Attempt / Session / Operation 的生命周期分离（Phase 3 起）
+
+用一个标识同时表示「用户想完成的工作」和「这一次执行」，会让重试、恢复、审计三件事互相污染：
+重试拿不到干净的起点，恢复分不清该续哪一次执行，审计也说不清某个副作用属于哪一轮。四个实体的
+生命周期因此必须分开：
+
+| 实体 | 表示 | 生命周期边界 |
+| --- | --- | --- |
+| Task | 用户希望完成的工作 | 创建到终态（`Completed` / `Failed` / `Cancelled`），可跨多次执行 |
+| Attempt | 某一次实际执行 | 一次调度尝试：从被选中执行到结束（成功、失败、取消、转挂起） |
+| Session | 一次 Agent 对话上下文 | 一次连接；Attempt 结束即关闭，不跨 Attempt 复用 |
+| Operation | 一次外部副作用 | 一次工具调用；属于某个 Attempt，是账本与对账的最小单位 |
+
+约束：
+
+- 一个 Task 可以有多次 Attempt；重试**新建** Attempt，不把失败的那次「重置」为进行中。
+- Attempt 必须记录：所属 Task、Session、触发原因（首次执行 / 重试 / 人工恢复）、开始与结束时间、
+  结束原因，以及终止时的 `task_events.seq` 位置，使恢复能定位到确定的重放起点。
+- Operation 与 Approval 都挂在 Attempt 上：判断「某次副作用是否已发生」不能跨 Attempt 借证据。
+- 进入 `NeedsHumanCheck` 后重新执行，属于新的 Attempt，而不是原 Attempt 的续跑。
+- Session 复用只允许发生在同一个 Attempt 内（Chat Lane 的会话池不受此约束，它没有 Task）。
+
+Phase 3 引入 `attempts` 表与 Attempt 生命周期；Phase 4 将审批、一次性票据与 Operations 账本
+对齐到 Attempt。在此之前，代码里**没有** Attempt 这一实体，状态机仍以 Task 为唯一主体。
 
 ## 9. ResourceLockManager
 

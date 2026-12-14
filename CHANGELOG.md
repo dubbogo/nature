@@ -104,6 +104,15 @@
 
 ### Changed
 
+- **Chat Lane 的默认引擎跟随供应商方言**：配置 `NATURE_LLM_PROVIDER=openai-compatible` 时注册的是
+  `llm:openai-compatible`，而路由默认值仍是 `llm:openai`，于是配置齐全的 Chat Lane 每次创建
+  Session 都报 "not found"。现在未显式配置 Chat 引擎时，默认值取该方言对应的 id；显式配置的 id
+  一律不改写（错的显式配置必须可见地失败）。映射集中在 `kernel::routing::llm_engine_id`，由配置
+  加载与装配共用，避免默认值与被注册的 id 各写一份而漂移。
+- 规格新增 §8.4「Task / Attempt / Session / Operation 的生命周期分离」：Task 是「要完成的工作」，
+  Attempt 是「一次实际执行」，Session 是「一次对话上下文」，Operation 是「一次外部副作用」。四者
+  生命周期不同，不能用一个标识把长期任务与单次执行混在一起。Phase 3 落地 `attempts` 与 Attempt
+  生命周期，Phase 4 与审批、账本对齐；**当前代码尚未实现**，本节是 Phase 3 起的约束。
 - 架构门禁的依赖允许清单改为**按阶段**判定：当前阶段由根 `Cargo.toml` 的
   `[workspace.metadata.nature] phase` 声明（缺键等同 Phase 0），`PHASE_SCOPES` 按 Phase 0～6 给出
   累积依赖与 dev-dependency 清单；非整数或 §16 未定义的阶段直接 `exit 1`。此前清单是硬编码的
@@ -176,6 +185,28 @@
 
 ### Fixed
 
+- **ACP Engine 的三条安全边界**（规格 §5.2、§5.3），都属于「看起来在工作、实际没有生效」的路径：
+  - `allow` 选项选择会把 `AllowOnce` 回退成 `AllowAlways`：agent 不提供一次性选项时，一次授权被
+    扩成长期授权。现在审批只接受 `AllowOnce`，拿不到就拒绝，绝不扩大授权范围；拒绝则优先
+    `RejectOnce`，不让一次拒绝变成长期策略。
+  - 权限请求先按 `tool_call_id` 取缓存工具名，且与请求自身的工具名从未比对。`tool_call_id` 由
+    agent 指定，缓存名因此可以借给另一次调用。现在以请求自身的结构化输入为准，两者不一致即硬
+    拒绝；只有请求未给出名称时才回退到缓存。
+  - `Cancel` / `Close` 在 Prompt 执行期间完全不生效：命令循环被 `run_prompt` 占住，取消通知只能
+    排在队尾。现在用 `select!` 让命令与回合并发推进，取消直达 agent；关闭立即返回并回收进程；
+    同一 Session 上的第二个 Prompt 直接报错而不是排队。
+- **Windows 下的 ACP 子进程隔离与回收**（规格 §5.2）：
+  - 只设 `HOME` 不足以隔离 Node CLI 的用户配置，现补 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、
+    `TEMP`、`TMP`，并预先创建对应目录：变量指向不存在的目录时，agent 会自己挑一个能写的位置，
+    隔离就静默失效。
+  - 只有 `start_kill()` 会留下孙进程：`npx -> node` 的 `node` 继续持有管道，传输层永远等不到
+    EOF。现在 Windows 用 `taskkill /PID <pid> /T /F` 回收整棵树。本 crate 禁止 unsafe，而创建
+    Job Object 的 API 全部是 unsafe，这是安全 Rust 下的等价机制。
+  - 可执行文件解析只试 `dir.join("npx")`，而 Windows 上 npm 装的是 `npx.cmd`：`health_check` 会把
+    装好的 agent 报告成缺失，spawn 同样失败。现在按 `PATHEXT` 试扩展名，并把解析结果用于实际
+    启动，于是健康检查与启动判定同一个事实。
+  - 新增回归用例：`terminate_reclaims_grandchildren_that_hold_the_pipes`（以管道能否 EOF 判定整棵
+    树是否回收）、`a_windows_cmd_file_is_found_for_a_bare_name`、子进程环境指向隔离 profile 的断言。
 - **Task 状态机移除非法边 `WaitingApproval -> Running`**：规格 §8.1 规定审批通过后只能回到
   `Queued`，由 Scheduler 重新抢锁并重新校验（§10.3、§17.4 同口径），但 `LEGAL_TRANSITIONS`
   一直带着这条边，等于允许 Approval Handler 直接启动 Task。现已删除，合法边由 15 条收敛为 14 条，

@@ -47,7 +47,7 @@
 5. **原子性**：Task 状态、`task_events`、`outbox` 必须在同一个 `BEGIN IMMEDIATE` 事务内提交；写事务一律 `pool.begin_with("BEGIN IMMEDIATE")`，不用 `pool.begin()`（DEFERRED 会在并发下直接 `SQLITE_BUSY`）。
 6. **副作用账本**：可能产生外部副作用的调用必须先提交 `operations` 的 `Executing` 记录，才能发起调用；重启对账发现 `Executing` 必置 `Unknown`，**禁止自动重放**，对应 Task 转 `NeedsHumanCheck`。
 7. **审批与锁**：进入 `WaitingApproval` 必须释放资源锁；批准后重新抢锁 + 校验 Worktree `HEAD` + 原子消费 30 秒一次性票据；`HEAD` 漂移或出现未预期变更时不允许放行，转 `NeedsHumanCheck`。
-8. **引擎边界**：ACP/MCP 只用官方 Rust SDK，不自实现协议。子进程一律 `env_clear()` + 显式白名单环境变量；关闭 Session 必须回收整棵进程树，不能只 kill 直接子进程。
+8. **引擎边界**：ACP/MCP 只用官方 Rust SDK，不自实现协议。子进程一律 `env_clear()` + 显式白名单环境变量（Windows 还需 `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` / `TEMP` / `TMP`，只设 `HOME` 不构成隔离）；可执行文件必须按平台解析（Windows 上 npm 装的是 `npx.cmd`，需按 `PATHEXT` 试扩展名）；关闭 Session 必须回收整棵进程树，不能只 kill 直接子进程（Windows 使用 `taskkill /T /F`：Job Object 的 API 全是 `unsafe`，本仓库禁止 unsafe）。
 9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
 10. **取消传播**：从 Phase 1 起统一使用 `CancellationToken`，传播到所有长生命周期异步流程（ACP 子进程、ModelProvider 请求与流式响应、Tool Loop、Session 生命周期），并定义取消时的资源清理顺序。Phase 0 不要求实现该机制。
 
