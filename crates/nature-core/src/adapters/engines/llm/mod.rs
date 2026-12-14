@@ -21,6 +21,7 @@ pub mod capability;
 pub mod config;
 mod stream;
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -232,7 +233,7 @@ impl LlmSession {
             request = request.bearer_auth(key);
         }
 
-        let mut response = request.send().await.map_err(|error| {
+        let mut response = self.cancellable(request.send()).await?.map_err(|error| {
             if error.is_timeout() {
                 AgentError::Timeout {
                     millis: u64::try_from(self.config.request_timeout_value().as_millis())
@@ -260,13 +261,11 @@ impl LlmSession {
         let mut decoder = SseDecoder::default();
         let mut calls = ToolCallBuffer::default();
         let mut text = String::new();
+        let mut finish_reason = None;
         let mut done = false;
 
         while !done {
-            if self.cancel.is_cancelled() {
-                return Err(AgentError::Cancelled);
-            }
-            let chunk = match response.chunk().await {
+            let chunk = match self.cancellable(response.chunk()).await? {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(error) => {
@@ -282,11 +281,19 @@ impl LlmSession {
                     });
                 }
             };
-            done = self.consume(decoder.push(&chunk), &mut calls, &mut text, sink)?;
+            let lines = decoder
+                .push(&chunk)
+                .map_err(|reason| AgentError::Protocol { reason })?;
+            done = self.consume(lines, &mut calls, &mut text, &mut finish_reason, sink)?;
         }
         if !done {
-            self.consume(decoder.finish(), &mut calls, &mut text, sink)?;
+            let lines = decoder
+                .finish()
+                .map_err(|reason| AgentError::Protocol { reason })?;
+            self.consume(lines, &mut calls, &mut text, &mut finish_reason, sink)?;
         }
+
+        check_finish_reason(finish_reason.as_deref(), &text)?;
 
         Ok(Turn {
             text,
@@ -296,12 +303,27 @@ impl LlmSession {
         })
     }
 
+    /// Awaits `future` unless the turn is cancelled first.
+    ///
+    /// Checking the token between chunks is not enough: a provider that stops sending bytes
+    /// mid-stream never reaches the next check, so `cancel()` would wait for the request timeout
+    /// instead of ending the turn. The same applies to the initial request and to a tool call the
+    /// model asked for, which can run for a long time.
+    async fn cancellable<T>(&self, future: impl Future<Output = T>) -> Result<T, AgentError> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(AgentError::Cancelled),
+            value = future => Ok(value),
+        }
+    }
+
     /// Applies decoded lines; returns whether the stream said it was done.
     fn consume(
         &self,
         lines: Vec<SseLine>,
         calls: &mut ToolCallBuffer,
         text: &mut String,
+        finish_reason: &mut Option<String>,
         sink: &EventSink,
     ) -> Result<bool, AgentError> {
         for line in lines {
@@ -320,6 +342,10 @@ impl LlmSession {
             }
             if !delta.tool_calls.is_empty() {
                 calls.absorb(&delta.tool_calls);
+            }
+            if delta.finish_reason.is_some() {
+                *finish_reason = delta.finish_reason;
+                return Ok(true);
             }
         }
         Ok(false)
@@ -398,7 +424,7 @@ impl LlmSession {
             normalized_name: tool.name.clone(),
             arguments_json: call.arguments.clone(),
         };
-        let outcome = match executor.execute(&request).await {
+        let outcome = match self.cancellable(executor.execute(&request)).await? {
             Ok(outcome) => outcome,
             // A denial ends the turn: continuing would let the model retry a call the policy
             // already refused.
@@ -446,6 +472,21 @@ impl LlmSession {
             messages.push(message);
         }
     }
+
+    /// Number of messages recorded so far, used as a rollback checkpoint.
+    fn history_len(&self) -> usize {
+        self.messages
+            .lock()
+            .map(|messages| messages.len())
+            .unwrap_or(0)
+    }
+
+    /// Drops every message recorded after a checkpoint.
+    fn rollback_to(&self, checkpoint: usize) {
+        if let Ok(mut messages) = self.messages.lock() {
+            messages.truncate(checkpoint);
+        }
+    }
 }
 
 #[async_trait]
@@ -465,6 +506,7 @@ impl AgentSession for LlmSession {
             });
         }
 
+        let checkpoint = self.history_len();
         let sink = EventSink::new(event_tx);
         self.push_message(Message {
             role: "user",
@@ -474,6 +516,12 @@ impl AgentSession for LlmSession {
         });
 
         let result = self.run_turns(&sink).await;
+        if result.is_err() {
+            // A turn that did not finish must not stay in the transcript. A half-written assistant
+            // message with `tool_calls` and no matching `tool` replies makes every later request
+            // invalid, and the caller was told the turn failed.
+            self.rollback_to(checkpoint);
+        }
         match &result {
             Ok(_) => sink.send(AgentEvent::Completed),
             Err(error) => sink.send(AgentEvent::Failed {
@@ -618,6 +666,29 @@ fn startup_failed(engine_id: &str, reason: String) -> AgentError {
         engine: engine_id.to_string(),
         reason,
     })
+}
+
+/// Rejects a turn the provider truncated or filtered.
+///
+/// `length` and `content_filter` close the stream exactly like `stop`, so "the stream ended" is
+/// not the same claim as "the answer is complete". Returning the partial text as a normal
+/// completion hands the caller a truncated answer it cannot detect.
+///
+/// Other reasons are accepted: providers add new ones, and rejecting an unknown value would break
+/// an endpoint that works.
+fn check_finish_reason(reason: Option<&str>, text: &str) -> Result<(), AgentError> {
+    match reason {
+        Some("length") => Err(AgentError::Protocol {
+            reason: format!(
+                "the provider stopped at the token limit (finish_reason=length) after {} characters; the answer is incomplete",
+                text.chars().count()
+            ),
+        }),
+        Some("content_filter") => Err(AgentError::Protocol {
+            reason: "the provider withheld the answer (finish_reason=content_filter)".to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Extracts `error.message` from a provider error body, bounded and without echoing the prompt.

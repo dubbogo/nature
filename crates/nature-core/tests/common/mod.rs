@@ -23,6 +23,11 @@ use tokio::net::{TcpListener, TcpStream};
 pub enum Reply {
     /// An SSE stream, one `data:` frame per element, terminated by `[DONE]`.
     Sse(Vec<String>),
+    /// The same stream, written in pieces of at most `bytes` bytes.
+    ///
+    /// A real network delivers arbitrary byte ranges, so a multi-byte character can straddle two
+    /// reads. Writing the payload whole would hide that from the decoder under test.
+    SseSplit { frames: Vec<String>, bytes: usize },
     /// An error status with a JSON body.
     Status(u16, String),
     /// Accept the connection and never answer, so the client can only time out.
@@ -101,6 +106,10 @@ async fn serve(
             let payload = render_sse(&frames);
             write_response(&mut stream, 200, "text/event-stream", &payload).await;
         }
+        Reply::SseSplit { frames, bytes } => {
+            let payload = render_sse(&frames);
+            write_split_response(&mut stream, &payload, bytes).await;
+        }
         Reply::Status(status, body) => {
             write_response(&mut stream, status, "application/json", &body).await;
         }
@@ -165,6 +174,29 @@ async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str,
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// Writes the same response as [`write_response`], but the body leaves in pieces.
+///
+/// `bytes` is the maximum piece size, so a value of 2 splits a three-byte character across two
+/// writes. `yield_now` gives the client a chance to read between pieces instead of receiving one
+/// coalesced buffer.
+async fn write_split_response(stream: &mut TcpStream, body: &str, bytes: usize) {
+    let head = format!(
+        "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    for piece in body.as_bytes().chunks(bytes.max(1)) {
+        if stream.write_all(piece).await.is_err() {
+            return;
+        }
+        let _ = stream.flush().await;
+        tokio::task::yield_now().await;
+    }
     let _ = stream.flush().await;
 }
 

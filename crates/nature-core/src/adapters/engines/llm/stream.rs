@@ -27,44 +27,54 @@ pub(super) enum SseLine {
 /// Only `data:` lines matter for this protocol; `event:`, `id:`, retry hints and `:` comments are
 /// skipped rather than rejected, because providers add them freely and none of them change the
 /// payload.
+///
+/// The buffer holds **bytes**, not text. A chunk boundary can fall inside a multi-byte character,
+/// and decoding each chunk on its own replaces both halves with U+FFFD — a JSON parser cannot
+/// repair that, so the damage would reach the caller as corrupted text. A line is decoded only
+/// after its terminating newline arrives, which reassembles the character first.
 #[derive(Debug, Default)]
 pub(super) struct SseDecoder {
-    buffer: String,
+    buffer: Vec<u8>,
 }
 
 impl SseDecoder {
     /// Consumes one chunk and returns the lines it completed.
     ///
-    /// Bytes are read as UTF-8 lossily: a chunk boundary can split a multi-byte character, and the
-    /// alternative (buffering raw bytes until the newline) buys nothing here since the payload is
-    /// JSON that is re-validated on parse anyway.
-    pub(super) fn push(&mut self, chunk: &[u8]) -> Vec<SseLine> {
-        self.buffer.push_str(&String::from_utf8_lossy(chunk));
+    /// Invalid UTF-8 in a completed line is a protocol error rather than something to repair: the
+    /// payload is JSON, and text that was never received correctly has no correct reading.
+    pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseLine>, String> {
+        self.buffer.extend_from_slice(chunk);
         let mut lines = Vec::new();
-        while let Some(position) = self.buffer.find('\n') {
-            let raw: String = self.buffer.drain(..=position).collect();
-            if let Some(line) = classify(raw.trim_end_matches(['\n', '\r'])) {
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let raw: Vec<u8> = self.buffer.drain(..=position).collect();
+            // The drained byte slice includes the newline that ended the line; `classify` strips a
+            // preceding CR.
+            let line = std::str::from_utf8(&raw[..raw.len() - 1])
+                .map_err(|error| format!("stream is not valid UTF-8: {error}"))?;
+            if let Some(line) = classify(line) {
                 lines.push(line);
             }
         }
-        lines
+        Ok(lines)
     }
 
     /// Flushes a trailing line that arrived without its newline.
     ///
     /// A provider that omits the final newline would otherwise lose the last chunk, which is
     /// exactly the chunk carrying `finish_reason` or the last argument fragment.
-    pub(super) fn finish(&mut self) -> Vec<SseLine> {
+    pub(super) fn finish(&mut self) -> Result<Vec<SseLine>, String> {
         let raw = std::mem::take(&mut self.buffer);
-        match classify(raw.trim_end_matches(['\n', '\r'])) {
-            Some(line) => vec![line],
-            None => Vec::new(),
+        if raw.is_empty() {
+            return Ok(Vec::new());
         }
+        let line = std::str::from_utf8(&raw)
+            .map_err(|error| format!("stream is not valid UTF-8: {error}"))?;
+        Ok(classify(line).into_iter().collect())
     }
 }
 
 fn classify(line: &str) -> Option<SseLine> {
-    let payload = line.strip_prefix("data:")?;
+    let payload = line.trim_end_matches(['\n', '\r']).strip_prefix("data:")?;
     let payload = payload.trim();
     if payload == "[DONE]" {
         return Some(SseLine::Done);
@@ -84,8 +94,12 @@ pub(super) struct Delta {
     pub reasoning: Option<String>,
     /// Tool-call fragments in this chunk.
     pub tool_calls: Vec<ToolCallDelta>,
-    /// Whether the provider says this choice is finished.
-    pub finished: bool,
+    /// `finish_reason` exactly as the provider spelled it, when this chunk carried one.
+    ///
+    /// Kept as text rather than a boolean: `length` and `content_filter` end the stream like `stop`
+    /// does, but the turn is truncated, and treating them as a normal completion silently hands
+    /// back a partial answer.
+    pub finish_reason: Option<String>,
 }
 
 /// One fragment of a tool call.
@@ -107,7 +121,10 @@ impl Delta {
     /// Whether this chunk carried nothing worth reporting.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.text.is_none() && self.reasoning.is_none() && self.tool_calls.is_empty()
+        self.text.is_none()
+            && self.reasoning.is_none()
+            && self.tool_calls.is_empty()
+            && self.finish_reason.is_none()
     }
 }
 
@@ -147,16 +164,17 @@ pub(super) fn parse_delta(payload: &str, reasoning_field: Option<&str>) -> Resul
         .map(|calls| calls.iter().filter_map(parse_tool_call_delta).collect())
         .unwrap_or_default();
 
-    let finished = choice
+    let finish_reason = choice
         .get("finish_reason")
-        .map(|reason| !reason.is_null())
-        .unwrap_or(false);
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string);
 
     Ok(Delta {
         text,
         reasoning,
         tool_calls,
-        finished,
+        finish_reason,
     })
 }
 
@@ -259,9 +277,11 @@ mod tests {
     #[test]
     fn payload_split_across_chunks_is_not_parsed_early() {
         let mut decoder = SseDecoder::default();
-        let first = decoder.push(br#"data: {"choices":[{"delta":{"con"#);
+        let first = decoder
+            .push(br#"data: {"choices":[{"delta":{"con"#)
+            .expect("valid UTF-8");
         assert!(first.is_empty(), "an incomplete line must not be emitted");
-        let second = decoder.push(b"tent\":\"hi\"}}]}\n\n");
+        let second = decoder.push(b"tent\":\"hi\"}}]}\n\n").expect("valid UTF-8");
         assert_eq!(
             second,
             vec![SseLine::Data(
@@ -270,21 +290,95 @@ mod tests {
         );
     }
 
+    /// Four three-byte characters, spelled as escapes because this repository keeps Han
+    /// characters out of source files: U+4E2D U+6587 U+5185 U+5BB9.
+    const CJK: &str = "\u{4e2d}\u{6587}\u{5185}\u{5bb9}";
+
+    #[test]
+    fn a_multibyte_character_split_across_chunks_is_reassembled() {
+        // Every character is three bytes, so a split inside one is exactly the case that a
+        // per-chunk lossy decode turns into U+FFFD.
+        let payload =
+            format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{CJK}\"}}}}]}}\n\n");
+        let frame = payload.as_bytes();
+        let split = frame
+            .windows(2)
+            .position(|pair| pair == [0xE4, 0xB8])
+            .expect("the frame contains the character")
+            + 1;
+
+        let mut decoder = SseDecoder::default();
+        let mut lines = decoder.push(&frame[..split]).expect("valid prefix");
+        lines.extend(decoder.push(&frame[split..]).expect("valid suffix"));
+
+        assert_eq!(lines.len(), 1);
+        let SseLine::Data(payload) = &lines[0] else {
+            panic!("expected a data line, got {:?}", lines[0]);
+        };
+        assert!(
+            !payload.contains('\u{FFFD}'),
+            "a split character must not become a replacement character: {payload}"
+        );
+        let delta = parse_delta(payload, None).expect("parses");
+        assert_eq!(delta.text.as_deref(), Some(CJK));
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_protocol_error() {
+        let mut decoder = SseDecoder::default();
+        // 0xFF is never a valid UTF-8 lead byte, so this is corruption rather than a split.
+        let error = decoder
+            .push(b"data: {\"choices\":[]}\xff\n")
+            .expect_err("corrupted bytes cannot be decoded");
+        assert!(
+            error.contains("not valid UTF-8"),
+            "unexpected error: {error}"
+        );
+    }
+
     #[test]
     fn done_sentinel_and_other_fields_are_classified() {
         let mut decoder = SseDecoder::default();
-        let lines = decoder.push(b": keep-alive\nevent: message\ndata: [DONE]\n");
+        let lines = decoder
+            .push(b": keep-alive\nevent: message\ndata: [DONE]\n")
+            .expect("valid UTF-8");
         assert_eq!(lines, vec![SseLine::Done]);
     }
 
     #[test]
     fn a_trailing_line_without_newline_is_flushed() {
         let mut decoder = SseDecoder::default();
-        assert!(decoder.push(b"data: {\"choices\":[]}").is_empty());
+        assert!(
+            decoder
+                .push(b"data: {\"choices\":[]}")
+                .expect("valid UTF-8")
+                .is_empty()
+        );
         assert_eq!(
-            decoder.finish(),
+            decoder.finish().expect("valid UTF-8"),
             vec![SseLine::Data("{\"choices\":[]}".to_string())]
         );
+    }
+
+    #[test]
+    fn finish_reason_is_kept_verbatim() {
+        let delta = parse_delta(
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            None,
+        )
+        .expect("parses");
+        assert_eq!(delta.finish_reason.as_deref(), Some("length"));
+        assert!(!delta.is_empty(), "a finish_reason is information");
+    }
+
+    #[test]
+    fn a_null_finish_reason_is_not_a_completion() {
+        let delta = parse_delta(
+            r#"{"choices":[{"delta":{"content":"x"},"finish_reason":null}]}"#,
+            None,
+        )
+        .expect("parses");
+        assert_eq!(delta.finish_reason, None);
     }
 
     #[test]
