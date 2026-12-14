@@ -57,7 +57,7 @@ Dependencies point inward only: `contracts/` depends on no infrastructure crate,
 | Phase | Content |
 | --- | --- |
 | Phase 0 | Skeleton, contracts, Task FSM, EffortRouter, architecture checker |
-| Phase 1 | Dual engines (ACP + ModelProvider) |
+| Phase 1 | Dual engines (ACP + ModelProvider) and unified cancellation |
 | Phase 2 | MCP and scoped-token permissions |
 | Phase 3 | Dual lanes and scheduling |
 | Phase 4 | Persistence and safe recovery (**the first MVP ends here**) |

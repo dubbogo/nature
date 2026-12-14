@@ -5,15 +5,15 @@
 
 ## 1. 分层
 
-```
+```text
 crates/nature-core/src/
-├── contracts/   Ports（AgentEnginePort / AgentSession / PermissionHandler）、
+├── contracts/   Ports（AgentEnginePort / AgentSession / PermissionHandler / ToolExecutor）、
 │                模型（Lane / EffortTier / TaskStatus / *Id）、
 │                事件（AgentEvent / DomainEvent）、权限、分层错误
 ├── domain/      确定性领域逻辑：Task 状态机
-├── kernel/      本地规则与策略：EffortRouter
+├── kernel/      本地规则与策略：EffortRouter、Engine 路由策略、工具名归一化、fail-closed 权限策略
 ├── runtime/     （Phase 3+）Chat Lane / Task Lane / 调度 / 锁 / 审批 / 恢复
-├── adapters/    （Phase 1+）Engine、MCP、storage、sandbox、channels
+├── adapters/    （Phase 1+）Engine（ACP / ModelProvider）、MCP、storage、sandbox、channels
 └── bootstrap/   配置加载；composition_root.rs（Phase 1+）是唯一装配点
 ```
 
@@ -29,8 +29,9 @@ crates/nature-core/src/
 | `bootstrap` | `contracts`、`domain`、`kernel`、`runtime`；**仅 `composition_root.rs` 可再用 `adapters`** | 除装配点外，bootstrap 不得命名具体 Adapter |
 | `main.rs` | `contracts`、`bootstrap` | 只加载配置并启动 |
 
-这些规则不是约定，而是由 `tools/archcheck`（`cargo run --locked --quiet -p nature-archcheck`）校验。
-它读取的不是 `use` 语句，而是剥离注释与字面量之后的整份代码：表达式里的
+这些规则不是约定，而是由 `tools/archcheck`（二进制 `nature-archcheck`，
+`cargo run --locked --quiet -p nature-archcheck`）校验。门禁按代码判定，不按 `use` 语句判定：
+它读取剥离注释与字面量之后的整份代码，表达式里的
 `crate::adapters::storage::SqliteRepo::new()`、`super::super::adapters` 与
 `use crate::adapters::storage;` 被同等对待（`super` 按**书写位置**的模块路径解析，
 内联 `mod name { … }` 块算作一个层级，所以块内的 `super` 从块出发计数，模块名按 Unicode
@@ -40,7 +41,7 @@ crates/nature-core/src/
 别名按书写处的模块解析——否则换个写法就能绕过依赖方向。
 宏 token tree 是例外：`macro_rules!` 定义体与 `name!( … )` 调用体里的 `mod` 只在展开处成立，
 其中的 `super` 因展开点未定而不判定（门禁不展开宏，属已知覆盖缺口），但 `crate::` 路径仍判定。
-脚本同时检查：
+门禁同时检查：
 
 - `contracts/` 中不出现 `sqlx` / `rusqlite` / `reqwest` / `rmcp` / `agent_client_protocol`、
   `SqlitePool` / `SqliteConnection` / `Transaction<` / `Row`——注释与字符串里的同名词不算，
@@ -48,12 +49,14 @@ crates/nature-core/src/
 - `contracts/` 只引用 §4.6 允许的外部 crate（`use` 与内联路径都检查）；
 - 存储驱动只出现在 `adapters/storage/`；
 - `bootstrap/` 中只有 `composition_root.rs` 可以依赖 `adapters/`；
-- `crates/` 下**每个**产品 crate 的 `Cargo.toml` 都落在规格 §16 的 Phase 0 允许清单内；
+- `crates/` 下**每个**产品 crate 的直接依赖都落在**当前阶段**的允许清单内（阶段取自根
+  `Cargo.toml` 的 `[workspace.metadata.nature] phase`，清单见 `tools/archcheck` 的
+  `PHASE_SCOPES`，与规格 §15.2、§16 一一对应）；
 - 扫描范围按目录发现：`crates/` 下每个声明了 `Cargo.toml` 的目录都逐个扫描，不硬编码 crate 名；
   缺 `src/` 的 crate 目录直接失败，不会退化成「扫描 0 个文件」；`tools/` 是工具 crate，不扫描；
 - 根 `Cargo.toml` 声明 `exclude = ["reference"]`（快照不参与编译）。
 
-**如何验证门禁本身有效**：在临时副本里注入一条违规，脚本必须 `exit 1`。只跑一次绿是不够的
+**如何验证门禁本身有效**：在临时副本里注入一条违规，门禁必须 `exit 1`。只跑一次绿是不够的
 ——门禁失效时它照样是绿的。`tools/archcheck/FIXTURES.md` 记录了每条检查对应的语料用例，
 以及「把该项检查改坏后，哪个用例会失败」的负控矩阵。
 
@@ -75,27 +78,29 @@ crates/nature-core/src/
 | --- | --- | --- |
 | `Created` | `Queued` | Task 入队 |
 | `Created` | `Cancelled` | 入队前被取消 |
-| `Queued` | `Running` | 调度器成功获取资源 |
+| `Queued` | `Running` | Scheduler 成功获取全部资源锁并完成启动校验 |
 | `Queued` | `Cancelled` | 排队中被取消 |
 | `Running` | `WaitingApproval` | 需要人工审批（此时释放资源锁） |
 | `Running` | `Completed` | 执行成功 |
 | `Running` | `Failed` | 执行失败 |
 | `Running` | `Cancelled` | 取消流程完成 |
 | `Running` | `NeedsHumanCheck` | 无法安全自动恢复 |
-| `WaitingApproval` | `Running` | 审批通过 + 锁重获 + 工作区校验通过 |
-| `WaitingApproval` | `Queued` | 审批通过但锁等待超时 |
+| `WaitingApproval` | `Queued` | 审批通过，等待 Scheduler 重新调度（锁等待超时同样回到 `Queued`） |
 | `WaitingApproval` | `NeedsHumanCheck` | 工作区漂移或恢复条件不满足 |
 | `WaitingApproval` | `Cancelled` | 审批期间被取消 |
 | `NeedsHumanCheck` | `Queued` | 人工决定恢复且重新校验通过 |
 | `NeedsHumanCheck` | `Cancelled` | 人工决定取消 |
 
-终态（`Completed` / `Failed` / `Cancelled`）没有任何出边。
+共 14 条合法边，与规格 §8.2 的表逐条对应。终态（`Completed` / `Failed` / `Cancelled`）没有任何出边。
+`WaitingApproval` **没有**到 `Running` 的边：审批通过只能回到 `Queued`，由 Scheduler 重新抢锁并重新校验，
+Approval Handler 不得直接启动 Task（规格 §8.1、§10.3）。
 `NeedsHumanCheck` **不是**终态，但没有到 `Running` 的直接边：人工恢复必须先回到 `Queued`，
 重新走资源获取与工作区校验，不允许从挂起点盲目续跑。
 
-两个容易写错的点，都有专门的回归测试：
+三个容易写错的点，都有专门的回归测试：
 
 - `Running -> Queued` 不合法（只能经 `WaitingApproval` / `NeedsHumanCheck` 回到队列）；
+- `WaitingApproval -> Running` 不合法（见上）；
 - 自迁移（`X -> X`）一律不合法。
 
 ## 4. EffortRouter
@@ -131,16 +136,17 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 `true`。降级语义由 `tests/mock_engine_set_effort.rs` 用 Mock Engine 验证：不支持时返回
 `Ok(())`、档位不生效、后续 `prompt` 仍然可用。
 
-## 5. 数据目录
+## 5. 配置与数据目录
 
-`bootstrap/config.rs` 只解析数据目录（规格 §3.3）：
+`bootstrap/config.rs` 只做环境变量到纯值配置的映射（规格 §3.3），不命名任何适配器类型：
 
-- 优先 `NATURE_DATA_DIR`，否则 `~/.nature/workspace`；
-- 数据库路径 `${data_dir}/nature.db`；
+- 数据目录：优先 `NATURE_DATA_DIR`，否则 `~/.nature/workspace`；数据库路径 `${data_dir}/nature.db`；
+- Engine 路由：`NATURE_ENGINE_CHAT` / `NATURE_ENGINE_TASK`（以及可选的 `*_FALLBACK_*`），非法 id 在加载期报错；
+- 模型供应商：`NATURE_LLM_BASE_URL` / `NATURE_LLM_MODEL` / `NATURE_LLM_API_KEY_ENV` / `NATURE_LLM_PROVIDER`，端点与模型必须成对出现；
 - 仓库内的 `workspace/` 只是本地开发占位目录，不是生产默认值；
 - 测试一律用 `tempfile::TempDir`，不碰用户默认目录。
 
-配置文件的 TOML 解析等到确实需要时再引入（Phase 0 不为此添加依赖）。
+配置文件（TOML/JSON）的解析等到确实需要时再引入；当前阶段不为此添加依赖，引入时按规格 §15.2 走依赖相位化。
 
 ## 6. 阶段落点
 
@@ -148,6 +154,7 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 | --- | --- | --- |
 | 契约、Task FSM、EffortRouter、架构检查 | Phase 0 | 已实现 |
 | ACP / ModelProvider 双引擎 | Phase 1 | `adapters/engines/` |
+| 统一取消机制（`CancellationToken` 传播） | Phase 1 | `adapters/engines/{acp,llm}/`、Session 生命周期 |
 | MCP 与 Scoped Token | Phase 2 | `adapters/mcp/`、`runtime/` 权限强制点 |
 | 双 Lane 与调度 | Phase 3 | `runtime/{chat_lane,task_lane,chat_pool}` |
 | 持久化、锁、审批、账本、恢复 | Phase 4 | `adapters/storage/`、`runtime/{resource_lock,approval_gate,recovery}` |

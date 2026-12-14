@@ -56,7 +56,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 | 阶段 | 内容 |
 | --- | --- |
 | Phase 0 | 骨架、contracts、Task FSM、EffortRouter、架构门禁 |
-| Phase 1 | 双引擎（ACP + ModelProvider） |
+| Phase 1 | 双引擎（ACP + ModelProvider）与统一取消机制 |
 | Phase 2 | MCP 与 Scoped Token 权限 |
 | Phase 3 | 双 Lane 与调度 |
 | Phase 4 | 持久化与安全恢复（**第一个 MVP 到此为止**） |

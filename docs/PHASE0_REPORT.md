@@ -64,28 +64,32 @@ tools/archcheck/tests/fixtures_corpus.rs
 
 ## 5. Task 状态机
 
-15 条合法边，与规格 §8.2 表逐条一致（`LEGAL_TRANSITIONS` 与 `is_allowed` 由测试逐项比对）：
+14 条合法边，与规格 §8.2 表逐条一致（`LEGAL_TRANSITIONS` 与 `is_allowed` 由测试逐项比对）：
 
 | 当前 | 目标 | 条件 |
 | --- | --- | --- |
 | `Created` | `Queued` | 入队 |
 | `Created` | `Cancelled` | 入队前取消 |
-| `Queued` | `Running` | 调度器获取资源成功 |
+| `Queued` | `Running` | Scheduler 获取全部资源锁并完成启动校验 |
 | `Queued` | `Cancelled` | 排队中被取消 |
 | `Running` | `WaitingApproval` | 需要人工审批（此时释放资源锁） |
 | `Running` | `Completed` | 执行成功 |
 | `Running` | `Failed` | 执行失败 |
 | `Running` | `Cancelled` | 取消流程完成 |
 | `Running` | `NeedsHumanCheck` | 无法安全自动恢复 |
-| `WaitingApproval` | `Running` | 审批通过 + 重抢锁 + 工作区校验通过 |
-| `WaitingApproval` | `Queued` | 审批通过但锁等待超时 |
+| `WaitingApproval` | `Queued` | 审批通过，等待 Scheduler 重新调度（锁等待超时同样回到 `Queued`） |
 | `WaitingApproval` | `NeedsHumanCheck` | 工作区漂移或恢复条件不满足 |
 | `WaitingApproval` | `Cancelled` | 审批期间取消 |
 | `NeedsHumanCheck` | `Queued` | 人工决定恢复且重新校验通过 |
 | `NeedsHumanCheck` | `Cancelled` | 人工决定取消 |
 
+> 更正记录（2026-12-14）：本报告初版按当时的实现记录为 15 条边，多出的一条是
+> `WaitingApproval -> Running`。它与规格 §8.1「审批通过后只能回到 `Queued`，不能直接转为
+> `Running`」冲突，已从状态机移除并补回归测试
+> `tests/task_fsm.rs::waiting_approval_cannot_jump_to_running`；上表为修正后的 14 条。
+
 终态 `Completed` / `Failed` / `Cancelled` 没有出边；非法迁移返回 `TaskError::IllegalTransition`
-且**不改变内部状态**；`Running -> Queued` 与自迁移 `X -> X` 均不合法（各有回归测试）。
+且**不改变内部状态**；`Running -> Queued`、`WaitingApproval -> Running` 与自迁移 `X -> X` 均不合法（各有回归测试）。
 `NeedsHumanCheck` 是挂起态而非终态，且没有直达 `Running` 的边。
 
 ## 6. EffortRouter
@@ -111,7 +115,8 @@ Chat 不默认升到 `High`（交互优先首字延迟；重推理应派发到 T
 
 ## 8. 依赖与边界
 
-产品 crate 实际依赖（`cargo tree -p nature-core --depth 1`）：
+Phase 0 当时的产品 crate 依赖（`cargo tree -p nature-core --depth 1`，统计于验证 commit；Phase 1 已按规格 §16 追加
+`agent-client-protocol`、`tokio-util`、`reqwest` 等，当前清单以 `Cargo.toml` 与 [CHANGELOG.md](../CHANGELOG.md) 为准）：
 
 | 依赖 | 用途 |
 | --- | --- |
@@ -128,8 +133,10 @@ Chat 不默认升到 `High`（交互优先首字延迟；重推理应派发到 T
 （MIT OR Apache-2.0），只服务构建与门禁，不被 `crates/` 引用。
 
 架构检查边界：分层依赖方向（§3.2 第 1～4、6、7 条）、`contracts/` 纯度（§4.6）、存储驱动位置
-（第 5 条）、每 crate 的 Phase 0 依赖范围（§16）、workspace `exclude`。第 8 条（权限强制点）与
-第 9 条（`CancellationToken` 传播）是运行期语义，静态路径检查证明不了，随 Phase 2 / 3 的机制实现。
+（第 5 条）、每 crate 的依赖允许清单（§15.2；本报告写作时尚未相位化，现由 `PHASE_SCOPES` 按根
+`Cargo.toml` 的 `phase` 选择）、workspace `exclude`。第 8 条（权限强制点）与第 9 条（协作式取消 /
+`CancellationToken` 传播）是运行期语义，静态路径检查证明不了：前者随 Phase 2 的权限拦截器验证，
+后者自 Phase 1 引入 `tokio-util` 起随 Engine 与 Session 生命周期实现并测试。
 
 ## 9. 测试与验收结果
 
@@ -143,6 +150,9 @@ cargo run --locked --quiet -p nature-archcheck                     # 14 source f
 测试分布：`nature-core` 集成测试 37（`task_fsm` 8、`effort_router` 8、`mock_engine_set_effort` 4、
 `agent_event` 8、`config` 9）；`nature-archcheck` 单测 41；语料 3（29 组用例，26 条负控）。
 CI 四个 job（fmt / clippy / test / architecture）与上述命令一一对应。
+
+> 以上数字对应验证 commit `fc0e90a`。2026-12-14 为修复 `WaitingApproval -> Running` 非法边补了
+> 1 个 `task_fsm` 回归用例，该文件现为 9 个用例；其余测试未改动。
 
 ## 10. 尚未实现（按规格排除）
 

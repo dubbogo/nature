@@ -15,16 +15,15 @@
   （`bootstrap/config.rs`）、唯一装配点（`bootstrap/composition_root.rs`）与架构门禁二进制。
   注册表默认登记 `acp:claude-code` 与 `acp:codex`；配了模型供应商时加登记 `llm:openai` 或
   `llm:openai-compatible`。没有审批流，因此任何工具调用都会被拒（fail-closed）；仍没有持久化与调度器。
-- 不要声称某个未落地的 Phase 1+ 模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段，
-  §18 定义 Phase 0 的交付物与验收命令。
+- 不要声称某个未落地的 Phase 1+ 模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段与交付物，§18 是 Phase 0 当时的执行任务与验收命令（规格本身贯穿 Phase 0～6，不随阶段作废）。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
 
 ## 目录结构
 
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
-- 根目录：`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`。
-- `docs/`：项目文档唯一存放位置。`docs/PROJECT_SPEC.md` 是规格；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
+- 根目录分两类：**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）与**入口三件套**（`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`，与本文件一起构成「改代码前必读」的一层）。
+- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
@@ -50,16 +49,19 @@
 7. **审批与锁**：进入 `WaitingApproval` 必须释放资源锁；批准后重新抢锁 + 校验 Worktree `HEAD` + 原子消费 30 秒一次性票据；`HEAD` 漂移或出现未预期变更时不允许放行，转 `NeedsHumanCheck`。
 8. **引擎边界**：ACP/MCP 只用官方 Rust SDK，不自实现协议。子进程一律 `env_clear()` + 显式白名单环境变量；关闭 Session 必须回收整棵进程树，不能只 kill 直接子进程。
 9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
-10. **取消传播**：所有长生命周期异步流程必须传播 `CancellationToken`，并定义取消时的资源清理顺序。
+10. **取消传播**：从 Phase 1 起统一使用 `CancellationToken`，传播到所有长生命周期异步流程（ACP 子进程、ModelProvider 请求与流式响应、Tool Loop、Session 生命周期），并定义取消时的资源清理顺序。Phase 0 不要求实现该机制。
 
-## 阶段边界（Phase 0 已交付，约束继续有效）
+## 阶段边界（当前 Phase 1）
 
-Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
+阶段目标与交付物以规格 §16 为准，依赖允许清单以根 `Cargo.toml` 的
+`[workspace.metadata.nature] phase` 为准；本文件不另维护一份清单，避免两处打架。
 
-- 不实现 ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate。
-- 不引入 `agent-client-protocol`、`rmcp`、`sqlx`、`axum`、`reqwest`、`sha2`。
+- 当前（Phase 1）**允许引入**：`tokio-util`、`agent-client-protocol`，以及 `reqwest`（仅 ModelProviderEngine 实际需要时）。
+- 当前**不得引入**：`rmcp`（Phase 2）、`sqlx`、`sha2`（Phase 4）、`axum`（Phase 6）。
+- 当前**不得实现**：MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate，以及 Chat Lane / Task Lane。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
+- Phase 0 的禁止项（ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate；`agent-client-protocol`、`tokio-util`）随 Phase 1 开场解除，但解除不等于可以跳过 Phase 1 的验收，见规格 §16。
 
 ## 架构门禁（固定门禁）
 
@@ -85,7 +87,7 @@ Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
 2. `contracts/` 的 Ports 纯度与外部 crate 白名单（规格 §4.6）；注释与字面量里的同名词不算，代码中以任何路径形式出现的都算。
 3. 存储驱动只出现在 `adapters/storage/`（规格 §11.1）。
 4. `bootstrap/` 中只有 `composition_root.rs` 可以引用 `adapters/`。
-5. 每个产品 crate 的直接依赖落在**当前阶段**的允许清单内（规格 §15.2、§16）。`tools/` 下的工具 crate 不受该清单限制，但不得被 `crates/` 引用。
+5. 每个产品 crate 的直接依赖落在**当前阶段**的允许清单内（规格 §15.2、§16）。清单判定覆盖 `[dependencies]`、`[dev-dependencies]`、`[build-dependencies]` 以及它们各自的 `[target.<spec>…]` 形式；`[workspace.dependencies]` 不计入，因为根上声明版本不构成产品 crate 的依赖，真正使用它的 crate 必须在自己的表里列名。`tools/` 下的工具 crate 不受该清单限制，但不得被 `crates/` 引用。
 
 **扩展契约（改门禁时必须同时做到）**
 
@@ -99,7 +101,7 @@ Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
 - 缺键 = Phase 0（最严的那一行）：漏写或写回退只会让门禁更严，不会放行后续阶段的依赖。
 - 取值必须是 0～6 的整数，非整数或超出范围都以 `exit 1` 失败，并打印允许的取值集合。
 - 引入新依赖的动作固定为三处同 PR：根 `Cargo.toml` 的 `phase`、`PHASE_SCOPES` 的对应行、规格 §15.2「引入阶段」列/§16 交付物。
-- 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为。
+- 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为；`v32_target_dep_denied`、`v33_target_dev_dep_denied`、`v34_build_dep_denied` 钉住三类非顶层依赖表的拒绝，`v35_phase_undeclared` 钉住「未声明阶段回退到 Phase 0」。
 
 ## 技术约束
 
@@ -110,7 +112,7 @@ Phase 0 期间不得出现的实现，仍然只能由对应 Phase 引入：
 
 ## 验收命令
 
-Phase 0（根目录执行，全部必须真实通过）：
+每个阶段验收（根目录执行，全部必须真实通过；Phase 0 的同一组命令见规格 §18.3）：
 
 ```
 cargo fmt --all -- --check
@@ -121,7 +123,7 @@ cargo run --locked --quiet -p nature-archcheck
 
 新增命令先确认在本地可复现，再写入本文件与 CI。
 
-CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `crates/` 下出现 `sqlx` 依赖时要求提交与 `SQLX_OFFLINE=true` 一致的 `.sqlx/`，当前 Phase 0 走 not-applicable 分支。它是 CI 附加门禁，不属于本地 Phase 0 验收命令。
+CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `crates/` 下出现 `sqlx` 依赖时要求提交与 `SQLX_OFFLINE=true` 一致的 `.sqlx/`；当前阶段还没有 `sqlx`，走 not-applicable 分支。它是 CI 附加门禁，不属于本地验收命令。
 
 ## 语言规则
 

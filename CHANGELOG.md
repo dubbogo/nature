@@ -78,7 +78,8 @@
 - 契约层 `contracts/`：`AgentEvent`（强类型、内部标签序列化）、`DomainEvent`、
   `Lane` / `EffortTier` / `TaskStatus` / `TaskId` 等模型、权限契约、7 个分层错误，
   以及 `AgentEnginePort` / `AgentSession` / `PermissionHandler` 三个 Ports。
-- `domain/task_fsm.rs`：按规格 §8.2 的 15 条合法迁移实现状态机，非法迁移返回
+- `domain/task_fsm.rs`：按规格 §8.2 实现状态机（当时记录为 15 条合法迁移，其中
+  `WaitingApproval -> Running` 后经 §8.1 校正为非法并移除，见本版 `Fixed`），非法迁移返回
   `TaskError::IllegalTransition` 且不改状态。
 - `kernel/effort_router.rs`：轨道 + 复杂度 + 显式指令 + 策略上限的路由，输出带原因的档位；
   配套 Mock Engine 验证 `set_effort` 降级语义（不支持时返回 `Ok(())`、不中断会话）。
@@ -109,6 +110,12 @@
   Phase 0，引入下一阶段依赖只能二选一：卡住，或把清单一次性放宽到所有阶段。回归语料升至 33 组
   （新增 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、
   `v31_phase_not_integer`），成功摘要按当前阶段输出。
+- 架构门禁的依赖解析覆盖全部四类依赖表：除 `[dependencies]` / `[dev-dependencies]` 外，
+  `[build-dependencies]` 与 `[target.<spec>…]` 下的三类表同样纳入阶段判定，条件表的诊断会标注
+  target；`[workspace.dependencies]` 明确不计入（根上声明版本不构成产品 crate 的依赖）。
+  此前 `crates/nature-core` 的 `[target.'cfg(unix)'.dependencies] rustix` 从未被检查，architecture
+  job 显示通过，而该依赖已经编译进产品。回归语料升至 37 组（新增 `v32_target_dep_denied`、
+  `v33_target_dev_dep_denied`、`v34_build_dep_denied`、`v35_phase_undeclared`）。
 - 架构门禁补齐 crate 别名归一：`use crate as k;`、`extern crate self as k;`、`use crate::{self as k}`、
   `pub use crate as k;` 之后，`k::adapters::…` 与 `crate::adapters::…` 同等判定，`k::*` 按所有已注册层
   展开；指向 `self` / `super` 的别名按书写处的模块解析，`::` 之后的同名词仍按路径段处理。此前别名会
@@ -167,11 +174,40 @@
 - 根许可证落款改为 `nature Authors`；`NOTICE` 记录快照归属与移植清单。
 - 根级与 `.github` 的 CRLF 文件统一为 LF（`LICENSE`、`CODE_OF_CONDUCT.md`、`CLAUDE.md`、`.github/dependabot.yml`）；快照 `reference/` 保持原样。
 
+### Fixed
+
+- **Task 状态机移除非法边 `WaitingApproval -> Running`**：规格 §8.1 规定审批通过后只能回到
+  `Queued`，由 Scheduler 重新抢锁并重新校验（§10.3、§17.4 同口径），但 `LEGAL_TRANSITIONS`
+  一直带着这条边，等于允许 Approval Handler 直接启动 Task。现已删除，合法边由 15 条收敛为 14 条，
+  `is_allowed` 与测试表同步；新增回归测试 `tests/task_fsm.rs::waiting_approval_cannot_jump_to_running`。
+- **文档与规格对齐**（`docs/PROJECT_SPEC.md` 为唯一需求事实源）：`ARCHITECTURE.md` 的状态机表、
+  门禁描述（二进制而非脚本、当前阶段依赖清单）与配置章节；`AGENTS.md` 的根目录清单、
+  「`docs/` 是文档默认位置」表述、取消传播的阶段边界、Phase 1 依赖允许范围；`docs/README.md`
+  的阅读顺序补入入口三件套；`CONTRIBUTING.md` 的当前阶段表述；`docs/PHASE0_REPORT.md`
+  的状态机边数更正与取消机制阶段。
+
+- ModelProviderEngine 的 Turn 语义补全（RFC 0012 §5.1、§5.5），四条都属于「调用方看着成功、
+  实际已经出错」的路径：
+  - **跨 chunk UTF-8**：SSE 解码改为按字节缓冲，只在行结束时解码；此前每个 chunk 独立
+    `from_utf8_lossy`，一个三字节字符被切断会在两侧各留一个 U+FFFD，而 JSON 解析无法修复。
+  - **取消传播**：`CancellationToken` 参与初始请求、流读取与工具执行的等待（`tokio::select!`，
+    为此 `tokio` 开启 `macros` feature）。此前只在 chunk 之间轮询，供应商中途停止发送数据时
+    `cancel()` 要等到请求超时才返回 `Timeout` 而不是 `Cancelled`。
+  - **失败 Turn 回滚**：失败的 prompt 不再把 user 消息留在历史里；此前失败留下的 user 消息
+    （以及缺配对的 assistant `tool_calls`）会进入下一次请求体，使后续请求无效。
+  - **截断判定**：`finish_reason=length` 与 `content_filter` 返回 `AgentError::Protocol` 并说明原因；
+    此前两者与 `stop` 一样被当作正常完成，调用方拿到截断答案却无法察觉。
+  - 测试：新增 `tests/llm_turn_semantics.rs`（五个用例，每个都做过回退负控），`stream.rs` 增加
+    跨 chunk 多字节字符、非法 UTF-8、`finish_reason` 保真三组单元测试。
+
 ### Removed
 
 - 移除从上游迁入的 `Cargo.toml` / `Cargo.lock`：前者指向不存在的 `pc-mate/` 成员，后者锁定 `rusqlite` 等与本项目技术决策冲突的依赖。两者由 Phase 0 按规格 §3.1 重新创建。
 
 ### Notes
 
-- Phase 0 已交付，Phase 1 未开始：仓库当前没有 Engine、持久化与调度实现，`cargo` 检查只覆盖
-  契约层与领域逻辑。后续阶段计划见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)。
+- Phase 0 已交付，Phase 1 进行中：契约层、Task FSM、EffortRouter 与架构门禁已落地；Phase 1 的
+  Engine 注册表、路由器、ACP Engine、ModelProviderEngine、统一装配点与取消机制已交付。持久化
+  （SQLite）、调度器、资源锁、审批与恢复尚未实现，属于 Phase 3～4。阶段进度见
+  [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，需求与验收口径见
+  [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。
