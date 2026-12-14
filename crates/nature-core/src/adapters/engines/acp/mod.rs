@@ -38,7 +38,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use async_trait::async_trait;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, info, warn};
 
@@ -318,20 +318,37 @@ impl AgentSession for AcpSession {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        // One deadline for the whole shutdown, not one per stage: the reply below waits on a
+        // driver that can be stuck writing to a child which stopped reading, and a budget that
+        // only starts after that wait would never bound the call it exists to bound.
+        let deadline = Instant::now() + self.shutdown_grace * 3;
+
         let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::Close { reply: reply_tx })
+        let sent = timeout_at(
+            deadline,
+            self.commands.send(Command::Close { reply: reply_tx }),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            // The driver is gone, so there is nothing left to reclaim, or its queue is stuck past
+            // the budget. Either way there is no useful state to wait for.
+            warn!(
+                session = %self.session_id,
+                "the close request could not be delivered within the shutdown budget"
+            );
+            return Ok(());
+        }
+        if timeout_at(deadline, reply_rx).await.is_err() {
+            warn!(
+                session = %self.session_id,
+                "the driver did not acknowledge the close request within the shutdown budget"
+            );
+        }
+        // The driver may have acknowledged and still be reclaiming the process tree.
+        if timeout_at(deadline, self.finished.notified())
             .await
             .is_err()
         {
-            return Ok(());
-        }
-        let _ = reply_rx.await;
-
-        // Wait for the driver to finish tearing the process down, bounded so close() cannot hang.
-        let budget = self.shutdown_grace * 3;
-        if timeout(budget, self.finished.notified()).await.is_err() {
             warn!(
                 session = %self.session_id,
                 "session close timed out waiting for the agent process to be reclaimed"
@@ -616,8 +633,8 @@ async fn serve_prompt(
                     });
                 }
                 Some(Command::Prompt { reply, .. }) => {
-                    let _ = reply.send(Err(AgentError::Protocol {
-                        reason: "a turn is already running on this session".to_string(),
+                    let _ = reply.send(Err(AgentError::SessionBusy {
+                        session_id: session_id.to_string(),
                     }));
                 }
                 None => {
@@ -1003,5 +1020,32 @@ mod tests {
             verified_tool(&request, None).is_err(),
             "an unnamed call with no announcement has nothing to authorize"
         );
+    }
+
+    /// A driver that stops draining its queue stands in for one blocked writing to a child that
+    /// no longer reads. `close()` must return within one budget regardless: a shutdown path that
+    /// waits on a wedged process is not bounded, and the grace period it advertises never applies.
+    #[tokio::test]
+    async fn close_is_bounded_even_when_the_driver_never_acknowledges() {
+        let (commands, _receiver) = mpsc::channel(COMMAND_QUEUE);
+        let session = AcpSession {
+            session_id: "session-1".to_string(),
+            closed: AtomicBool::new(false),
+            commands,
+            events: Arc::new(Mutex::new(None)),
+            finished: Arc::new(Notify::new()),
+            shutdown_grace: Duration::from_millis(50),
+        };
+
+        let started = Instant::now();
+        session.close().await.expect("close is best effort");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < session.shutdown_grace * 5,
+            "close waited on the driver instead of its own budget: {elapsed:?}"
+        );
+        // Idempotent, and the second call must not wait either.
+        session.close().await.expect("closing twice is fine");
     }
 }
