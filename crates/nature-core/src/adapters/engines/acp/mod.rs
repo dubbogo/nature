@@ -24,7 +24,7 @@ pub mod preset;
 mod process;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -159,8 +159,10 @@ impl AgentEnginePort for AcpEngine {
 
     async fn health_check(&self) -> Result<(), AgentError> {
         // Phase 1 checks reachability only: resolving the executable is cheap enough to run before
-        // every Session while a full handshake probe would double startup cost.
-        if resolve_executable(&self.config).is_none() {
+        // every Session while a full handshake probe would double startup cost. The resolution is
+        // the same one `build_command` performs, so a health check cannot pass on a host where the
+        // spawn would fail.
+        if config::resolve_executable(self.config.command()).is_none() {
             return Err(AgentError::Engine(EngineError::Unhealthy {
                 engine: self.id.to_string(),
                 reason: format!(
@@ -171,19 +173,6 @@ impl AgentEnginePort for AcpEngine {
         }
         Ok(())
     }
-}
-
-/// Resolves the configured command the way a shell would, without spawning anything.
-fn resolve_executable(config: &AcpEngineConfig) -> Option<PathBuf> {
-    let command = config.command();
-    let candidate = Path::new(command);
-    if candidate.components().count() > 1 {
-        return candidate.is_file().then(|| candidate.to_path_buf());
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(command))
-        .find(|candidate| candidate.is_file())
 }
 
 /// Commands the driver task accepts while the connection is live.
@@ -568,8 +557,11 @@ async fn run_session(
     while let Some(command) = commands.recv().await {
         match command {
             Command::Prompt { text, reply } => {
-                let result = run_prompt(cx, state, &session_id, text).await;
+                let (result, closed) = serve_prompt(cx, state, &session_id, text, commands).await;
                 let _ = reply.send(result);
+                if closed {
+                    break;
+                }
             }
             Command::Cancel => {
                 debug!(session = %session_id, "forwarding cancellation to the agent");
@@ -582,6 +574,63 @@ async fn run_session(
         }
     }
     Ok(())
+}
+
+/// Runs one turn while continuing to serve `Cancel` and `Close`.
+///
+/// Awaiting the whole prompt inside the command loop — the previous shape — made `cancel()`
+/// ineffective exactly when it was needed: the notification waits in the queue until the turn it
+/// was meant to stop has finished, and `close()` cannot even report that it is tearing down
+/// (spec §5.2). Racing the turn against the queue keeps both paths live without handing the
+/// connection to a second task.
+///
+/// A second `Prompt` is refused rather than queued: one Session is one conversation, and two
+/// turns interleaved on it would mix their text buffers. Returns whether the Session was closed.
+async fn serve_prompt(
+    cx: &ConnectionTo<Agent>,
+    state: &DriverState,
+    session_id: &str,
+    text: String,
+    commands: &mut mpsc::Receiver<Command>,
+) -> (Result<String, AgentError>, bool) {
+    let turn = run_prompt(cx, state, session_id, text);
+    tokio::pin!(turn);
+    let mut closed = false;
+
+    let result = loop {
+        tokio::select! {
+            outcome = &mut turn => break outcome,
+            command = commands.recv() => match command {
+                Some(Command::Cancel) => {
+                    debug!(session = %session_id, "forwarding cancellation to the running turn");
+                    let _ = cx.send_notification(CancelNotification::new(session_id.to_string()));
+                }
+                Some(Command::Close { reply }) => {
+                    // Ask the agent to stop before the pipes disappear, so it does not spend the
+                    // teardown grace writing into a closed transport.
+                    let _ = cx.send_notification(CancelNotification::new(session_id.to_string()));
+                    let _ = reply.send(());
+                    closed = true;
+                    break Err(AgentError::SessionClosed {
+                        session_id: session_id.to_string(),
+                    });
+                }
+                Some(Command::Prompt { reply, .. }) => {
+                    let _ = reply.send(Err(AgentError::Protocol {
+                        reason: "a turn is already running on this session".to_string(),
+                    }));
+                }
+                None => {
+                    // Every handle is gone, so nobody is left to read this turn's result.
+                    closed = true;
+                    break Err(AgentError::SessionClosed {
+                        session_id: session_id.to_string(),
+                    });
+                }
+            },
+        }
+    };
+    (result, closed)
 }
 
 /// Sends one prompt turn and maps its outcome.
@@ -687,6 +736,11 @@ fn remember_name(
 }
 
 /// Answers one permission request from the agent.
+///
+/// What may be authorized is decided from the **current** request. The name cache is a fallback for
+/// requests that omit the name, never an authority: `tool_call_id` is chosen by the agent, so an
+/// id-keyed lookup on its own lets a harmless announcement lend its name to a different call
+/// (spec §5.3).
 async fn handle_permission_request(
     state: &DriverState,
     request: RequestPermissionRequest,
@@ -698,32 +752,16 @@ async fn handle_permission_request(
         .ok()
         .and_then(|names| names.get(&call_id).cloned());
 
-    let tool = match remembered {
-        Some(tool) => Ok(tool),
-        None => {
-            let raw_input = request
-                .tool_call
-                .fields
-                .raw_input
-                .as_ref()
-                .map(std::string::ToString::to_string);
-            normalize_tool_call(
-                request.tool_call.fields.name.as_deref(),
-                raw_input.as_deref(),
-            )
-        }
-    };
-
-    let tool = match tool {
+    let tool = match verified_tool(&request, remembered) {
         Ok(tool) => tool,
-        Err(error) => {
+        Err(reason) => {
             // Hard denial by construction: the handler is not consulted, so no answer from a human
             // can turn an unverifiable name into an authorized call (spec §5.1).
             warn!(
                 engine = state.engine_id,
                 call_id = %call_id,
-                error = %error,
-                "permission request rejected: tool name failed normalization"
+                reason = %reason,
+                "permission request rejected: the tool name could not be verified"
             );
             return reject_response(&request);
         }
@@ -754,7 +792,7 @@ async fn handle_permission_request(
     };
 
     match state.permission.decide(&decision_request).await {
-        Ok(PermissionDecision::AllowOnce) => match select_option(&request, true) {
+        Ok(PermissionDecision::AllowOnce) => match approval_option(&request) {
             Some(option_id) => allow_response(option_id),
             None => reject_response(&request),
         },
@@ -769,25 +807,80 @@ async fn handle_permission_request(
     }
 }
 
-/// Picks an option by kind, never by position or title: titles come from the agent.
-fn select_option(request: &RequestPermissionRequest, allow: bool) -> Option<String> {
-    let kinds = if allow {
-        [
-            PermissionOptionKind::AllowOnce,
-            PermissionOptionKind::AllowAlways,
-        ]
-    } else {
-        [
+/// Resolves the tool the request asks to authorize, or explains why it cannot be trusted.
+///
+/// Three cases, in order of authority:
+///
+/// 1. the request names a tool and the announcement agrees — authorized as the request says;
+/// 2. the request names a tool the announcement contradicts — rejected, because one of the two is
+///    lying and there is no way to tell which;
+/// 3. the request carries no name — the announcement for this exact call id is the only evidence
+///    left, and it predates the request.
+fn verified_tool(
+    request: &RequestPermissionRequest,
+    remembered: Option<NormalizedTool>,
+) -> Result<NormalizedTool, String> {
+    let raw_input = request
+        .tool_call
+        .fields
+        .raw_input
+        .as_ref()
+        .map(std::string::ToString::to_string);
+    let declared = normalize_tool_call(
+        request.tool_call.fields.name.as_deref(),
+        raw_input.as_deref(),
+    );
+
+    match (declared, remembered) {
+        (Ok(declared), Some(remembered)) if declared.name != remembered.name => Err(format!(
+            "the request names tool `{}` but call `{}` was announced as `{}`",
+            declared.name, request.tool_call.tool_call_id.0, remembered.name
+        )),
+        (Ok(mut declared), Some(remembered)) => {
+            // The request is authoritative for the name; the announcement may still be the only
+            // one that carried the MCP server context.
+            declared.mcp_server = declared.mcp_server.or(remembered.mcp_server);
+            Ok(declared)
+        }
+        (Ok(declared), None) => Ok(declared),
+        (Err(_), Some(remembered)) if request.tool_call.fields.name.is_none() => Ok(remembered),
+        (Err(error), _) => Err(error.to_string()),
+    }
+}
+
+/// Option id to answer an approval with, by **kind** only: ids and titles come from the agent, so
+/// neither may steer the decision.
+///
+/// The approval path has exactly one acceptable kind. Falling back to `AllowAlways` when the agent
+/// offers no `AllowOnce` would turn a one-call grant into a standing one (spec §5.3); a request
+/// that cannot be granted as asked is refused instead.
+fn approval_option(request: &RequestPermissionRequest) -> Option<String> {
+    select_kind(request, &[PermissionOptionKind::AllowOnce])
+}
+
+/// Option id to answer a refusal with. Both kinds deny this call, `RejectOnce` first so a refusal
+/// does not silently become a standing policy.
+fn refusal_option(request: &RequestPermissionRequest) -> Option<String> {
+    select_kind(
+        request,
+        &[
             PermissionOptionKind::RejectOnce,
             PermissionOptionKind::RejectAlways,
-        ]
-    };
-    for kind in kinds {
-        if let Some(option) = request.options.iter().find(|option| option.kind == kind) {
-            return Some(option.option_id.0.to_string());
-        }
-    }
-    None
+        ],
+    )
+}
+
+fn select_kind(
+    request: &RequestPermissionRequest,
+    kinds: &[PermissionOptionKind],
+) -> Option<String> {
+    kinds.iter().find_map(|kind| {
+        request
+            .options
+            .iter()
+            .find(|option| option.kind == *kind)
+            .map(|option| option.option_id.0.to_string())
+    })
 }
 
 fn allow_response(option_id: String) -> RequestPermissionResponse {
@@ -797,7 +890,7 @@ fn allow_response(option_id: String) -> RequestPermissionResponse {
 }
 
 fn reject_response(request: &RequestPermissionRequest) -> RequestPermissionResponse {
-    match select_option(request, false) {
+    match refusal_option(request) {
         Some(option_id) => allow_response(option_id),
         None => RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
     }
@@ -806,4 +899,109 @@ fn reject_response(request: &RequestPermissionRequest) -> RequestPermissionRespo
 /// Milliseconds of `duration`, saturating at `u64::MAX`.
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::{
+        PermissionOption, ToolCallUpdate, ToolCallUpdateFields,
+    };
+
+    fn request(name: Option<&str>, options: Vec<PermissionOption>) -> RequestPermissionRequest {
+        let fields = ToolCallUpdateFields::new().name(name.map(str::to_string));
+        RequestPermissionRequest::new("session-1", ToolCallUpdate::new("call-1", fields), options)
+    }
+
+    fn option(id: &'static str, kind: PermissionOptionKind) -> PermissionOption {
+        PermissionOption::new(id, id.to_string(), kind)
+    }
+
+    /// Spec §5.3: `AllowOnce` must never be widened to `AllowAlways`. An agent that offers only the
+    /// standing kind must get a refusal, not a broader grant than it asked for.
+    #[test]
+    fn an_approval_never_widens_to_allow_always() {
+        let request = request(
+            Some("write_file"),
+            vec![
+                option("always", PermissionOptionKind::AllowAlways),
+                option("reject", PermissionOptionKind::RejectOnce),
+            ],
+        );
+
+        assert_eq!(
+            approval_option(&request),
+            None,
+            "a standing allowance must not answer a one-call approval"
+        );
+        assert_eq!(refusal_option(&request).as_deref(), Some("reject"));
+    }
+
+    #[test]
+    fn an_approval_uses_the_allow_once_option() {
+        let request = request(
+            Some("write_file"),
+            vec![
+                option("always", PermissionOptionKind::AllowAlways),
+                option("once", PermissionOptionKind::AllowOnce),
+            ],
+        );
+
+        assert_eq!(approval_option(&request).as_deref(), Some("once"));
+    }
+
+    /// A refusal is a refusal: the one-call kind is preferred so it does not become policy.
+    #[test]
+    fn a_refusal_prefers_the_one_call_kind() {
+        let request = request(
+            Some("write_file"),
+            vec![
+                option("always", PermissionOptionKind::RejectAlways),
+                option("once", PermissionOptionKind::RejectOnce),
+            ],
+        );
+
+        assert_eq!(refusal_option(&request).as_deref(), Some("once"));
+    }
+
+    /// Spec §5.3: the cached name must not be able to authorize a call the request describes
+    /// differently. The call id is chosen by the agent, so agreement is what makes the cache usable.
+    #[test]
+    fn a_name_that_contradicts_the_announcement_is_rejected() {
+        let request = request(Some("read_file"), Vec::new());
+        let announced = NormalizedTool {
+            name: "write_file".to_string(),
+            mcp_server: None,
+        };
+
+        let reason = verified_tool(&request, Some(announced))
+            .expect_err("a contradiction must not be authorized");
+
+        assert!(reason.contains("read_file"), "unexpected reason: {reason}");
+        assert!(reason.contains("write_file"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn the_announcement_is_used_only_when_the_request_omits_the_name() {
+        let request = request(None, Vec::new());
+        let announced = NormalizedTool {
+            name: "mcp__fs__read".to_string(),
+            mcp_server: Some("fs".to_string()),
+        };
+
+        let tool = verified_tool(&request, Some(announced)).expect("the announcement is enough");
+
+        assert_eq!(tool.name, "mcp__fs__read");
+        assert_eq!(tool.mcp_server.as_deref(), Some("fs"));
+    }
+
+    #[test]
+    fn a_request_without_a_name_and_without_an_announcement_is_rejected() {
+        let request = request(None, Vec::new());
+
+        assert!(
+            verified_tool(&request, None).is_err(),
+            "an unnamed call with no announcement has nothing to authorize"
+        );
+    }
 }

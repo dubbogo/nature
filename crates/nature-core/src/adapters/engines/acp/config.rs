@@ -193,6 +193,11 @@ impl AcpEngineConfig {
     ///
     /// `workdir` becomes the child's current directory and is also what the agent reports as the
     /// session's working directory.
+    ///
+    /// The command is resolved to a real file first. Spawning the configured string directly would
+    /// hand `npx` to `CreateProcessW`, which appends only `.exe`; on Windows npm installs
+    /// `npx.cmd`, so the launch fails on a host where the agent is plainly installed (spec §5.2).
+    /// Resolving here also makes `health_check` and this path answer the same question.
     pub(crate) fn build_command(
         &self,
         engine_id: &str,
@@ -206,8 +211,14 @@ impl AcpEngineConfig {
                 reason,
             })
         })?;
+        let executable = resolve_executable(&self.command).ok_or_else(|| {
+            AgentError::Engine(EngineError::StartupFailed {
+                engine: engine_id.to_string(),
+                reason: format!("`{}` is not an executable file on PATH", self.command),
+            })
+        })?;
 
-        let mut command = Command::new(&self.command);
+        let mut command = Command::new(&executable);
         command.args(&self.args);
         command.env_clear();
         command.current_dir(workdir);
@@ -227,6 +238,19 @@ impl AcpEngineConfig {
             command.env(child, profile.join(sub));
         }
         command.env("TMPDIR", profile.join("tmp"));
+
+        #[cfg(windows)]
+        {
+            // Windows CLIs do not read `HOME`: Node and npm resolve the profile from `USERPROFILE`
+            // and the per-user directories from `APPDATA` / `LOCALAPPDATA`, so setting `HOME`
+            // alone leaves `~/.claude`, `%APPDATA%\npm` and the temp directory shared with the
+            // host (spec §5.2).
+            command.env("USERPROFILE", &profile);
+            command.env("APPDATA", profile.join("AppData").join("Roaming"));
+            command.env("LOCALAPPDATA", profile.join("AppData").join("Local"));
+            command.env("TEMP", profile.join("tmp"));
+            command.env("TMP", profile.join("tmp"));
+        }
 
         for (child_name, host_name) in &self.env {
             let value = std::env::var_os(host_name).ok_or_else(|| {
@@ -256,15 +280,63 @@ fn engine_id_suffix(engine_id: &str) -> &str {
         .map_or(engine_id, |(_, name)| name)
 }
 
+/// Resolves `command` to a file the platform can actually launch, without spawning anything.
+///
+/// A name containing a separator is used as given; a bare name is searched on `PATH`. On Windows
+/// every candidate is also tried with the `PATHEXT` suffixes, because `CreateProcessW` appends
+/// only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would report a perfectly installed
+/// agent as missing (spec §5.2).
+pub(super) fn resolve_executable(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let named = Path::new(command);
+    if named.components().count() > 1 {
+        return launchable(named).into_iter().next();
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .flat_map(|dir| launchable(&dir.join(command)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// `path` itself, plus on Windows the `PATHEXT` spellings of the same name.
+fn launchable(path: &Path) -> Vec<PathBuf> {
+    // Built with `push` rather than `vec![]` so the binding is mutable on every platform: the
+    // suffix block only exists on Windows, and a `let mut` that nothing mutates elsewhere is a
+    // warning that `-D warnings` turns into a failure on the Unix build.
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if path.extension().is_none() {
+            candidates.extend(
+                windows_path_ext()
+                    .into_iter()
+                    .map(|suffix| path.with_extension(suffix)),
+            );
+        }
+    }
+    candidates
+}
+
+/// Extensions a Windows shell would try, from `PATHEXT`, without the leading dots.
+#[cfg(windows)]
+fn windows_path_ext() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    raw.split(';')
+        .map(|suffix| suffix.trim().trim_start_matches('.').to_lowercase())
+        .filter(|suffix| !suffix.is_empty())
+        .collect()
+}
+
 /// Creates the isolated profile directories and restricts them to the owner.
 fn prepare_profile(profile: &Path) -> Result<(), String> {
-    for dir in [
-        profile.to_path_buf(),
-        profile.join("config"),
-        profile.join("cache"),
-        profile.join("data"),
-        profile.join("tmp"),
-    ] {
+    let dirs = std::iter::once(profile.to_path_buf())
+        .chain(["config", "cache", "data", "tmp"].map(|sub| profile.join(sub)))
+        .chain(platform_profile_dirs(profile));
+    for dir in dirs {
         std::fs::create_dir_all(&dir).map_err(|error| {
             format!("cannot create profile directory {}: {error}", dir.display())
         })?;
@@ -283,6 +355,23 @@ fn prepare_profile(profile: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Extra directories the `build_command` variables point at on this platform.
+///
+/// They must exist before the agent starts: an agent that finds `%APPDATA%` missing picks a
+/// writable location of its own, and the isolation silently stops applying.
+#[cfg(windows)]
+fn platform_profile_dirs(profile: &Path) -> Vec<PathBuf> {
+    vec![
+        profile.join("AppData").join("Roaming"),
+        profile.join("AppData").join("Local"),
+    ]
+}
+
+#[cfg(not(windows))]
+fn platform_profile_dirs(_profile: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// Whether `name` is a portable environment variable name.
 fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -291,4 +380,116 @@ fn valid_env_name(name: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command that exists on every supported host, so resolution is not what is under test.
+    const SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
+
+    fn build(dir: &Path) -> (Command, PathBuf) {
+        AcpEngineConfig::new(SHELL, dir)
+            .build_command("acp:test", dir)
+            .expect("the shell resolves")
+    }
+
+    fn env_of(command: &Command, name: &str) -> Option<PathBuf> {
+        command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from)
+    }
+
+    /// The variables each platform's CLI actually reads must point inside the profile. `HOME` is
+    /// not enough on Windows: Node and npm take the profile from `USERPROFILE` and the per-user
+    /// directories from `APPDATA` / `LOCALAPPDATA` (spec §5.2).
+    #[test]
+    fn the_child_environment_points_at_the_isolated_profile() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let (command, profile) = build(dir.path());
+
+        for (name, sub) in [("HOME", ""), ("XDG_CONFIG_HOME", "config")] {
+            let value = env_of(&command, name).unwrap_or_else(|| panic!("{name} must be set"));
+            assert_eq!(
+                value,
+                profile.join(sub),
+                "{name} must stay inside the profile"
+            );
+        }
+
+        #[cfg(windows)]
+        for (name, sub) in [
+            ("USERPROFILE", ""),
+            ("APPDATA", "AppData/Roaming"),
+            ("LOCALAPPDATA", "AppData/Local"),
+            ("TEMP", "tmp"),
+            ("TMP", "tmp"),
+        ] {
+            let value = env_of(&command, name).unwrap_or_else(|| panic!("{name} must be set"));
+            assert_eq!(
+                value,
+                profile.join(sub.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                "{name} must stay inside the profile"
+            );
+        }
+    }
+
+    /// The directories the variables point at must exist before the agent starts, or it creates
+    /// them somewhere writable and the isolation stops applying.
+    #[test]
+    fn the_isolated_directories_are_created_before_launch() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let (_command, profile) = build(dir.path());
+
+        for sub in ["config", "cache", "data", "tmp"] {
+            assert!(profile.join(sub).is_dir(), "`{sub}` must be prepared");
+        }
+        #[cfg(windows)]
+        for sub in ["AppData/Roaming", "AppData/Local"] {
+            assert!(
+                profile
+                    .join(sub.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .is_dir(),
+                "`{sub}` must be prepared"
+            );
+        }
+    }
+
+    /// A bare name must resolve through `PATH`; on Windows it must also find the `.cmd` spelling a
+    /// shell would use, because `CreateProcessW` appends only `.exe` (spec §5.2).
+    #[test]
+    fn a_bare_command_is_resolved_through_path() {
+        let resolved = resolve_executable(SHELL).expect("the shell is on PATH");
+        assert!(
+            resolved.is_file(),
+            "`{}` must be a file",
+            resolved.display()
+        );
+    }
+
+    #[test]
+    fn a_missing_command_does_not_resolve() {
+        assert!(resolve_executable("nature-no-such-agent-binary-4c1f").is_none());
+    }
+
+    /// npm installs `npx.cmd`, and `CreateProcessW` appends only `.exe`: without the `PATHEXT`
+    /// spellings a bare `npx` would look missing on a host that has it (spec §5.2).
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_cmd_file_is_found_for_a_bare_name() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let script = dir.path().join("npx-probe.cmd");
+        std::fs::write(&script, "@echo off\r\n").expect("write probe");
+
+        let candidates = launchable(&dir.path().join("npx-probe"));
+
+        assert!(
+            candidates.iter().any(|candidate| candidate == &script),
+            "the .cmd spelling must be tried: {candidates:?}"
+        );
+    }
 }
