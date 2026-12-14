@@ -9,6 +9,8 @@
 - [RFC 0012](docs/rfcs/0012-dual-engine.md)：Phase 1 双引擎设计提案（中英双份），定义 Engine id 与
   注册表、绑定不可变与 fallback 语义、ACP 子进程隔离与终止顺序、`call_mcp_tool` 归一化、
   `ToolExecutor` 扩展点与 `reasoning_effort` 能力表。
+
+
 - **Phase 1：ModelProviderEngine**（RFC 0012 §5）：
   - 新增 `adapters/engines/llm/`：`POST {base_url}/chat/completions`，`stream: true`，按行解析 SSE
     （`data:` 前缀、`[DONE]` 结束，跨 chunk 的半行不会提前解析）；`delta.content` → `TextDelta`，
