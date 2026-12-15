@@ -315,3 +315,26 @@ pub enum ApprovalError {
         approval_id: String,
     },
 }
+
+/// Memory and Context errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MemoryError {
+    /// The memory record does not exist.
+    #[error("memory {memory_id} not found")]
+    NotFound {
+        /// Memory identifier.
+        memory_id: String,
+    },
+    /// Content failed the data-loss-prevention policy.
+    #[error("memory content failed DLP policy: {reason}")]
+    DlpDenied {
+        /// Why the policy denied the content.
+        reason: String,
+    },
+    /// The memory store is unavailable.
+    #[error("memory store unavailable: {reason}")]
+    Unavailable {
+        /// Why the store failed.
+        reason: String,
+    },
+}
