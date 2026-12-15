@@ -1,0 +1,135 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQLite approval adapter (spec section 10).
+
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+
+use crate::adapters::storage::sqlite::{begin_immediate, busy_as_conflict};
+use crate::contracts::errors::{ApprovalError, StorageError};
+use crate::contracts::models::{ApprovalId, TaskId};
+use crate::contracts::ports::{ApprovalRecord, ApprovalRepository};
+
+/// Creates and loads durable approval records.
+#[derive(Debug)]
+pub struct SqliteApprovalRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteApprovalRepository {
+    /// Creates an adapter over the supplied pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+fn storage_to_approval(error: StorageError, approval_id: &ApprovalId) -> ApprovalError {
+    match error {
+        StorageError::Conflict { .. } => ApprovalError::IllegalTransition {
+            approval_id: approval_id.to_string(),
+            from: "created",
+            to: "created",
+        },
+        other => panic!("unexpected storage failure: {other}"),
+    }
+}
+
+#[async_trait]
+impl ApprovalRepository for SqliteApprovalRepository {
+    async fn create(&self, approval: ApprovalRecord) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        sqlx::query(
+            "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(approval.approval_id.as_str())
+        .bind(approval.task_id.as_str())
+        .bind(&approval.status)
+        .bind(&approval.worktree_head)
+        .bind(&approval.snapshot_hash)
+        .bind(approval.created_at_millis as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(())
+    }
+
+    async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {
+        sqlx::query_as::<_, (String, String, String, String, String, i64)>(
+            "SELECT id, task_id, status, worktree_head, snapshot_hash, created_at \
+             FROM approvals WHERE id = ?",
+        )
+        .bind(approval_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| storage_to_approval(busy_as_conflict(error), approval_id))?
+        .map(
+            |(id, task_id, status, worktree_head, snapshot_hash, created_at)| ApprovalRecord {
+                approval_id: ApprovalId::new(id),
+                task_id: TaskId::new(task_id),
+                status,
+                worktree_head,
+                snapshot_hash,
+                created_at_millis: created_at as u64,
+            },
+        )
+        .ok_or_else(|| ApprovalError::NotFound {
+            approval_id: approval_id.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::migrate;
+    use tempfile::TempDir;
+
+    async fn repository() -> (SqliteApprovalRepository, TempDir) {
+        let temp = TempDir::new().expect("temporary directory");
+        let pool = crate::adapters::storage::sqlite::open(&temp.path().join("nature.db"))
+            .await
+            .expect("open SQLite");
+        migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('session', 1)")
+            .execute(&pool)
+            .await
+            .expect("seed session");
+        sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES ('task', 'running', 1)")
+            .execute(&pool)
+            .await
+            .expect("seed task");
+        (SqliteApprovalRepository::new(pool), temp)
+    }
+
+    fn record() -> ApprovalRecord {
+        ApprovalRecord {
+            approval_id: ApprovalId::new("approval"),
+            task_id: TaskId::new("task"),
+            status: "requested".to_string(),
+            worktree_head: "head".to_string(),
+            snapshot_hash: "snapshot".to_string(),
+            created_at_millis: 42,
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_and_loads_approvals() {
+        let (repository, _temp) = repository().await;
+        repository.create(record()).await.expect("create approval");
+        let loaded = repository
+            .get(&ApprovalId::new("approval"))
+            .await
+            .expect("load approval");
+        assert_eq!(loaded, record());
+        assert!(matches!(
+            repository.get(&ApprovalId::new("missing")).await,
+            Err(ApprovalError::NotFound { .. })
+        ));
+    }
+}

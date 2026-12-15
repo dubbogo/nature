@@ -1,0 +1,356 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 4 locks, approvals, one-shot tickets and Worktree-state validation.
+
+use async_trait::async_trait;
+use nature_core::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
+use nature_core::adapters::storage::sqlite::open;
+use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
+use nature_core::adapters::storage::sqlite::sandbox_tickets::SqliteSandboxTicketRepository;
+use nature_core::contracts::errors::{ApprovalError, LockError};
+use nature_core::contracts::models::{ApprovalId, TaskId, TaskStatus};
+use nature_core::contracts::ports::{
+    ApprovalRecord, ApprovalRepository, ResourceLeaseRequest, ResourceLockRepository,
+    SandboxTicket, SandboxTicketRepository, TaskRepository, TaskTransition, TicketBinding,
+    WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator, WorktreeValidation,
+};
+use nature_core::runtime::approval_gate::{ApprovalGate, ApprovalOutcome, SnapshotValidator};
+use nature_core::runtime::resource_lock::{ResourceLockManager, ResourceLockPolicy};
+use sqlx::{SqlitePool, migrate};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+async fn pool() -> (SqlitePool, TempDir) {
+    let temp = TempDir::new().expect("temporary directory");
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+    migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("run migrations");
+    (pool, temp)
+}
+
+async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('session', 1)")
+        .execute(pool)
+        .await
+        .expect("seed session");
+    sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
+        .bind(task)
+        .bind(status.as_str())
+        .execute(pool)
+        .await
+        .expect("seed task");
+}
+
+fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
+    ResourceLeaseRequest {
+        task_id: TaskId::new(task),
+        keys: keys.iter().map(|key| (*key).to_string()).collect(),
+        expires_at_millis: expires_at,
+    }
+}
+
+#[tokio::test]
+async fn a01_conflicting_locks_return_a_domain_conflict() {
+    let (pool, _temp) = pool().await;
+    let locks = SqliteResourceLockRepository::new(pool);
+    locks
+        .acquire_all(lock_request("task-a", &["resource"], 120_000))
+        .await
+        .expect("first owner");
+    let result = locks
+        .acquire_all(lock_request("task-b", &["resource"], 120_001))
+        .await;
+    assert!(matches!(result, Err(LockError::Conflict { ref owner, .. }) if owner == "task-a"));
+}
+
+#[tokio::test]
+async fn a02_and_a03_batch_acquisition_is_all_or_nothing() {
+    let (pool, _temp) = pool().await;
+    let query_pool = pool.clone();
+    let locks = SqliteResourceLockRepository::new(pool);
+    locks
+        .acquire_all(lock_request("task-b", &["b"], 120_000))
+        .await
+        .expect("task-b owns b");
+    let result = locks
+        .acquire_all(lock_request("task-a", &["a", "b", "c"], 120_000))
+        .await;
+    assert!(matches!(result, Err(LockError::Conflict { ref key, .. }) if key == "b"));
+    let remaining = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM resource_locks WHERE owner_task_id = 'task-a'",
+    )
+    .fetch_one(&query_pool)
+    .await
+    .expect("count locks");
+    assert_eq!(remaining, 0);
+    let leases = locks
+        .acquire_all(lock_request("task-a", &["a", "c"], 120_001))
+        .await
+        .expect("acquire free locks");
+    assert_eq!(leases.len(), 2);
+    locks
+        .acquire_all(lock_request("task-a", &["a"], 120_002))
+        .await
+        .expect("same owner is idempotent");
+}
+
+#[tokio::test]
+async fn a05_renewal_failure_reports_lost_ownership() {
+    let (pool, _temp) = pool().await;
+    let locks = SqliteResourceLockRepository::new(pool);
+    locks
+        .acquire_all(lock_request("task", &["a"], 120_000))
+        .await
+        .expect("acquire lock");
+    locks
+        .release_all(&TaskId::new("task"))
+        .await
+        .expect("release");
+    assert!(matches!(
+        locks.renew_all(&TaskId::new("task"), 120_001).await,
+        Err(LockError::NotOwner { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a06_expired_locks_are_reclaimable() {
+    let (pool, _temp) = pool().await;
+    let locks = SqliteResourceLockRepository::new(pool);
+    locks
+        .acquire_all(lock_request("old", &["a"], 1))
+        .await
+        .expect("seed expired lock");
+    locks
+        .acquire_all(lock_request("new", &["a"], 121_000))
+        .await
+        .expect("expired lock is reclaimed");
+}
+
+struct InMemoryTasks {
+    transitions: Mutex<Vec<TaskTransition>>,
+}
+
+impl InMemoryTasks {
+    fn new() -> Self {
+        Self {
+            transitions: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl TaskRepository for InMemoryTasks {
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<
+        nature_core::contracts::ports::CommittedTaskTransition,
+        nature_core::contracts::errors::StorageError,
+    > {
+        self.transitions
+            .lock()
+            .expect("task transitions")
+            .push(transition);
+        Ok(nature_core::contracts::ports::CommittedTaskTransition { event_seq: 1 })
+    }
+}
+
+#[derive(Clone)]
+struct StaticWorktree {
+    snapshot: WorktreeSnapshot,
+}
+
+#[async_trait]
+impl WorktreeStatePort for StaticWorktree {
+    async fn snapshot(
+        &self,
+        _workdir: String,
+    ) -> Result<WorktreeSnapshot, nature_core::contracts::errors::StorageError> {
+        Ok(self.snapshot.clone())
+    }
+}
+
+fn binding(ticket_id: &str) -> TicketBinding {
+    TicketBinding {
+        ticket_id: ticket_id.to_string(),
+        task_id: TaskId::new("task"),
+        approval_id: ApprovalId::new("approval"),
+        tool_name: "write_file".to_string(),
+        args_hash: "args-hash".to_string(),
+        workdir: ".".to_string(),
+        snapshot_hash: "snapshot-hash".to_string(),
+        allow_network: false,
+        now_millis: 10_000,
+    }
+}
+
+#[tokio::test]
+async fn a09_approved_tasks_return_to_the_scheduler_queue() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    approvals
+        .create(ApprovalRecord {
+            approval_id: ApprovalId::new("approval"),
+            task_id: TaskId::new("task"),
+            status: "requested".to_string(),
+            worktree_head: "head".to_string(),
+            snapshot_hash: "snapshot-hash".to_string(),
+            created_at_millis: 1,
+        })
+        .await
+        .expect("create approval");
+    let gate = ApprovalGate::new(
+        approvals,
+        InMemoryTasks::new(),
+        Arc::new(Mutex::new(
+            nature_core::kernel::scoped_token::ScopedTokenManager::new(),
+        )),
+    );
+    let outcome = gate
+        .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 2)
+        .await
+        .expect("approve");
+    assert_eq!(outcome, ApprovalOutcome::Granted);
+}
+
+#[tokio::test]
+async fn a11_cancelled_wait_releases_nothing_and_returns_a_conflict_marker() {
+    let (pool, _temp) = pool().await;
+    let locks = SqliteResourceLockRepository::new(pool);
+    let manager = ResourceLockManager::new(locks, ResourceLockPolicy::default());
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let result = manager
+        .acquire_with_wait(
+            TaskId::new("task"),
+            vec!["resource".to_string()],
+            0,
+            60_000,
+            cancellation,
+        )
+        .await;
+    assert!(matches!(result, Err(LockError::Conflict { .. })));
+}
+
+#[tokio::test]
+async fn a12_head_and_snapshot_drift_require_human_check() {
+    let validator = SnapshotValidator::new(StaticWorktree {
+        snapshot: WorktreeSnapshot {
+            head: "current".to_string(),
+            state_hash: "current-state".to_string(),
+        },
+    });
+    let mismatch = validator
+        .validate(
+            &WorktreeSnapshot {
+                head: "base".to_string(),
+                state_hash: "base-state".to_string(),
+            },
+            ".".to_string(),
+        )
+        .await
+        .expect("validate drift");
+    assert_eq!(mismatch, WorktreeValidation::Mismatch);
+    let match_result = validator
+        .validate(
+            &WorktreeSnapshot {
+                head: "current".to_string(),
+                state_hash: "current-state".to_string(),
+            },
+            ".".to_string(),
+        )
+        .await
+        .expect("validate match");
+    assert_eq!(match_result, WorktreeValidation::Match);
+}
+
+#[tokio::test]
+async fn a14_rejects_mismatched_expired_and_replayed_tickets() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
+    sqlx::query(
+        "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
+         VALUES ('approval', 'task', 'approved', 'head', 'snapshot-hash', 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed approval");
+    let tickets = SqliteSandboxTicketRepository::new(pool.clone());
+    tickets
+        .issue(SandboxTicket {
+            id: "expired".to_string(),
+            approval_id: ApprovalId::new("approval"),
+            expires_at_millis: 30_000,
+        })
+        .await
+        .expect("issue expired ticket");
+    let mut expired = binding("expired");
+    expired.now_millis = 30_000;
+    assert!(matches!(
+        tickets.consume(&expired).await,
+        Err(ApprovalError::Expired { .. })
+    ));
+    tickets
+        .issue(SandboxTicket {
+            id: "valid".to_string(),
+            approval_id: ApprovalId::new("approval"),
+            expires_at_millis: 60_000,
+        })
+        .await
+        .expect("issue valid ticket");
+    let mut wrong = binding("valid");
+    wrong.task_id = TaskId::new("other");
+    assert!(matches!(
+        tickets.consume(&wrong).await,
+        Err(ApprovalError::HashMismatch { .. })
+    ));
+    assert_eq!(
+        tickets.consume(&binding("valid")).await.expect("consume"),
+        ApprovalId::new("approval")
+    );
+    assert!(matches!(
+        tickets.consume(&binding("valid")).await,
+        Err(ApprovalError::AlreadyConsumed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a16_100_tasks_compete_for_10_resources_without_partial_leases() {
+    let (pool, _temp) = pool().await;
+    let query_pool = pool.clone();
+    let locks = Arc::new(SqliteResourceLockRepository::new(pool));
+    let mut handles = Vec::new();
+    for task_index in 0..100 {
+        let locks = locks.clone();
+        handles.push(tokio::spawn(async move {
+            let task_id = TaskId::new(format!("task-{task_index}"));
+            let key = format!("resource-{}", task_index % 10);
+            for _ in 0..3 {
+                if locks
+                    .acquire_all(lock_request(task_id.as_str(), &[&key], 120_000))
+                    .await
+                    .is_ok()
+                {
+                    let held = locks.release_all(&task_id).await.expect("release locks");
+                    assert_eq!(held, 1);
+                    return;
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("task join");
+    }
+    let remaining = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM resource_locks")
+        .fetch_one(&query_pool)
+        .await
+        .expect("count locks");
+    assert_eq!(remaining, 0);
+}

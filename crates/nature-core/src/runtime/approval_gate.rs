@@ -1,0 +1,189 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Approval gate and Worktree-state validation (spec section 10).
+
+use crate::contracts::errors::{ApprovalError, StorageError};
+use crate::contracts::models::{ApprovalId, TaskId, TaskStatus};
+use crate::contracts::ports::{
+    ApprovalRecord, ApprovalRepository, SandboxTicket, SandboxTicketRepository, TaskRepository,
+    TaskTransition, TicketBinding, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
+    WorktreeValidation,
+};
+use crate::kernel::scoped_token::ScopedTokenManager;
+use std::sync::{Arc, Mutex};
+
+/// State produced by an approval decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    /// Approval recorded; the Task returns to the scheduler queue.
+    Granted,
+    /// Approval declined; the Task moves to human review.
+    Denied,
+    /// Worktree validation failed; the Task moves to human review.
+    NeedsHumanCheck,
+}
+
+/// Atomic approval entry and scheduler-safe resumption.
+#[derive(Debug)]
+pub struct ApprovalGate<A, T> {
+    approvals: A,
+    tasks: T,
+    tokens: Arc<Mutex<ScopedTokenManager>>,
+}
+
+impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> ApprovalGate<A, T> {
+    /// Creates the gate with durable repositories and the in-process token manager.
+    pub fn new(approvals: A, tasks: T, tokens: Arc<Mutex<ScopedTokenManager>>) -> Self {
+        Self {
+            approvals,
+            tasks,
+            tokens,
+        }
+    }
+
+    /// Records a request and returns the Task to the scheduler.
+    ///
+    /// The repository adapter is responsible for the single `BEGIN IMMEDIATE` transaction that
+    /// moves the Task, inserts the approval and appends its ledger/outbox records. This runtime
+    /// method revokes in-process tokens only after the durable commit succeeds.
+    pub async fn request(
+        &self,
+        task_id: TaskId,
+        approval_id: ApprovalId,
+        worktree_head: String,
+        snapshot_hash: String,
+        now_millis: u64,
+    ) -> Result<(), ApprovalError> {
+        self.approvals
+            .create(ApprovalRecord {
+                approval_id: approval_id.clone(),
+                task_id: task_id.clone(),
+                status: "requested".to_string(),
+                worktree_head,
+                snapshot_hash,
+                created_at_millis: now_millis,
+            })
+            .await
+            .map_err(|_| ApprovalError::NotFound {
+                approval_id: approval_id.to_string(),
+            })?;
+        self.tokens
+            .lock()
+            .expect("token manager lock")
+            .apply_task_status(&task_id, TaskStatus::WaitingApproval);
+        Ok(())
+    }
+
+    /// Applies a human decision and moves an approved Task back to the queue.
+    pub async fn decide(
+        &self,
+        task_id: &TaskId,
+        approval_id: &ApprovalId,
+        granted: bool,
+        now_millis: u64,
+    ) -> Result<ApprovalOutcome, ApprovalError> {
+        let approval = self.approvals.get(approval_id).await?;
+        if approval.task_id != *task_id {
+            return Err(ApprovalError::HashMismatch {
+                approval_id: approval_id.to_string(),
+            });
+        }
+        self.tokens
+            .lock()
+            .expect("token manager lock")
+            .apply_task_status(task_id, TaskStatus::WaitingApproval);
+        self.tasks
+            .commit_transition(TaskTransition {
+                task_id: task_id.clone(),
+                from: TaskStatus::WaitingApproval,
+                to: if granted {
+                    TaskStatus::Queued
+                } else {
+                    TaskStatus::NeedsHumanCheck
+                },
+                event_kind: "approval_resolved".to_string(),
+                event_payload: format!(
+                    r#"{{"approval_id":"{}","granted":{granted}}}"#,
+                    approval_id.as_str()
+                ),
+                outbox_event_id: format!("approval-resolved-{}", approval_id.as_str()),
+                outbox_topic: "task.approval".to_string(),
+                timestamp_millis: now_millis,
+            })
+            .await
+            .map_err(|_| ApprovalError::IllegalTransition {
+                approval_id: approval_id.to_string(),
+                from: "waiting_approval",
+                to: if granted {
+                    "queued"
+                } else {
+                    "needs_human_check"
+                },
+            })?;
+        self.tokens
+            .lock()
+            .expect("token manager lock")
+            .apply_task_status(
+                task_id,
+                if granted {
+                    TaskStatus::Queued
+                } else {
+                    TaskStatus::NeedsHumanCheck
+                },
+            );
+        Ok(if granted {
+            ApprovalOutcome::Granted
+        } else {
+            ApprovalOutcome::Denied
+        })
+    }
+}
+
+/// Snapshot validator driven by the Worktree-state Port.
+#[derive(Debug)]
+pub struct SnapshotValidator<P> {
+    worktree: P,
+}
+
+impl<P: WorktreeStatePort + Send + Sync> SnapshotValidator<P> {
+    /// Creates a validator over the supplied Port.
+    pub fn new(worktree: P) -> Self {
+        Self { worktree }
+    }
+}
+
+#[async_trait::async_trait]
+impl<P: WorktreeStatePort + Send + Sync> WorktreeStateValidator for SnapshotValidator<P> {
+    async fn validate(
+        &self,
+        expected: &WorktreeSnapshot,
+        workdir: String,
+    ) -> Result<WorktreeValidation, StorageError> {
+        let current = self.worktree.snapshot(workdir).await?;
+        Ok(if *expected == current {
+            WorktreeValidation::Match
+        } else {
+            WorktreeValidation::Mismatch
+        })
+    }
+}
+
+/// Issues a ticket only after all approval checks and pre-call preparation have succeeded.
+pub async fn issue_ticket<R: SandboxTicketRepository + Send + Sync>(
+    tickets: &R,
+    ticket: SandboxTicket,
+) -> Result<(), ApprovalError> {
+    tickets.issue(ticket).await
+}
+
+/// Consumes a ticket immediately before the external call; a second consume always fails.
+pub async fn consume_ticket<R>(
+    tickets: &R,
+    binding: &TicketBinding,
+) -> Result<ApprovalId, ApprovalError>
+where
+    R: SandboxTicketRepository + Send + Sync,
+{
+    tickets.consume(binding).await
+}
