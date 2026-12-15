@@ -89,6 +89,8 @@ tests/fixtures/<case>/
 | `v33_target_dev_dep_denied` | spec | `[target.'cfg(unix)'.dev-dependencies]` with `sha2` under `phase = 1`: rejected as a target-conditional dev-dependency |
 | `v34_build_dep_denied` | spec | `[build-dependencies]` with `sha2` under `phase = 1`: rejected, because a build script is compiled with the crate |
 | `v35_phase_undeclared` | spec | No `[workspace.metadata.nature]` table at all, with `reqwest` (Phase 1) declared: the gate falls back to Phase 0 and rejects it |
+| `v36_phase4_allowlist` | spec | Root manifest declares `phase = 4`: `sqlx`, `sha2` and the still-used `getrandom` pass, summary names Phase 4 |
+| `v37_phase4_denied` | spec | `phase = 4` with `axum` (Phase 6): rejected as outside the Phase 4 allowlist |
 
 ## Deltas from the oracle
 
@@ -201,6 +203,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Read the phase as a constant instead of from the root manifest | `v28_phase1_allowlist` (exit 0 → 1) |
 | Fall back to Phase 0 for a phase the plan does not define | `v30_phase_undefined` (exit 1 → 0) |
 | Coerce a non-integer `phase` to the default | `v31_phase_not_integer` (exit 1 → 0) |
+| Drop `getrandom` from the Phase 4 row | `v36_phase4_allowlist` (exit 0 → 1) |
+| Allow every declared dependency in Phase 4 | `v37_phase4_denied` (exit 1 → 0) |
 | Read only `[dependencies]` / `[dev-dependencies]`, as before | `v32_target_dep_denied` (exit 1 → 0) |
 | Skip `[target.<spec>.dev-dependencies]` | `v33_target_dev_dep_denied` (exit 1 → 0) |
 | Skip `[build-dependencies]` | `v34_build_dep_denied` (exit 1 → 0) |

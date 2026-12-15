@@ -17,9 +17,11 @@
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use super::errors::{AgentError, PermissionError, ToolError};
+use super::errors::{
+    AgentError, ApprovalError, LockError, PermissionError, StorageError, ToolError,
+};
 use super::events::AgentEvent;
-use super::models::{EffortTier, Lane};
+use super::models::{ApprovalId, EffortTier, Lane, OperationId, TaskId, TaskStatus};
 use super::permissions::{PermissionDecision, PermissionRequest};
 
 /// Parameters for creating a Session.
@@ -171,4 +173,197 @@ pub trait PermissionHandler: Send + Sync {
         &self,
         request: &PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError>;
+}
+
+/// One atomic Task state transition plus its ledger and outbox records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTransition {
+    /// Task being moved.
+    pub task_id: TaskId,
+    /// Status the row must currently have.
+    pub from: TaskStatus,
+    /// Target status.
+    pub to: TaskStatus,
+    /// Stable event kind persisted in the ledger.
+    pub event_kind: String,
+    /// Canonical JSON event payload.
+    pub event_payload: String,
+    /// Stable outbox event identifier.
+    pub outbox_event_id: String,
+    /// Outbox topic.
+    pub outbox_topic: String,
+    /// Epoch-millisecond commit timestamp.
+    pub timestamp_millis: u64,
+}
+
+/// A Task event with its database-assigned sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTaskEvent {
+    /// Event sequence, monotonically increasing within one Task.
+    pub seq: u64,
+    /// Stable event kind.
+    pub kind: String,
+    /// Canonical JSON payload.
+    pub payload: String,
+}
+
+/// Result of an atomic Task transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedTaskTransition {
+    /// Sequence assigned to the emitted event.
+    pub event_seq: u64,
+}
+
+/// Phase 4 Task persistence contract.
+#[async_trait::async_trait]
+pub trait TaskRepository: Send + Sync {
+    /// Atomically moves a Task, appends one event and writes one outbox record.
+    ///
+    /// The implementation must use `BEGIN IMMEDIATE`, conditionally update from `from`, derive
+    /// `seq` inside the transaction, and roll back every write on any conflict or constraint
+    /// failure.
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError>;
+}
+
+/// Parameters for a sorted, all-or-nothing resource-lock acquisition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLeaseRequest {
+    /// Calling Task.
+    pub task_id: TaskId,
+    /// Resource keys; duplicates are invalid and must be rejected.
+    pub keys: Vec<String>,
+    /// Epoch-millisecond expiry.
+    pub expires_at_millis: u64,
+}
+
+/// A durable lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLease {
+    /// Resource key.
+    pub key: String,
+    /// Epoch-millisecond expiry.
+    pub expires_at_millis: u64,
+}
+
+/// Phase 4 durable resource-lock contract.
+#[async_trait::async_trait]
+pub trait ResourceLockRepository: Send + Sync {
+    /// Acquires every requested key in one sorted write transaction, or acquires nothing.
+    async fn acquire_all(
+        &self,
+        request: ResourceLeaseRequest,
+    ) -> Result<Vec<ResourceLease>, LockError>;
+
+    /// Renews every lock owned by `task_id` to the new expiry.
+    async fn renew_all(
+        &self,
+        task_id: &TaskId,
+        expires_at_millis: u64,
+    ) -> Result<Vec<ResourceLease>, LockError>;
+
+    /// Releases every lock owned by `task_id`.
+    async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError>;
+}
+
+/// Durable approval record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    /// Approval identifier.
+    pub approval_id: ApprovalId,
+    /// Owning Task.
+    pub task_id: TaskId,
+    /// Status string owned by the approval domain.
+    pub status: String,
+    /// Worktree `HEAD` captured at creation.
+    pub worktree_head: String,
+    /// Canonical digest of the approved snapshot.
+    pub snapshot_hash: String,
+    /// Epoch-millisecond creation time.
+    pub created_at_millis: u64,
+}
+
+/// Phase 4 approval persistence contract.
+#[async_trait::async_trait]
+pub trait ApprovalRepository: Send + Sync {
+    /// Inserts one durable approval record.
+    async fn create(&self, approval: ApprovalRecord) -> Result<(), StorageError>;
+
+    /// Loads an approval by id.
+    async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError>;
+}
+
+/// Durable one-shot ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxTicket {
+    /// Ticket identifier.
+    pub id: String,
+    /// Approval it authorizes.
+    pub approval_id: ApprovalId,
+    /// Epoch-millisecond expiry.
+    pub expires_at_millis: u64,
+}
+
+/// Phase 4 approval-ticket persistence contract.
+#[async_trait::async_trait]
+pub trait SandboxTicketRepository: Send + Sync {
+    /// Issues exactly one unconsumed ticket.
+    async fn issue(&self, ticket: SandboxTicket) -> Result<(), ApprovalError>;
+
+    /// Atomically consumes an unexpired ticket.
+    ///
+    /// A second call with the same id must return `AlreadyConsumed`; no external side effect
+    /// may occur before this method succeeds.
+    async fn consume(&self, ticket_id: &str) -> Result<ApprovalId, ApprovalError>;
+}
+
+/// Durable side-effect operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRecord {
+    /// Operation identifier.
+    pub operation_id: OperationId,
+    /// Owning Task.
+    pub task_id: TaskId,
+    /// Status string owned by the operation domain.
+    pub status: String,
+    /// SHA-256 digest of the canonical operation arguments.
+    pub args_hash: String,
+    /// JSON result after completion.
+    pub result_json: Option<String>,
+    /// Epoch-millisecond timestamps.
+    pub created_at_millis: u64,
+    /// Epoch-millisecond claim time, when claimed.
+    pub claimed_at_millis: Option<u64>,
+    /// Epoch-millisecond completion time, when completed.
+    pub completed_at_millis: Option<u64>,
+}
+
+/// Phase 4 operation-ledger persistence contract.
+#[async_trait::async_trait]
+pub trait OperationRepository: Send + Sync {
+    /// Creates one `Pending` operation and its idempotency binding.
+    async fn create(
+        &self,
+        operation: OperationRecord,
+        idempotency_key: String,
+    ) -> Result<(), StorageError>;
+
+    /// Atomically claims a pending operation.
+    async fn claim(&self, operation_id: &OperationId) -> Result<(), StorageError>;
+
+    /// Atomically records an operation result.
+    async fn complete(
+        &self,
+        operation_id: &OperationId,
+        result_json: String,
+        completed_at_millis: u64,
+    ) -> Result<(), StorageError>;
+
+    /// Looks up an operation through an idempotency key.
+    async fn find_by_idempotency_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<OperationRecord>, StorageError>;
 }

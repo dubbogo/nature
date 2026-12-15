@@ -264,6 +264,7 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             // Phase 4 introduces SQLite and the content digest (spec §15.2).
             "sqlx",
             "sha2",
+            "getrandom",
         ],
         dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
     },

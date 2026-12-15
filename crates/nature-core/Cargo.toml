@@ -32,6 +32,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 agent-client-protocol.workspace = true
 reqwest.workspace = true
+sqlx.workspace = true
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

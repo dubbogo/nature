@@ -10,6 +10,7 @@
 //! (tools/events).
 
 pub mod effort_router;
+pub mod json_digest;
 pub mod permission;
 pub mod routing;
 pub mod scoped_token;
