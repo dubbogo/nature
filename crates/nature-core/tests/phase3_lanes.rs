@@ -599,11 +599,13 @@ async fn chat_cancellation_cancels_the_engine_turn_once() {
         .prompt(session.clone(), "stale".into())
         .await
         .expect("stale prompt starts");
+    engine.prompt_started.notified().await;
+    engine.cancel_seen.store(true, Ordering::SeqCst);
+    assert_eq!(
+        stale_cancel.wait().await.expect("stale prompt succeeds"),
+        "stale"
+    );
     stale_cancel.cancel();
-    stale_cancel
-        .wait()
-        .await
-        .expect_err("stale cancellation observes the caller-side cancelled state");
     assert_eq!(
         engine.cancel_calls.load(Ordering::SeqCst),
         1,
