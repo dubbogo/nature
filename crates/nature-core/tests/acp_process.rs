@@ -110,6 +110,17 @@ async fn a_silent_agent_times_out_instead_of_hanging() {
 }
 
 #[tokio::test]
+async fn a_handshake_timeout_stops_the_child_process() {
+    let dir = TempDir::new().expect("temporary directory");
+    let engine = engine(dir.path(), "exec sleep 60", Duration::from_millis(150));
+
+    let error = create_session_error(&engine, options(dir.path())).await;
+
+    assert_eq!(error, AgentError::Timeout { millis: 150 });
+    engine.health_check().await.expect("the child is stopped");
+}
+
+#[tokio::test]
 async fn the_agent_sees_only_the_allowlisted_environment() {
     let dir = TempDir::new().expect("temporary directory");
     let engine = engine(dir.path(), "env >&2; exit 3", Duration::from_secs(10));
