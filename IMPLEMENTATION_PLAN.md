@@ -71,6 +71,11 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 2 — MCP 与 Scoped Token
 
+- 已交付：`InternalToolSpec` 注册表（名称、描述、Lane 范围、权限级别、副作用、所需
+  scopes），包含归一化名称校验、重复注册拒绝与确定性列表；仅作为元数据事实源，不执行
+  工具、不签发 token、不替代权限处理。
+- 依赖边界：本项不引入 `rmcp`；`rmcp` 仍留给 MCP Server Adapter 交付项按 Phase 2
+  清单引入。
 - 引入 `rmcp`。
 - `adapters/mcp/`：Server 生命周期与工具发现。
 - Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 进入 `WaitingApproval`、
