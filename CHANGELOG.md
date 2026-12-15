@@ -18,6 +18,8 @@
 - 批量启动同时计入同批类别与资源占用；任务在启动前取消时不会遗留并发名额，被跳过的可运行任务会重新调度。
 - Task Runner panic 会返回 `EngineUnavailable`，并释放类别名额、资源键与 Task ID；相同 Task 可在观察结果后重新提交。
 - `ChatPrompt::wait` 在调用方取消与 Engine 结果同时就绪时优先返回 `Cancelled`；`result()` 的 Engine 结果语义不变。
+- Task Lane 运行表按执行实例清理，旧任务的 guard 不会删除观察结果后重新提交的同 ID 任务。
+- Scheduler 收到 Stop 后立即关闭并排空提交通道；已接受的停止后提交返回 `Cancelled`，不会遗留 pending 或丢失结果。
 
 ### Added
 

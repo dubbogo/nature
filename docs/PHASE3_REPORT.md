@@ -94,3 +94,9 @@ PR #44 合入后的 main `be4117c3c88e87e3e2e06ba5540c0c0c8dafcc72` 仍有以下
 同批选择计入类别占用但不为未启动任务预占真实名额；Runner panic 转换为 `EngineUnavailable`，
 在交付结果前释放全部调度占用；`ChatPrompt::wait` 使用取消优先的 `select!`，不改变 `result()` 语义。
 运行中任务的 shutdown 取消仍由 Runner 协作响应，停止路径不 abort 或脱离内部 Runner 任务。
+
+PR #46 的修复 Head `5434fff6d2e4efe1d6f3437c591fd3541d7f3cec` 又经多线程复审发现两条收尾竞态：
+旧任务的运行表 guard 可能删除观察结果后重新提交的同 ID 新任务；Stop 最后一次接收与退出之间也可能接受一个
+未结算的 Submit。后者在该 Head 上用 64 个独立 lane 的有界回归测试复现：已接受提交收到通道关闭导致的
+`EngineUnavailable`，而不是规定的 `Cancelled`。后续修复让运行表 guard 校验 `Arc` 实例身份，并在观察到
+Stop 时立即关闭接收侧、继续结算所有已缓冲 Submit；关闭后的发送失败会精确回滚 pending。

@@ -35,7 +35,6 @@ impl TaskClass {
         }
     }
 }
-
 /// One background Task submitted to the Task Lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskSpec {
@@ -86,7 +85,7 @@ struct TaskLaneInner {
     commands: mpsc::UnboundedSender<SchedulerCommand>,
     notify: Arc<Notify>,
     state: Arc<std::sync::Mutex<SchedulerState>>,
-    running: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
+    running: Arc<std::sync::Mutex<HashMap<TaskId, Arc<RunningTask>>>>,
     completion: Arc<Notify>,
 }
 
@@ -140,16 +139,20 @@ struct RunningTask {
 }
 
 struct RunningTaskGuard {
-    tasks: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
+    tasks: Arc<std::sync::Mutex<HashMap<TaskId, Arc<RunningTask>>>>,
     task_id: TaskId,
+    running_task: Arc<RunningTask>,
 }
 
 impl Drop for RunningTaskGuard {
     fn drop(&mut self) {
-        self.tasks
-            .lock()
-            .expect("running task state is valid")
-            .remove(&self.task_id);
+        let mut running_tasks = self.tasks.lock().expect("running task state is valid");
+        if running_tasks
+            .get(&self.task_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.running_task))
+        {
+            running_tasks.remove(&self.task_id);
+        }
     }
 }
 
@@ -293,7 +296,7 @@ async fn run_scheduler(
     mut command_rx: mpsc::UnboundedReceiver<SchedulerCommand>,
     notify: Arc<Notify>,
     state: Arc<std::sync::Mutex<SchedulerState>>,
-    running_tasks: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
+    running_tasks: Arc<std::sync::Mutex<HashMap<TaskId, Arc<RunningTask>>>>,
     completion: Arc<Notify>,
 ) {
     let mut running: JoinSet<()> = JoinSet::new();
@@ -304,6 +307,7 @@ async fn run_scheduler(
         while let Ok(command) = command_rx.try_recv() {
             if handle_command(&state, command, stopping) {
                 stopping = true;
+                command_rx.close();
             }
         }
 
@@ -339,7 +343,9 @@ async fn run_scheduler(
                 command = command_rx.recv(), if command_open => {
                     match command {
                         Some(command) => {
-                            let _ = handle_command(&state, command, true);
+                            if handle_command(&state, command, true) {
+                                command_rx.close();
+                            }
                         }
                         None => {
                             command_open = false;
@@ -362,6 +368,7 @@ async fn run_scheduler(
                     Some(command) => {
                         if handle_command(&state, command, stopping) {
                             stopping = true;
+                            command_rx.close();
                         }
                     }
                     None => {
@@ -426,7 +433,7 @@ async fn launch_ready(
     notify: &Arc<Notify>,
     running: &mut JoinSet<()>,
     limits: &HashMap<TaskClass, usize>,
-    running_tasks: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
+    running_tasks: Arc<std::sync::Mutex<HashMap<TaskId, Arc<RunningTask>>>>,
     completion: Arc<Notify>,
 ) {
     let mut scheduler = state.lock().expect("scheduler state is valid");
@@ -480,18 +487,17 @@ async fn launch_ready(
         let cancellation = task.cancellation.clone();
         let completion = Arc::clone(&completion);
         let running_tasks_for_task = Arc::clone(&running_tasks);
+        let running_task = Arc::new(RunningTask {
+            cancellation: cancellation.clone(),
+        });
         running_tasks_for_task
             .lock()
             .expect("running task state is valid")
-            .insert(
-                spec.task_id.clone(),
-                RunningTask {
-                    cancellation: cancellation.clone(),
-                },
-            );
+            .insert(spec.task_id.clone(), Arc::clone(&running_task));
         let running_guard = RunningTaskGuard {
             tasks: Arc::clone(&running_tasks_for_task),
             task_id: spec.task_id.clone(),
+            running_task,
         };
         running.spawn(async move {
             let _running_guard = running_guard;
@@ -522,5 +528,48 @@ async fn launch_ready(
             completion.notify_one();
             notify.notify_one();
         });
+    }
+}
+#[cfg(test)]
+mod running_guard_tests {
+    use super::{RunningTask, RunningTaskGuard};
+    use crate::contracts::models::TaskId;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn guard_drop_preserves_replacement_for_same_task_id() {
+        let task_id = TaskId::new("replacement");
+        let running_tasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let old = Arc::new(RunningTask {
+            cancellation: CancellationToken::new(),
+        });
+        let replacement = Arc::new(RunningTask {
+            cancellation: CancellationToken::new(),
+        });
+        running_tasks
+            .lock()
+            .expect("running task state is valid")
+            .insert(task_id.clone(), Arc::clone(&old));
+        let guard = RunningTaskGuard {
+            tasks: Arc::clone(&running_tasks),
+            task_id: task_id.clone(),
+            running_task: Arc::clone(&old),
+        };
+        running_tasks
+            .lock()
+            .expect("running task state is valid")
+            .insert(task_id.clone(), Arc::clone(&replacement));
+
+        drop(guard);
+
+        let running_tasks = running_tasks.lock().expect("running task state is valid");
+        assert_eq!(running_tasks.len(), 1);
+        assert!(
+            running_tasks
+                .get(&task_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &replacement))
+        );
     }
 }
