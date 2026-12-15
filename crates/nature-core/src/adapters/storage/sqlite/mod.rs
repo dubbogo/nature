@@ -3,7 +3,10 @@
 
 //! SQLite implementation of the Phase 4 storage primitives.
 
+pub mod approvals;
 pub mod pool;
+pub mod resource_locks;
+pub mod sandbox_tickets;
 
 use std::time::Duration;
 

@@ -239,6 +239,45 @@ pub struct ResourceLeaseRequest {
     pub expires_at_millis: u64,
 }
 
+/// Worktree state captured when an approval is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeSnapshot {
+    /// Git `HEAD` at snapshot time.
+    pub head: String,
+    /// Canonical digest of tracked modifications, untracked files and symlink targets.
+    pub state_hash: String,
+}
+
+/// Read-only Worktree-state boundary (spec section 10.2).
+///
+/// Phase 4 intentionally defines the contract without a real Git adapter: callers inject an
+/// implementation that can observe only the explicit dependency closure available to it.
+#[async_trait::async_trait]
+pub trait WorktreeStatePort: Send + Sync {
+    /// Captures the current Worktree state.
+    async fn snapshot(&self, workdir: String) -> Result<WorktreeSnapshot, StorageError>;
+}
+
+/// Result of comparing a captured approval snapshot with current Worktree state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeValidation {
+    /// Both `HEAD` and snapshot digest match.
+    Match,
+    /// State changed after approval.
+    Mismatch,
+}
+
+/// Validates an approved snapshot without permitting silent truncation.
+#[async_trait::async_trait]
+pub trait WorktreeStateValidator: Send + Sync {
+    /// Compares the approved snapshot with current state; unknown state is an error.
+    async fn validate(
+        &self,
+        expected: &WorktreeSnapshot,
+        workdir: String,
+    ) -> Result<WorktreeValidation, StorageError>;
+}
+
 /// A durable lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceLease {
@@ -291,6 +330,18 @@ pub trait ApprovalRepository: Send + Sync {
     /// Inserts one durable approval record.
     async fn create(&self, approval: ApprovalRecord) -> Result<(), StorageError>;
 
+    /// Atomically enters the approval-waiting state.
+    ///
+    /// The adapter must use one `BEGIN IMMEDIATE` transaction to move the Task, insert the
+    /// approval, persist token revocation, release its locks and append task event and outbox
+    /// records. Any failure rolls back all of those writes.
+    async fn enter_waiting(
+        &self,
+        approval: ApprovalRecord,
+        revoked_tokens: Vec<String>,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
+
     /// Loads an approval by id.
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError>;
 }
@@ -306,6 +357,29 @@ pub struct SandboxTicket {
     pub expires_at_millis: u64,
 }
 
+/// Binding context required before a one-shot ticket may be consumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketBinding {
+    /// Exact ticket identifier.
+    pub ticket_id: String,
+    /// Task making the sensitive call.
+    pub task_id: TaskId,
+    /// Approval authorizing the call.
+    pub approval_id: ApprovalId,
+    /// Normalized tool name.
+    pub tool_name: String,
+    /// Canonical SHA-256 digest of operation arguments.
+    pub args_hash: String,
+    /// Working directory.
+    pub workdir: String,
+    /// Approved snapshot digest.
+    pub snapshot_hash: String,
+    /// Network permission approved for the call.
+    pub allow_network: bool,
+    /// Epoch-millisecond consume time supplied by the caller's injected clock.
+    pub now_millis: u64,
+}
+
 /// Phase 4 approval-ticket persistence contract.
 #[async_trait::async_trait]
 pub trait SandboxTicketRepository: Send + Sync {
@@ -316,7 +390,7 @@ pub trait SandboxTicketRepository: Send + Sync {
     ///
     /// A second call with the same id must return `AlreadyConsumed`; no external side effect
     /// may occur before this method succeeds.
-    async fn consume(&self, ticket_id: &str) -> Result<ApprovalId, ApprovalError>;
+    async fn consume(&self, binding: &TicketBinding) -> Result<ApprovalId, ApprovalError>;
 }
 
 /// Durable side-effect operation.

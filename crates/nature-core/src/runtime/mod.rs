@@ -3,6 +3,8 @@
 
 //! Runtime lanes and scheduling (spec section 16, Phase 3).
 
+pub mod approval_gate;
 pub mod chat_lane;
 pub mod chat_pool;
+pub mod resource_lock;
 pub mod task_lane;
