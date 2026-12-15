@@ -18,9 +18,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::errors::{
-    AgentError, ApprovalError, LockError, PermissionError, StorageError, ToolError,
+    AgentError, ApprovalError, LockError, MemoryError, PermissionError, StorageError, ToolError,
 };
 use super::events::AgentEvent;
+use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
 use super::models::{ApprovalId, AttemptId, EffortTier, Lane, OperationId, TaskId, TaskStatus};
 use super::permissions::{PermissionDecision, PermissionRequest};
 
@@ -276,6 +277,42 @@ pub trait WorktreeStateValidator: Send + Sync {
         expected: &WorktreeSnapshot,
         workdir: String,
     ) -> Result<WorktreeValidation, StorageError>;
+}
+
+/// Markdown-backed long-term memory boundary (spec §13).
+///
+/// Markdown is the source of truth. A search adapter may maintain a derived index, but it must
+/// be rebuildable and must never become authoritative storage.
+#[async_trait]
+pub trait MemoryRepository: Send + Sync {
+    /// Writes a record and returns its persisted form.
+    async fn write(
+        &self,
+        memory_id: String,
+        record: MemoryWrite,
+        now_millis: i64,
+    ) -> Result<MemoryRecord, MemoryError>;
+
+    /// Loads one record.
+    async fn read(&self, memory_id: &str) -> Result<MemoryRecord, MemoryError>;
+
+    /// Archives one record.
+    async fn archive(&self, memory_id: &str, now_millis: i64) -> Result<MemoryRecord, MemoryError>;
+
+    /// Forgets one record from active memory and the derived index.
+    async fn forget(&self, memory_id: &str) -> Result<(), MemoryError>;
+
+    /// Searches the derived index.
+    async fn search(&self, query: &str, limit: u8) -> Result<Vec<MemoryHit>, MemoryError>;
+
+    /// Rebuilds the derived index from Markdown records.
+    async fn reindex(&self) -> Result<usize, MemoryError>;
+
+    /// Commits the current authoritative Markdown tree for Git audit.
+    ///
+    /// Implementations that do not use Git may return an empty commit id, but must not claim a
+    /// Git audit trail.
+    async fn audit_commit(&self, message: &str) -> Result<String, MemoryError>;
 }
 
 /// A durable lock.

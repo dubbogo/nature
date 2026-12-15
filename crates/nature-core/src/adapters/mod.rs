@@ -8,4 +8,5 @@
 
 pub mod engines;
 pub mod mcp;
+pub mod memory;
 pub mod storage;

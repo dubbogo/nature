@@ -199,6 +199,7 @@ id_newtype!(SessionId, "Agent session");
 id_newtype!(AttemptId, "Task attempt");
 id_newtype!(OperationId, "Side-effect operation");
 id_newtype!(ApprovalId, "Approval");
+id_newtype!(MemoryId, "Memory record");
 
 /// Kind of Engine behind an id (spec §2.2).
 ///
