@@ -330,6 +330,18 @@ pub trait ApprovalRepository: Send + Sync {
     /// Inserts one durable approval record.
     async fn create(&self, approval: ApprovalRecord) -> Result<(), StorageError>;
 
+    /// Atomically enters the approval-waiting state.
+    ///
+    /// The adapter must use one `BEGIN IMMEDIATE` transaction to move the Task, insert the
+    /// approval, persist token revocation, release its locks and append task event and outbox
+    /// records. Any failure rolls back all of those writes.
+    async fn enter_waiting(
+        &self,
+        approval: ApprovalRecord,
+        revoked_tokens: Vec<String>,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
+
     /// Loads an approval by id.
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError>;
 }

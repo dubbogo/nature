@@ -221,6 +221,148 @@ async fn a09_approved_tasks_return_to_the_scheduler_queue() {
 }
 
 #[tokio::test]
+async fn a07_ask_human_commits_task_approval_revocation_locks_event_and_outbox_atomically() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
+    let locks = SqliteResourceLockRepository::new(pool.clone());
+    locks
+        .acquire_all(lock_request("task", &["a", "b"], 120_000))
+        .await
+        .expect("acquire locks");
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    approvals
+        .enter_waiting(
+            ApprovalRecord {
+                approval_id: ApprovalId::new("approval"),
+                task_id: TaskId::new("task"),
+                status: "requested".to_string(),
+                worktree_head: "head".to_string(),
+                snapshot_hash: "snapshot-hash".to_string(),
+                created_at_millis: 2,
+            },
+            vec![
+                "nature_scoped_0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+            ],
+            2,
+        )
+        .await
+        .expect("enter waiting");
+    let task_status = sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = 'task'")
+        .fetch_one(&pool)
+        .await
+        .expect("task status");
+    assert_eq!(task_status, TaskStatus::WaitingApproval.as_str());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM resource_locks WHERE owner_task_id = 'task'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("lock count"),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM approvals WHERE id = 'approval'")
+            .fetch_one(&pool)
+            .await
+            .expect("approval count"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM engine_configs WHERE id LIKE 'nature_scoped_%'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("revocation count"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM task_events WHERE kind = 'approval_requested'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("event count"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM outbox WHERE event_id = 'approval-requested-approval'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("outbox count"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a08_duplicate_approval_rolls_back_the_whole_ask_human_transaction() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
+    let locks = SqliteResourceLockRepository::new(pool.clone());
+    locks
+        .acquire_all(lock_request("task", &["a"], 120_000))
+        .await
+        .expect("acquire locks");
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    let record = ApprovalRecord {
+        approval_id: ApprovalId::new("approval"),
+        task_id: TaskId::new("task"),
+        status: "requested".to_string(),
+        worktree_head: "head".to_string(),
+        snapshot_hash: "snapshot-hash".to_string(),
+        created_at_millis: 2,
+    };
+    approvals
+        .enter_waiting(record.clone(), Vec::new(), 2)
+        .await
+        .expect("first request");
+    sqlx::query("UPDATE tasks SET status = 'running', updated_at = 3 WHERE id = 'task'")
+        .execute(&pool)
+        .await
+        .expect("reset task");
+    locks
+        .acquire_all(lock_request("task", &["a"], 120_001))
+        .await
+        .expect("reacquire lock");
+    let result = approvals.enter_waiting(record, Vec::new(), 4).await;
+    assert!(result.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = 'task'")
+            .fetch_one(&pool)
+            .await
+            .expect("task status"),
+        TaskStatus::Running.as_str()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM resource_locks WHERE owner_task_id = 'task'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("lock count"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_events")
+            .fetch_one(&pool)
+            .await
+            .expect("event count"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&pool)
+            .await
+            .expect("outbox count"),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a11_cancelled_wait_releases_nothing_and_returns_a_conflict_marker() {
     let (pool, _temp) = pool().await;
     let locks = SqliteResourceLockRepository::new(pool);

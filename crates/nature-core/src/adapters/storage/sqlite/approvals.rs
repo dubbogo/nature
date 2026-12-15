@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 
 use crate::adapters::storage::sqlite::{begin_immediate, busy_as_conflict};
 use crate::contracts::errors::{ApprovalError, StorageError};
-use crate::contracts::models::{ApprovalId, TaskId};
+use crate::contracts::models::{ApprovalId, TaskId, TaskStatus};
 use crate::contracts::ports::{ApprovalRecord, ApprovalRepository};
 
 /// Creates and loads durable approval records.
@@ -49,6 +49,84 @@ impl ApprovalRepository for SqliteApprovalRepository {
         .bind(&approval.worktree_head)
         .bind(&approval.snapshot_hash)
         .bind(approval.created_at_millis as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(())
+    }
+
+    async fn enter_waiting(
+        &self,
+        approval: ApprovalRecord,
+        revoked_tokens: Vec<String>,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
+            .bind(TaskStatus::WaitingApproval.as_str())
+            .bind(timestamp_millis as i64)
+            .bind(approval.task_id.as_str())
+            .bind(TaskStatus::Running.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        sqlx::query(
+            "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(approval.approval_id.as_str())
+        .bind(approval.task_id.as_str())
+        .bind(&approval.status)
+        .bind(&approval.worktree_head)
+        .bind(&approval.snapshot_hash)
+        .bind(approval.created_at_millis as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        for token in revoked_tokens {
+            sqlx::query("INSERT INTO engine_configs (id, updated_at) VALUES (?, ?)")
+                .bind(token)
+                .bind(timestamp_millis as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?;
+        }
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+            .bind(approval.task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        let event_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
+        )
+        .bind(approval.task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let payload = format!(r#"{{"approval_id":"{}"}}"#, approval.approval_id.as_str());
+        sqlx::query(
+            "INSERT INTO task_events (task_id, seq, kind, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(approval.task_id.as_str())
+        .bind(event_seq)
+        .bind("approval_requested")
+        .bind(&payload)
+        .bind(timestamp_millis as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        sqlx::query(
+            "INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(format!(
+            "approval-requested-{}",
+            approval.approval_id.as_str()
+        ))
+        .bind("task.approval")
+        .bind(&payload)
+        .bind(timestamp_millis as i64)
         .execute(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;

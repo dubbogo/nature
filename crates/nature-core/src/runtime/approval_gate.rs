@@ -108,16 +108,18 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
         worktree_head: String,
         snapshot_hash: String,
         now_millis: u64,
+        revoked_tokens: Vec<String>,
     ) -> Result<(), ApprovalError> {
+        let approval = ApprovalRecord {
+            approval_id: approval_id.clone(),
+            task_id: task_id.clone(),
+            status: "requested".to_string(),
+            worktree_head,
+            snapshot_hash,
+            created_at_millis: now_millis,
+        };
         self.approvals
-            .create(ApprovalRecord {
-                approval_id: approval_id.clone(),
-                task_id: task_id.clone(),
-                status: "requested".to_string(),
-                worktree_head,
-                snapshot_hash,
-                created_at_millis: now_millis,
-            })
+            .enter_waiting(approval, revoked_tokens, now_millis)
             .await
             .map_err(|_| ApprovalError::NotFound {
                 approval_id: approval_id.to_string(),
