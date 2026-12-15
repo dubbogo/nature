@@ -822,7 +822,7 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - 等待审批或人工明确决定重新规划/恢复或取消。
 - 恢复时必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
 
-### 8.4 Task / Attempt / Session / Operation 的生命周期分离（Phase 3 起）
+### 8.4 Task / Attempt / Session / Operation 的生命周期分离
 
 用一个标识同时表示「用户想完成的工作」和「这一次执行」，会让重试、恢复、审计三件事互相污染：
 重试拿不到干净的起点，恢复分不清该续哪一次执行，审计也说不清某个副作用属于哪一轮。四个实体的
@@ -844,8 +844,8 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - 进入 `NeedsHumanCheck` 后重新执行，属于新的 Attempt，而不是原 Attempt 的续跑。
 - Session 复用只允许发生在同一个 Attempt 内（Chat Lane 的会话池不受此约束，它没有 Task）。
 
-Phase 3 引入 `attempts` 表与 Attempt 生命周期；Phase 4 将审批、一次性票据与 Operations 账本
-对齐到 Attempt。在此之前，代码里**没有** Attempt 这一实体，状态机仍以 Task 为唯一主体。
+Phase 4 随持久化引入 `attempts` 表与 Attempt 生命周期，并将审批、一次性票据与 Operations 账本
+对齐到 Attempt。Phase 3 及此前阶段的代码里**没有** Attempt 这一实体，状态机仍以 Task 为唯一主体。
 
 ## 9. ResourceLockManager
 
@@ -1191,6 +1191,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool, StorageError> {
 sessions
 tasks
 task_events
+attempts
 outbox
 resource_locks
 approvals
@@ -1809,6 +1810,7 @@ Phase 0 禁止引入：
 - SQLite WAL。
 - Task Repository。
 - Task Events。
+- Attempt 生命周期与 `attempts` 表。
 - Outbox。
 - Operations Ledger。
 - Idempotency。
