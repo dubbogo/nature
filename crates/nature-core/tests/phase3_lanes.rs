@@ -849,6 +849,7 @@ async fn dropping_last_lane_handle_does_not_abort_running_task() {
     let runner_finished = Arc::clone(&finished);
     let runner = GatedRunner {
         finished: runner_finished,
+        release: Arc::new(Notify::new()),
     };
     let lane = TaskLane::new(Arc::new(runner));
     let handle = lane
@@ -876,14 +877,91 @@ async fn dropping_last_lane_handle_does_not_abort_running_task() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_command_channel_does_not_busy_spin_away_running_task() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    let runner = GatedRunner {
+        finished: Arc::clone(&finished),
+        release: Arc::clone(&release),
+    };
+    let lane = TaskLane::new(Arc::new(runner));
+    let handle = lane
+        .submit(task_without_resources("channel-closed", TaskClass::Fast))
+        .expect("running task queues");
+    let result = tokio::spawn(async move {
+        assert_eq!(
+            handle
+                .result()
+                .await
+                .expect("running task reaches its result"),
+            "channel-closed"
+        );
+    });
+
+    drop(lane);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), result)
+        .await
+        .expect("running task completes after command channel closes")
+        .expect("result waiter completes");
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "runner reaches its final statement"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_does_not_launch_ready_queued_task() {
+    let runner = CountingRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Mutex::new(Vec::new())),
+        gate: Arc::new(AtomicBool::new(false)),
+    };
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
+    let holder = lane
+        .submit(task("fast-holder", TaskClass::Fast, "resource"))
+        .expect("holder queues");
+    let ready = lane
+        .submit(task_without_resources(
+            "ready-when-stopped",
+            TaskClass::Heavy,
+        ))
+        .expect("ready task queues");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(lane);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    runner.gate.store(true, Ordering::SeqCst);
+
+    assert_eq!(
+        holder.result().await.expect("holder completes"),
+        "fast-holder"
+    );
+    assert!(
+        matches!(ready.result().await, Err(AgentError::Cancelled)),
+        "queued task must not start after Stop"
+    );
+    assert!(
+        !runner
+            .started
+            .lock()
+            .expect("runner state is not poisoned")
+            .contains(&TaskId::new("ready-when-stopped")),
+        "ready queued task runner must not run after Stop"
+    );
+}
+
 struct GatedRunner {
     finished: Arc<AtomicBool>,
+    release: Arc<Notify>,
 }
 
 #[async_trait]
 impl TaskRunner for GatedRunner {
     async fn run(&self, spec: TaskSpec, _cancel: CancellationToken) -> Result<String, AgentError> {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.release.notified().await;
         let result = Ok(spec.input);
         self.finished.store(true, Ordering::SeqCst);
         result
