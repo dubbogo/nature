@@ -6,5 +6,8 @@
 pub mod approval_gate;
 pub mod chat_lane;
 pub mod chat_pool;
+
+pub mod outbox_publisher;
 pub mod resource_lock;
+
 pub mod task_lane;

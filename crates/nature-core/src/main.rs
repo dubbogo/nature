@@ -12,11 +12,17 @@
 use anyhow::Context;
 
 use nature_core::VERSION;
-use nature_core::bootstrap::{Config, build};
+use nature_core::bootstrap::{Config, build_persistent};
 
 fn main() -> anyhow::Result<()> {
     let config = Config::from_env().context("failed to load runtime configuration")?;
-    let composition = build(&config);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start async runtime")?;
+    let (composition, _outbox_publisher) = runtime
+        .block_on(build_persistent(&config))
+        .context("startup reconciliation failed")?;
 
     tracing::info!(
         version = VERSION,

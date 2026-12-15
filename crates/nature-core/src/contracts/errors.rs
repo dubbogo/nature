@@ -227,6 +227,15 @@ pub enum StorageError {
         /// Why it failed.
         reason: String,
     },
+    /// A pre-call precondition failed (Task state, ticket binding or idempotency binding).
+    #[error("operation precondition failed: {reason}")]
+    PreconditionFailed {
+        /// Why the fused transaction refused to start the side effect.
+        reason: String,
+    },
+    /// The one-shot ticket is missing, expired, already consumed or not bound to this call.
+    #[error("ticket is invalid, expired or already consumed")]
+    TicketInvalidOrConsumed,
 }
 
 /// Resource lock errors.
