@@ -10,7 +10,9 @@ use crate::contracts::ports::{
     TaskTransition, TicketBinding, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
     WorktreeValidation,
 };
+use crate::kernel::scoped_token::RevocationState;
 use crate::kernel::scoped_token::ScopedTokenManager;
+use crate::kernel::scoped_token::ScopedTokenValue;
 use std::sync::{Arc, Mutex};
 
 /// State produced by an approval decision.
@@ -30,6 +32,58 @@ pub struct ApprovalGate<A, T> {
     approvals: A,
     tasks: T,
     tokens: Arc<Mutex<ScopedTokenManager>>,
+}
+
+/// Durable revocation state backed by an external adapter.
+pub struct ExternalRevocationState<S> {
+    revoked: S,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn external_revocation_queries_the_durable_adapter() {
+        let queried = Arc::new(AtomicBool::new(false));
+        let queried_for_state = queried.clone();
+        let state = ExternalRevocationState::new(move |_token| {
+            queried_for_state.store(true, Ordering::SeqCst);
+            true
+        });
+        let token = ScopedTokenValue::parse(
+            "nature_scoped_0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .expect("valid token shape");
+        assert!(state.is_revoked(&token));
+        assert!(queried.load(Ordering::SeqCst));
+    }
+}
+
+impl<S> std::fmt::Debug for ExternalRevocationState<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ExternalRevocationState").finish()
+    }
+}
+
+impl<S> ExternalRevocationState<S>
+where
+    S: Fn(&ScopedTokenValue) -> bool + Send + Sync,
+{
+    /// Creates revocation state from a caller-supplied query.
+    pub fn new(revoked: S) -> Self {
+        Self { revoked }
+    }
+}
+
+impl<S> RevocationState for ExternalRevocationState<S>
+where
+    S: Fn(&ScopedTokenValue) -> bool + Send + Sync,
+{
+    fn is_revoked(&self, token: &ScopedTokenValue) -> bool {
+        (self.revoked)(token)
+    }
 }
 
 impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> ApprovalGate<A, T> {
