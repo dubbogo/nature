@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 
 use crate::adapters::storage::sqlite::{begin_immediate, busy_as_conflict};
 use crate::contracts::errors::{ApprovalError, StorageError};
-use crate::contracts::models::{ApprovalId, TaskId, TaskStatus};
+use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use crate::contracts::ports::{ApprovalRecord, ApprovalRepository};
 
 /// Creates and loads durable approval records.
@@ -40,11 +40,13 @@ impl ApprovalRepository for SqliteApprovalRepository {
     async fn create(&self, approval: ApprovalRecord) -> Result<(), StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
         sqlx::query(
-            "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO approvals
+             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(approval.approval_id.as_str())
         .bind(approval.task_id.as_str())
+        .bind(approval.attempt_id.as_str())
         .bind(&approval.status)
         .bind(&approval.worktree_head)
         .bind(&approval.snapshot_hash)
@@ -72,11 +74,13 @@ impl ApprovalRepository for SqliteApprovalRepository {
             .await
             .map_err(busy_as_conflict)?;
         sqlx::query(
-            "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO approvals
+             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(approval.approval_id.as_str())
         .bind(approval.task_id.as_str())
+        .bind(approval.attempt_id.as_str())
         .bind(&approval.status)
         .bind(&approval.worktree_head)
         .bind(&approval.snapshot_hash)
@@ -135,8 +139,8 @@ impl ApprovalRepository for SqliteApprovalRepository {
     }
 
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {
-        sqlx::query_as::<_, (String, String, String, String, String, i64)>(
-            "SELECT id, task_id, status, worktree_head, snapshot_hash, created_at \
+        sqlx::query_as::<_, (String, String, String, String, String, String, i64)>(
+            "SELECT id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at
              FROM approvals WHERE id = ?",
         )
         .bind(approval_id.as_str())
@@ -144,13 +148,16 @@ impl ApprovalRepository for SqliteApprovalRepository {
         .await
         .map_err(|error| storage_to_approval(busy_as_conflict(error), approval_id))?
         .map(
-            |(id, task_id, status, worktree_head, snapshot_hash, created_at)| ApprovalRecord {
-                approval_id: ApprovalId::new(id),
-                task_id: TaskId::new(task_id),
-                status,
-                worktree_head,
-                snapshot_hash,
-                created_at_millis: created_at as u64,
+            |(id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)| {
+                ApprovalRecord {
+                    approval_id: ApprovalId::new(id),
+                    task_id: TaskId::new(task_id),
+                    attempt_id: AttemptId::new(attempt_id),
+                    status,
+                    worktree_head,
+                    snapshot_hash,
+                    created_at_millis: created_at as u64,
+                }
             },
         )
         .ok_or_else(|| ApprovalError::NotFound {
@@ -182,6 +189,13 @@ mod tests {
             .execute(&pool)
             .await
             .expect("seed task");
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+             VALUES ('attempt', 'task', 'session', 'initial', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attempt");
         (SqliteApprovalRepository::new(pool), temp)
     }
 
@@ -189,6 +203,7 @@ mod tests {
         ApprovalRecord {
             approval_id: ApprovalId::new("approval"),
             task_id: TaskId::new("task"),
+            attempt_id: AttemptId::new("attempt"),
             status: "requested".to_string(),
             worktree_head: "head".to_string(),
             snapshot_hash: "snapshot".to_string(),

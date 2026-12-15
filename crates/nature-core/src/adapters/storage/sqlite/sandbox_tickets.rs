@@ -40,11 +40,12 @@ impl SandboxTicketRepository for SqliteSandboxTicketRepository {
             .await
             .map_err(|error| storage_to_ticket(error, ticket.id.as_str()))?;
         sqlx::query(
-            "INSERT INTO sandbox_tickets (id, approval_id, expires_at, consumed_at) \
-             VALUES (?, ?, ?, NULL)",
+            "INSERT INTO sandbox_tickets (id, approval_id, attempt_id, expires_at, consumed_at)
+             VALUES (?, ?, ?, ?, NULL)",
         )
         .bind(ticket.id.as_str())
         .bind(ticket.approval_id.as_str())
+        .bind(ticket.attempt_id.as_str())
         .bind(ticket.expires_at_millis as i64)
         .execute(&mut *tx)
         .await
@@ -60,15 +61,15 @@ impl SandboxTicketRepository for SqliteSandboxTicketRepository {
         let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(|error| storage_to_ticket(error, ticket_id))?;
-        let row = sqlx::query_as::<_, (String, String, Option<i64>, i64)>(
-            "SELECT t.approval_id, a.task_id, t.consumed_at, t.expires_at \
+        let row = sqlx::query_as::<_, (String, String, String, Option<i64>, i64)>(
+            "SELECT t.approval_id, t.attempt_id, a.task_id, t.consumed_at, t.expires_at \
              FROM sandbox_tickets t JOIN approvals a ON a.id = t.approval_id WHERE t.id = ?",
         )
         .bind(ticket_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| storage_to_ticket(busy_as_conflict(error), ticket_id))?;
-        let Some((approval_id, task_id, consumed_at, expires_at)) = row else {
+        let Some((approval_id, attempt_id, task_id, consumed_at, expires_at)) = row else {
             tx.rollback()
                 .await
                 .map_err(|error| storage_to_ticket(busy_as_conflict(error), ticket_id))?;
@@ -78,6 +79,7 @@ impl SandboxTicketRepository for SqliteSandboxTicketRepository {
         };
         if approval_id != binding.approval_id.as_str()
             || task_id != binding.task_id.as_str()
+            || attempt_id != binding.attempt_id.as_str()
             || binding.tool_name.is_empty()
             || binding.args_hash.is_empty()
             || binding.workdir.is_empty()
@@ -149,8 +151,16 @@ mod tests {
             .await
             .expect("seed task");
         sqlx::query(
-            "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
-             VALUES ('approval', 'task', 'approved', 'head', 'snapshot', 1)",
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+             VALUES ('attempt', 'task', 'session', 'initial', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attempt");
+        sqlx::query(
+            "INSERT INTO approvals
+             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
+             VALUES ('approval', 'task', 'attempt', 'approved', 'head', 'snapshot', 1)",
         )
         .execute(&pool)
         .await
@@ -162,6 +172,7 @@ mod tests {
         SandboxTicket {
             id: id.to_string(),
             approval_id: ApprovalId::new("approval"),
+            attempt_id: crate::contracts::models::AttemptId::new("attempt"),
             expires_at_millis: expires_at as u64,
         }
     }
@@ -170,6 +181,7 @@ mod tests {
         TicketBinding {
             ticket_id: id.to_string(),
             task_id: TaskId::new("task"),
+            attempt_id: crate::contracts::models::AttemptId::new("attempt"),
             approval_id: ApprovalId::new("approval"),
             tool_name: "write_file".to_string(),
             args_hash: "args".to_string(),

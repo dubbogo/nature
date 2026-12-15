@@ -8,7 +8,7 @@
 use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
-use crate::contracts::models::{OperationId, TaskId};
+use crate::contracts::models::{AttemptId, OperationId, TaskId};
 use crate::contracts::ports::{
     CommittedTaskTransition, OperationCompletion, OperationExecutionRequest, OperationRecord,
     OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
@@ -205,11 +205,12 @@ impl OperationRepository for SqliteOperationLedger {
         .await?;
         let inserted = sqlx::query(
             "INSERT INTO operations
-             (id, task_id, status, args_hash, tool_name, idempotency_key, created_at)
-             VALUES (?, ?, 'Pending', ?, ?, ?, ?)",
+             (id, task_id, attempt_id, status, args_hash, tool_name, idempotency_key, created_at)
+             VALUES (?, ?, ?, 'Pending', ?, ?, ?, ?)",
         )
         .bind(operation.operation_id.as_str())
         .bind(operation.task_id.as_str())
+        .bind(operation.attempt_id.as_str())
         .bind(operation.args_hash.as_str())
         .bind(operation.tool_name.as_str())
         .bind(&idempotency_key)
@@ -273,20 +274,31 @@ impl OperationRepository for SqliteOperationLedger {
         &self,
         idempotency_key: &str,
     ) -> Result<Option<OperationRecord>, StorageError> {
-        let row =
-            sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<i64>)>(
-                "SELECT id, task_id, status, args_hash, result, completed_at
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<i64>,
+            ),
+        >(
+            "SELECT id, task_id, attempt_id, status, args_hash, result, completed_at
              FROM operations
              WHERE idempotency_key = ?",
-            )
-            .bind(idempotency_key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_row)?;
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
         Ok(row.map(
-            |(id, task_id, status, args_hash, result, completed_at)| OperationRecord {
+            |(id, task_id, attempt_id, status, args_hash, result, completed_at)| OperationRecord {
                 operation_id: OperationId::new(id),
                 task_id: TaskId::new(task_id),
+                attempt_id: AttemptId::new(attempt_id),
                 tool_name: String::new(),
                 args_hash,
                 status,
@@ -324,6 +336,7 @@ impl OperationRepository for SqliteOperationLedger {
                AND consumed_at IS NULL
                AND expires_at > ?
                AND task_id = ?
+               AND attempt_id = ?
                AND approval_id = ?
                AND operation_id = ?
                AND session_id = ?
@@ -336,6 +349,7 @@ impl OperationRepository for SqliteOperationLedger {
         .bind(&request.ticket_id)
         .bind(now)
         .bind(request.operation.task_id.as_str())
+        .bind(request.operation.attempt_id.as_str())
         .bind(request.approval_id.as_str())
         .bind(request.operation.operation_id.as_str())
         .bind(&request.session_id)
@@ -353,11 +367,12 @@ impl OperationRepository for SqliteOperationLedger {
         }
         let inserted = sqlx::query(
             "INSERT INTO operations
-             (id, task_id, status, args_hash, tool_name, idempotency_key, claimed_at, created_at)
-             VALUES (?, ?, 'Pending', ?, ?, ?, NULL, ?)",
+             (id, task_id, attempt_id, status, args_hash, tool_name, idempotency_key, claimed_at, created_at)
+             VALUES (?, ?, ?, 'Pending', ?, ?, ?, NULL, ?)",
         )
         .bind(request.operation.operation_id.as_str())
         .bind(request.operation.task_id.as_str())
+            .bind(request.operation.attempt_id.as_str())
         .bind(request.operation.args_hash.as_str())
         .bind(request.operation.tool_name.as_str())
         .bind(&request.idempotency_key)

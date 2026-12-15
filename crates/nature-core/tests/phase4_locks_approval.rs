@@ -9,7 +9,7 @@ use nature_core::adapters::storage::sqlite::open;
 use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use nature_core::adapters::storage::sqlite::sandbox_tickets::SqliteSandboxTicketRepository;
 use nature_core::contracts::errors::{ApprovalError, LockError};
-use nature_core::contracts::models::{ApprovalId, TaskId, TaskStatus};
+use nature_core::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use nature_core::contracts::ports::{
     ApprovalRecord, ApprovalRepository, ResourceLeaseRequest, ResourceLockRepository,
     SandboxTicket, SandboxTicketRepository, TaskRepository, TaskTransition, TicketBinding,
@@ -45,6 +45,14 @@ async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
         .execute(pool)
         .await
         .expect("seed task");
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt', ?, 'session', 'initial', 1)",
+    )
+    .bind(task)
+    .execute(pool)
+    .await
+    .expect("seed attempt");
 }
 
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
@@ -180,6 +188,7 @@ fn binding(ticket_id: &str) -> TicketBinding {
     TicketBinding {
         ticket_id: ticket_id.to_string(),
         task_id: TaskId::new("task"),
+        attempt_id: AttemptId::new("attempt"),
         approval_id: ApprovalId::new("approval"),
         tool_name: "write_file".to_string(),
         args_hash: "args-hash".to_string(),
@@ -199,6 +208,7 @@ async fn a09_approved_tasks_return_to_the_scheduler_queue() {
         .create(ApprovalRecord {
             approval_id: ApprovalId::new("approval"),
             task_id: TaskId::new("task"),
+            attempt_id: AttemptId::new("attempt"),
             status: "requested".to_string(),
             worktree_head: "head".to_string(),
             snapshot_hash: "snapshot-hash".to_string(),
@@ -235,6 +245,7 @@ async fn a07_ask_human_commits_task_approval_revocation_locks_event_and_outbox_a
             ApprovalRecord {
                 approval_id: ApprovalId::new("approval"),
                 task_id: TaskId::new("task"),
+                attempt_id: AttemptId::new("attempt"),
                 status: "requested".to_string(),
                 worktree_head: "head".to_string(),
                 snapshot_hash: "snapshot-hash".to_string(),
@@ -311,6 +322,7 @@ async fn a08_duplicate_approval_rolls_back_the_whole_ask_human_transaction() {
     let record = ApprovalRecord {
         approval_id: ApprovalId::new("approval"),
         task_id: TaskId::new("task"),
+        attempt_id: AttemptId::new("attempt"),
         status: "requested".to_string(),
         worktree_head: "head".to_string(),
         snapshot_hash: "snapshot-hash".to_string(),
@@ -418,8 +430,16 @@ async fn a14_rejects_mismatched_expired_and_replayed_tickets() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", TaskStatus::Running).await;
     sqlx::query(
-        "INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) \
-         VALUES ('approval', 'task', 'approved', 'head', 'snapshot-hash', 1)",
+        "INSERT OR IGNORE INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt', 'task', 'session', 'initial', 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed attempt");
+    sqlx::query(
+        "INSERT INTO approvals
+         (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
+         VALUES ('approval', 'task', 'attempt', 'approved', 'head', 'snapshot-hash', 1)",
     )
     .execute(&pool)
     .await
@@ -429,6 +449,7 @@ async fn a14_rejects_mismatched_expired_and_replayed_tickets() {
         .issue(SandboxTicket {
             id: "expired".to_string(),
             approval_id: ApprovalId::new("approval"),
+            attempt_id: AttemptId::new("attempt"),
             expires_at_millis: 30_000,
         })
         .await
@@ -443,6 +464,7 @@ async fn a14_rejects_mismatched_expired_and_replayed_tickets() {
         .issue(SandboxTicket {
             id: "valid".to_string(),
             approval_id: ApprovalId::new("approval"),
+            attempt_id: AttemptId::new("attempt"),
             expires_at_millis: 60_000,
         })
         .await
