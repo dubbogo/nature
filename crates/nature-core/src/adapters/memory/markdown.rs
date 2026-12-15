@@ -27,6 +27,7 @@ struct IndexedMemory {
 pub struct MarkdownMemoryRepository {
     root: PathBuf,
     index: RwLock<BTreeMap<String, IndexedMemory>>,
+    git_audit: bool,
 }
 
 impl MarkdownMemoryRepository {
@@ -35,6 +36,7 @@ impl MarkdownMemoryRepository {
         let repository = Self {
             root: root.to_path_buf(),
             index: RwLock::new(BTreeMap::new()),
+            git_audit: root.join(".git").exists(),
         };
         repository.ensure_layout()?;
         repository.reindex().await?;
@@ -243,6 +245,58 @@ impl MemoryRepository for MarkdownMemoryRepository {
             );
         }
         Ok(index.len())
+    }
+
+    async fn audit_commit(&self, message: &str) -> Result<String, MemoryError> {
+        if !self.git_audit {
+            return Ok(String::new());
+        }
+        run_git(&self.root, &["add", "."])?;
+        run_git(&self.root, &["commit", "-m", message])?;
+        let output = run_git_output(&self.root, &["rev-parse", "HEAD"])?;
+        Ok(output.trim().to_string())
+    }
+}
+
+fn run_git(root: &Path, arguments: &[&str]) -> Result<(), MemoryError> {
+    let output = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .map_err(|error| MemoryError::Unavailable {
+            reason: format!("failed to launch git: {error}"),
+        })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(MemoryError::Unavailable {
+            reason: format!(
+                "git {} failed: {}",
+                arguments.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        })
+    }
+}
+
+fn run_git_output(root: &Path, arguments: &[&str]) -> Result<String, MemoryError> {
+    let output = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .map_err(|error| MemoryError::Unavailable {
+            reason: format!("failed to launch git: {error}"),
+        })?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(MemoryError::Unavailable {
+            reason: format!(
+                "git {} failed: {}",
+                arguments.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        })
     }
 }
 

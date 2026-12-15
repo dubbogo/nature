@@ -307,6 +307,12 @@ pub trait MemoryRepository: Send + Sync {
 
     /// Rebuilds the derived index from Markdown records.
     async fn reindex(&self) -> Result<usize, MemoryError>;
+
+    /// Commits the current authoritative Markdown tree for Git audit.
+    ///
+    /// Implementations that do not use Git may return an empty commit id, but must not claim a
+    /// Git audit trail.
+    async fn audit_commit(&self, message: &str) -> Result<String, MemoryError>;
 }
 
 /// A durable lock.

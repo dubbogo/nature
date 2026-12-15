@@ -55,6 +55,66 @@ async fn markdown_is_authoritative_and_the_index_is_rebuildable() {
         .expect("reopen repository");
     let count = reopened.reindex().await.expect("rebuild index");
     assert_eq!(count, 1);
+
+    std::fs::write(
+        temp.path().join("core-memory.md"),
+        rendered_markdown("Externally updated"),
+    )
+    .expect("modify authoritative markdown");
+    let reopened = MarkdownMemoryRepository::open(temp.path())
+        .await
+        .expect("reopen after external edit");
+    let record = reopened.read("core-memory").await.expect("reread memory");
+    assert_eq!(record.body, "Externally updated");
+}
+
+fn rendered_markdown(body: &str) -> String {
+    format!(
+        "---\nid: core-memory\nkind: core\ntitle: Core fact\nsource: user:test\ncreated_at: 1\nupdated_at: 1\nstatus: confirmed\n---\n\n# Core fact\n\n{body}\n"
+    )
+}
+
+#[tokio::test]
+async fn git_audit_commits_authoritative_markdown_changes() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(&root).expect("create repository");
+    git(&root, ["init", "--initial-branch", "main"]).expect("init git");
+    git(&root, ["config", "user.email", "test@example.com"]).expect("configure git email");
+    git(&root, ["config", "user.name", "Test"]).expect("configure git name");
+
+    let repository = MarkdownMemoryRepository::open(&root)
+        .await
+        .expect("open repository");
+    let manager = MemoryManager::new(Arc::new(repository), Vec::new());
+    manager
+        .write_confirmed(
+            "core-memory".to_string(),
+            write(MemoryKind::Core, "Core fact", "Audited fact"),
+            1,
+        )
+        .await
+        .expect("write memory");
+    let commit = manager
+        .audit_commit("memory: add core fact")
+        .await
+        .expect("audit commit");
+    assert!(!commit.is_empty());
+}
+
+fn git(
+    root: &std::path::Path,
+    arguments: impl IntoIterator<Item = &'static str>,
+) -> std::io::Result<()> {
+    let status = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(root)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("git command failed"))
+    }
 }
 
 #[tokio::test]

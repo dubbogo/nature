@@ -67,6 +67,11 @@ impl MemoryManager {
         self.repository.search(query, limit).await
     }
 
+    /// Commits authoritative Markdown changes for audit.
+    pub async fn audit_commit(&self, message: &str) -> Result<String, MemoryError> {
+        self.repository.audit_commit(message).await
+    }
+
     fn inspect(&self, write: &MemoryWrite) -> Result<(), MemoryError> {
         let haystack = format!("{}\n{}", write.title, write.body).to_lowercase();
         for pattern in &self.deny_patterns {
