@@ -849,7 +849,7 @@ async fn dropping_last_lane_handle_does_not_abort_running_task() {
     let runner_finished = Arc::clone(&finished);
     let runner = GatedRunner {
         finished: runner_finished,
-        release: Arc::new(Notify::new()),
+        release: None,
     };
     let lane = TaskLane::new(Arc::new(runner));
     let handle = lane
@@ -883,7 +883,7 @@ async fn closing_command_channel_does_not_busy_spin_away_running_task() {
     let release = Arc::new(Notify::new());
     let runner = GatedRunner {
         finished: Arc::clone(&finished),
-        release: Arc::clone(&release),
+        release: Some(Arc::clone(&release)),
     };
     let lane = TaskLane::new(Arc::new(runner));
     let handle = lane
@@ -955,13 +955,17 @@ async fn stopping_does_not_launch_ready_queued_task() {
 
 struct GatedRunner {
     finished: Arc<AtomicBool>,
-    release: Arc<Notify>,
+    release: Option<Arc<Notify>>,
 }
 
 #[async_trait]
 impl TaskRunner for GatedRunner {
     async fn run(&self, spec: TaskSpec, _cancel: CancellationToken) -> Result<String, AgentError> {
-        self.release.notified().await;
+        if let Some(release) = &self.release {
+            release.notified().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let result = Ok(spec.input);
         self.finished.store(true, Ordering::SeqCst);
         result

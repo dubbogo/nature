@@ -275,6 +275,7 @@ async fn run_scheduler(
     let mut running: JoinSet<()> = JoinSet::new();
     let running_tasks = running_tasks;
     let mut stopping = false;
+    let mut command_open = true;
 
     loop {
         while let Ok(command) = command_rx.try_recv() {
@@ -284,16 +285,6 @@ async fn run_scheduler(
                 }
             } else if handle_command(&state, command, &limits).await {
                 stopping = true;
-                launch_ready(
-                    Arc::clone(&runner),
-                    &state,
-                    &notify,
-                    &mut running,
-                    &limits,
-                    Arc::clone(&running_tasks),
-                    Arc::clone(&completion),
-                )
-                .await;
             }
         }
 
@@ -342,7 +333,9 @@ async fn run_scheduler(
                     }
                 }
             }, if stopping => {}
-            command = command_rx.recv() => {
+            // A closed receiver is always ready, so without this guard the select
+            // arm busy-spins instead of yielding to running-task completion.
+            command = command_rx.recv(), if command_open => {
                 match command {
                     Some(command) => {
                         if stopping {
@@ -351,20 +344,11 @@ async fn run_scheduler(
                             }
                         } else if handle_command(&state, command, &limits).await {
                             stopping = true;
-                            launch_ready(
-                                Arc::clone(&runner),
-                                &state,
-                                &notify,
-                                &mut running,
-                                &limits,
-                                Arc::clone(&running_tasks),
-                                Arc::clone(&completion),
-                            )
-                            .await;
                         }
                     }
                     None => {
                         stopping = true;
+                        command_open = false;
                         notify.notify_one();
                     }
                 }
