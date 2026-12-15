@@ -219,6 +219,8 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "reqwest",
             // Phase 2 introduces the MCP server (spec §15.2).
             "rmcp",
+            // Phase 2 introduced the Scoped Token CSPRNG and nature-core still uses it.
+            "getrandom",
             // Phase 2 introduces CSPRNG Bearer Tokens (spec §6.2).
             "getrandom",
             // Phase 1 process signal remains for ACP child reclamation.
@@ -264,6 +266,7 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             // Phase 4 introduces SQLite and the content digest (spec §15.2).
             "sqlx",
             "sha2",
+            "getrandom",
         ],
         dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
     },
