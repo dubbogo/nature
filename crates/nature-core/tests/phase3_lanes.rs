@@ -238,6 +238,7 @@ struct CountingRunner {
     concurrent: Arc<AtomicUsize>,
     started: Arc<Mutex<Vec<TaskId>>>,
     gate: Arc<AtomicBool>,
+    panic_task_id: Option<TaskId>,
 }
 
 #[async_trait]
@@ -247,6 +248,9 @@ impl TaskRunner for CountingRunner {
             .lock()
             .expect("runner state is not poisoned")
             .push(spec.task_id.clone());
+        if self.panic_task_id.as_ref() == Some(&spec.task_id) {
+            panic!("task runner failed");
+        }
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -432,6 +436,7 @@ async fn task_lane_uses_class_limits_and_conflict_skipping() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let first = lane
@@ -480,6 +485,7 @@ async fn task_lane_dispatch_reaches_task_runner() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let task_lane = TaskLane::new(Arc::new(runner.clone()));
     let chat = ChatLane::new(
@@ -656,6 +662,7 @@ async fn task_lane_cancellation_removes_task_from_scheduler() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let first = lane
@@ -683,6 +690,7 @@ async fn task_lane_conflict_does_not_starve_later_work() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let blocking = lane
@@ -733,6 +741,7 @@ async fn task_lane_cancelled_queued_task_wakes_scheduler() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let holder = lane
@@ -763,6 +772,7 @@ async fn task_lane_clone_drop_does_not_stop_scheduler() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     drop(lane.clone());
@@ -788,6 +798,7 @@ async fn task_lane_run_until_idle_waits_for_running_task() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let handle = lane
@@ -837,6 +848,7 @@ async fn run_until_idle_waits_for_running_task_without_resources() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let handle = lane
@@ -937,6 +949,7 @@ async fn stopping_does_not_launch_ready_queued_task() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let ready = lane
@@ -959,6 +972,51 @@ async fn stopping_does_not_launch_ready_queued_task() {
             .expect("runner state is not poisoned")
             .contains(&TaskId::new("ready-when-stopped")),
         "ready queued task runner must not run after Stop"
+    );
+}
+
+#[tokio::test]
+async fn task_runner_panic_releases_resources_and_returns_error() {
+    let runner = CountingRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Mutex::new(Vec::new())),
+        gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: Some(TaskId::new("panicking")),
+    };
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
+    let panicking = lane
+        .submit(task("panicking", TaskClass::Fast, "resource"))
+        .expect("panicking task queues");
+
+    tokio::time::timeout(Duration::from_secs(1), panicking.result())
+        .await
+        .expect("panic cleanup completes promptly")
+        .expect_err("task runner panic is reported as an error");
+
+    let follower = lane
+        .submit(task("follower", TaskClass::Fast, "resource"))
+        .expect("follower queues after panic cleanup");
+    runner.gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        follower
+            .result()
+            .await
+            .expect("follower can acquire resources"),
+        "follower"
+    );
+
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(CancellationToken::new()).await;
+    });
+    waiter.await.expect("scheduler exits");
+    assert_eq!(
+        runner
+            .started
+            .lock()
+            .expect("runner state is not poisoned")
+            .len(),
+        2,
+        "panic must not consume scheduler capacity"
     );
 }
 
