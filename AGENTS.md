@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- **Phase 0 与 Phase 1 已交付，Phase 2 待开工**：`crates/nature-core` 已有契约层（`contracts/`）、
+- **Phase 0～3 已交付；Phase 4 存储基座已合并（PR #41），Phase 4 尚未验收**：`crates/nature-core` 已有契约层（`contracts/`）、
   Task 状态机（`domain/task_fsm.rs`）、EffortRouter（`kernel/effort_router.rs`）、引擎路由策略
   （`kernel/routing.rs`）、工具名归一化（`kernel/tool_name.rs`）、fail-closed 权限策略
   （`kernel/permission.rs`）、Engine 注册表与路由器（`adapters/engines/`）、ACP Engine
@@ -15,8 +15,9 @@
   （`bootstrap/config.rs`）、唯一装配点（`bootstrap/composition_root.rs`）与架构门禁二进制。
   注册表默认登记 `acp:claude-code` 与 `acp:codex`；配置模型供应商时按名称登记（例如
   `llm:openai:chat` 或 `llm:openai-compatible:chat`）。没有审批流，因此任何工具调用都会被拒
-  （fail-closed）；仍没有持久化与调度器。Phase 1 收口报告是
-  `docs/PHASE1_REPORT.md`。
+  （fail-closed）。Phase 3 已交付 Chat / Task 双 Lane（`runtime/chat_pool.rs`、
+  `runtime/chat_lane.rs`、`runtime/task_lane.rs`），Phase 3 收口报告是
+  `docs/PHASE3_REPORT.md`。
 - 不要声称某个未落地的 Phase 1+ 模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段与交付物，§18 是 Phase 0 当时的执行任务与验收命令（规格本身贯穿 Phase 0～6，不随阶段作废）。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
 
@@ -25,7 +26,7 @@
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
 - 根目录分两类：**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）与**入口三件套**（`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`，与本文件一起构成「改代码前必读」的一层）。
-- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/PHASE1_REPORT.md` 是 Phase 1 收口报告；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
+- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/PHASE1_REPORT.md` 是 Phase 1 收口报告；`docs/PHASE2_REPORT.md` 与 `docs/PHASE3_REPORT.md` 是后续阶段收口报告；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。

@@ -242,6 +242,8 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "reqwest",
             "rustix",
             "rmcp",
+            // Inherited from Phase 2 CSPRNG Bearer Tokens.
+            "getrandom",
         ],
         dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
     },
@@ -284,6 +286,7 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "reqwest",
             "rustix",
             "rmcp",
+            "getrandom",
             "sqlx",
             "sha2",
         ],
@@ -305,6 +308,7 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "reqwest",
             "rustix",
             "rmcp",
+            "getrandom",
             "sqlx",
             "sha2",
             // Phase 6 introduces the HTTP entry point (spec §15.2).

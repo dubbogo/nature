@@ -95,7 +95,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   `runtime/task_lane.rs` 提供 Fast / Workspace / Heavy 三级队列（默认 4/2/1）、FIFO
   冲突跳过、防饥饿与 CancellationToken 语义。测试见 `tests/phase3_lanes.rs`。
 - `runtime/chat_lane.rs`：只读默认、高风险工具在执行层拒绝、需要副作用时派发到 Task Lane。
-- `runtime/chat_pool.rs`：预热、复用、轮换、异常清理；同一 Session 同时只允许一个活动 Prompt。
+- `runtime/chat_pool.rs`：已实现同一 Session 的活动 Prompt 互斥与 Session 复用；预热、轮换、
+  异常 Session 清理与池关闭不在 Phase 3 交付清单内，仍待后续实现。
 - `runtime/task_lane.rs`：Fast/Workspace/Heavy 三级队列（默认 4/2/1），FIFO + 冲突跳过 + 防饥饿。
 - 调度层继续传播 `CancellationToken`（机制与 `tokio-util` 已在 Phase 1 引入，此处不重复引入依赖）。
 
