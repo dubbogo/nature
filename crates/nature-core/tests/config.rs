@@ -292,7 +292,7 @@ fn a_named_task_provider_defaults_only_an_unconfigured_task_lane() {
             provider: "openai-compatible".to_string(),
         },
     );
-    assert_eq!(config.routing().task(), "llm:openai-compatible");
+    assert_eq!(config.routing().task(), "llm:openai-compatible:task");
     assert_eq!(
         config.routing().chat(),
         "llm:openai",

@@ -102,7 +102,7 @@ fn a_configured_provider_is_registered_under_its_dialect() {
     let composition = build(&config);
     let ids = composition.engine_ids();
     assert!(
-        ids.iter().any(|id| id == "llm:openai"),
+        ids.iter().any(|id| id == "llm:openai:chat"),
         "a configured OpenAI endpoint must be reachable: {ids:?}"
     );
 }
@@ -119,7 +119,7 @@ fn a_compatible_provider_does_not_claim_to_be_openai() {
 
     let ids = build(&config).engine_ids().to_vec();
     assert!(
-        ids.iter().any(|id| id == "llm:openai-compatible"),
+        ids.iter().any(|id| id == "llm:openai-compatible:chat"),
         "a compatible endpoint must be addressable as itself: {ids:?}"
     );
     assert!(
@@ -144,7 +144,7 @@ fn the_chat_default_follows_the_configured_dialect() {
     let composition = build(&config);
     let chat = composition.routing().for_lane(Lane::Chat);
 
-    assert_eq!(chat, "llm:openai-compatible");
+    assert_eq!(chat, "llm:openai-compatible:chat");
     assert!(
         composition.engine_ids().iter().any(|id| id == chat),
         "the Chat Lane must point at an engine that is registered: {:?}",
@@ -171,9 +171,10 @@ fn two_named_providers_can_share_the_same_dialect() {
     let ids = composition.engine_ids().to_vec();
 
     assert!(
-        ids.iter().any(|id| id == "llm:openai-compatible"),
+        ids.iter().any(|id| id == "llm:openai-compatible:chat")
+            || ids.iter().any(|id| id == "llm:openai-compatible:task"),
         "the shared dialect must resolve to a registered engine id: {ids:?}"
     );
-    assert_eq!(composition.routing().chat(), "llm:openai-compatible");
-    assert_eq!(composition.routing().task(), "llm:openai-compatible");
+    assert_eq!(composition.routing().chat(), "llm:openai-compatible:chat");
+    assert_eq!(composition.routing().task(), "llm:openai-compatible:task");
 }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::contracts::models::EngineKind;
-use crate::kernel::routing::{EngineRouting, FallbackPolicy, llm_engine_id};
+use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 
 /// Environment variable that explicitly sets the data directory.
 pub const ENV_DATA_DIR: &str = "NATURE_DATA_DIR";
@@ -125,13 +125,11 @@ impl Config {
         if self.routing.chat() != EngineRouting::default().chat() {
             return;
         }
-        let Some(settings) = self.llms.get("chat") else {
+        let Some((name, settings)) = self.llms.get_key_value("chat") else {
             return;
         };
-        self.routing = EngineRouting::new(
-            llm_engine_id(&settings.provider),
-            self.routing.task().to_string(),
-        );
+        self.routing =
+            EngineRouting::new(settings.engine_id(name), self.routing.task().to_string());
     }
 
     /// Applies the Task Lane default to the built-in ACP agent id.
@@ -139,10 +137,11 @@ impl Config {
         if self.routing.task() != EngineRouting::default().task() {
             return;
         }
-        let Some(settings) = self.llms.get("task") else {
+        let Some((name, settings)) = self.llms.get_key_value("task") else {
             return;
         };
-        self.routing = EngineRouting::new(self.routing.chat().to_string(), settings.engine_id());
+        self.routing =
+            EngineRouting::new(self.routing.chat().to_string(), settings.engine_id(name));
     }
 
     /// Replaces the engine routing and fallback policy.
@@ -209,17 +208,16 @@ impl Config {
         // has to follow it (see `apply_llm_chat_default`). An explicitly configured id is only
         // respected, never rewritten.
         let chat = if chat.is_none() {
-            llms.get("chat")
-                .map(|settings| llm_engine_id(&settings.provider))
+            llms.get("chat").map(|settings| settings.engine_id("chat"))
         } else {
             None
         };
         let task = if task.is_none() && llms.contains_key("task") {
-            Some(llms["task"].engine_id())
+            Some(llms["task"].engine_id("task"))
         } else {
             None
         };
-        let routing = apply_llm_defaults(routing, chat.map(str::to_string), task);
+        let routing = apply_llm_defaults(routing, chat, task);
         Ok(Self {
             data_dir,
             routing,
@@ -436,8 +434,11 @@ pub enum ConfigError {
 }
 /// LlmSettings needs an engine id without depending on the kernel type's full API.
 impl LlmSettings {
-    fn engine_id(&self) -> String {
-        crate::kernel::routing::llm_engine_id(&self.provider).to_string()
+    fn engine_id(&self, name: &str) -> String {
+        format!(
+            "{}:{name}",
+            crate::kernel::routing::llm_engine_id(&self.provider)
+        )
     }
 }
 
