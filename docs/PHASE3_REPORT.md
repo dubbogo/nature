@@ -72,3 +72,25 @@ PR #44 增加对应回归测试，并把 Scheduler 停止定义为协作式语�
 由 Runner 响应取消或自然完成，调度器等待其交付结果后再退出。PR #44 合并前 Head
 `38c45c10cdf30b1dd650653fdc0f4819b3b48305` 的本地针对性 Phase 3 测试与 CI 通过；
 全仓验收命令与 CI 归属见对应 PR 记录。更早的绿色运行不替代当前 Head 的验收。
+
+## 调度与取消的第二轮复核
+
+PR #44 合入后的 main `be4117c3c88e87e3e2e06ba5540c0c0c8dafcc72` 仍有以下缺口。
+新增回归测试先在该基线的产品代码上独立执行，而不是只验证修复后的实现：
+
+- 普通空闲会让仍在持有句柄的 Scheduler 退出，后续提交直接报告 `task scheduler is stopped`。
+- `submit()` 后立即调用 `run_until_idle` 时，已接受但尚未被 Scheduler 接收的工作可能被停止并返回
+  `Cancelled`。
+- 同一启动批次只读取既有类别占用；两个非冲突 Heavy 任务的实测峰值并发为 2，而配置上限为 1。
+  同资源任务在该基线保持峰值 1，因此对应测试是既有资源修复的防回归保护，不是该缺陷的 RED。
+- Runner panic 后只回收运行表项；相同 Task ID 与资源的后续任务仍被旧占用拒绝。
+- Linux CI run [49559519885](https://github.com/dubbogo/nature/actions/runs/49559519885)（main
+  `be4117c`）与 [49560221498](https://github.com/dubbogo/nature/actions/runs/49560221498) 均复现
+  `chat_cancellation_cancels_the_engine_turn_once`：取消与结果同时就绪时，`ChatPrompt::wait`
+  可能返回 Engine 结果而非 `Cancelled`。
+
+对应修复由 PR [#46](https://github.com/dubbogo/nature/pull/46) 跟踪：Scheduler 普通空闲保持存活；
+提交在发送前登记 pending，并由接收命令精确消费；排空 pending、队列与运行表后才发送停止命令；
+同批选择计入类别占用但不为未启动任务预占真实名额；Runner panic 转换为 `EngineUnavailable`，
+在交付结果前释放全部调度占用；`ChatPrompt::wait` 使用取消优先的 `select!`，不改变 `result()` 语义。
+运行中任务的 shutdown 取消仍由 Runner 协作响应，停止路径不 abort 或脱离内部 Runner 任务。
