@@ -37,7 +37,7 @@ impl ChatPrompt {
         self.cancellation.cancel();
     }
 
-    /// Waits for completion or observes caller cancellation.
+    /// Waits for completion or caller cancellation.
     pub async fn wait(&mut self) -> Result<String, AgentError> {
         tokio::select! {
             result = &mut self.result => {
@@ -85,6 +85,10 @@ impl ChatSessionPool {
     }
 
     /// Starts one prompt, refusing a second active prompt on the same Session.
+    ///
+    /// Cancellation is returned by [`ChatPrompt::wait`] while the Engine owns the prompt.
+    /// The Session remains marked active until the Engine returns, which preserves the
+    /// one-turn invariant instead of allowing interleaved transcript writes.
     pub async fn prompt(
         &self,
         session_id: SessionId,

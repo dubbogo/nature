@@ -119,6 +119,8 @@ pub struct TaskLane {
 
 impl Drop for TaskLane {
     fn drop(&mut self) {
+        // Scheduler clones share the same command sender; only the final clone stops the
+        // background scheduler, so the loop cannot outlive its public handle graph.
         let _ = self.commands.send(SchedulerCommand::Stop);
     }
 }
@@ -192,6 +194,10 @@ impl TaskLane {
     }
 
     /// Waits until all submitted work has completed, then stops the scheduler loop.
+    ///
+    /// Running tasks are not aborted: cancellation must be propagated by the TaskRunner.
+    /// This keeps process cleanup cooperative and avoids silently killing a side effect
+    /// before it can report its result.
     pub async fn run_until_idle(&self, shutdown: CancellationToken) {
         loop {
             {
