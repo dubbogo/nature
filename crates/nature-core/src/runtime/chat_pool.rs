@@ -4,9 +4,9 @@
 //! Chat Session pool with one active prompt per Session.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::AgentError;
@@ -55,6 +55,24 @@ struct SessionEntry {
     active: bool,
 }
 
+type SessionMap = HashMap<SessionId, SessionEntry>;
+
+/// Releases the one-turn flag when the prompt task leaves scope, including panic unwind.
+struct ActiveTurnGuard {
+    sessions: Arc<Mutex<SessionMap>>,
+    session_id: SessionId,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.sessions.lock()
+            && let Some(entry) = sessions.get_mut(&self.session_id)
+        {
+            entry.active = false;
+        }
+    }
+}
+
 /// Creates and reuses Chat Sessions while preserving their identities.
 #[derive(Clone)]
 pub struct ChatSessionPool {
@@ -62,7 +80,8 @@ pub struct ChatSessionPool {
     workdir: String,
     effort: EffortTier,
     model: Option<String>,
-    sessions: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
+    sessions: Arc<Mutex<SessionMap>>,
+    creation_gate: Arc<AsyncMutex<()>>,
 }
 
 impl ChatSessionPool {
@@ -74,6 +93,7 @@ impl ChatSessionPool {
             effort: EffortTier::Low,
             model: None,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            creation_gate: Arc::new(AsyncMutex::new(())),
         }
     }
 
@@ -86,9 +106,9 @@ impl ChatSessionPool {
 
     /// Starts one prompt, refusing a second active prompt on the same Session.
     ///
-    /// Cancellation is returned by [`ChatPrompt::wait`] while the Engine owns the prompt.
-    /// The Session remains marked active until the Engine returns, which preserves the
-    /// one-turn invariant instead of allowing interleaved transcript writes.
+    /// Cancellation is returned by [`ChatPrompt::wait`] and is forwarded to
+    /// [`AgentSession::cancel`] once. The Session remains active until the Engine turn returns;
+    /// the flag is released even when that turn panics and before the result becomes observable.
     pub async fn prompt(
         &self,
         session_id: SessionId,
@@ -97,7 +117,10 @@ impl ChatSessionPool {
         let session = self.get_or_create(session_id.clone()).await?;
 
         {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = self
+                .sessions
+                .lock()
+                .expect("chat session state is not poisoned");
             let entry = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| AgentError::SessionClosed {
@@ -110,18 +133,27 @@ impl ChatSessionPool {
             }
             entry.active = true;
         }
+        let guard = ActiveTurnGuard {
+            sessions: Arc::clone(&self.sessions),
+            session_id: session_id.clone(),
+        };
 
         let (event_tx, event_rx) = mpsc::channel(64);
         let (result_tx, result_rx) = oneshot::channel();
         let cancellation = CancellationToken::new();
-        let pool = self.clone();
-        let prompt_session_id = session_id.clone();
+        let prompt_session = Arc::clone(&session);
+        let task_cancellation = cancellation.clone();
         tokio::spawn(async move {
-            let outcome = session.prompt(input, event_tx).await;
-            let mut sessions = pool.sessions.lock().await;
-            if let Some(entry) = sessions.get_mut(&prompt_session_id) {
-                entry.active = false;
-            }
+            let mut turn = prompt_session.prompt(input, event_tx);
+            let outcome = tokio::select! {
+                biased;
+                _ = task_cancellation.cancelled() => {
+                    let _ = prompt_session.cancel().await;
+                    turn.await
+                }
+                outcome = &mut turn => outcome,
+            };
+            drop(guard);
             let _ = result_tx.send(outcome);
         });
 
@@ -136,9 +168,25 @@ impl ChatSessionPool {
         &self,
         session_id: SessionId,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
-        let mut sessions = self.sessions.lock().await;
-        if let Some(entry) = sessions.get(&session_id) {
-            return Ok(Arc::clone(&entry.session));
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .expect("chat session state is not poisoned");
+            if let Some(entry) = sessions.get(&session_id) {
+                return Ok(Arc::clone(&entry.session));
+            }
+        }
+
+        let _gate = self.creation_gate.lock().await;
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .expect("chat session state is not poisoned");
+            if let Some(entry) = sessions.get(&session_id) {
+                return Ok(Arc::clone(&entry.session));
+            }
         }
 
         let session = self
@@ -151,6 +199,10 @@ impl ChatSessionPool {
             })
             .await?;
         let session = Arc::from(session);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("chat session state is not poisoned");
         sessions.insert(
             session_id,
             SessionEntry {

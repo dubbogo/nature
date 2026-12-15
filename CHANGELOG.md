@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 架构门禁的 Phase 3～6 依赖清单补齐从 Phase 2 继承的 `getrandom`，并新增 Phase 3 语料。
+- Chat Prompt 取消现在会传播到 Engine，同一 Session 的 `cancel()` 只触发一次，且 Session 活动状态保持到 Turn 返回。
+- Task Lane 调度器在停止时会等待已运行任务完成，不会中止这些任务。
+- Engine Turn panic 时会同步释放 Session 活动标记，后续 Prompt 不再永久 `SessionBusy`。
+- 取消排队中的 Task 会唤醒调度器并立即返回 `Cancelled`，同时修正批量启动时的资源占用判定。
+- `TaskLane` 克隆 drop 不再停止调度器，只有最后一个克隆停止后台循环。
+- `run_until_idle` 改为协作语义：不中止运行中任务，等待其正常交付结果；shutdown 会协作传播取消并清理未启动任务。
+
 ### Added
 
 - **Phase 3：双 Lane 与调度**：新增 `runtime/chat_pool.rs`（同 Session 活动 Prompt 互斥）、

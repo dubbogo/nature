@@ -4,7 +4,7 @@
 //! Phase 3 runtime behavior (spec section 17.3).
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +27,132 @@ use tokio_util::sync::CancellationToken;
 struct MockEngine {
     prompt_started: Arc<Notify>,
     release: Arc<Notify>,
+}
+
+#[derive(Clone)]
+struct CancellableMockEngine {
+    prompt_started: Arc<Notify>,
+    cancel_seen: Arc<AtomicBool>,
+    cancel_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentEnginePort for CancellableMockEngine {
+    fn id(&self) -> &str {
+        "mock:cancellable-engine"
+    }
+
+    async fn create_session(
+        &self,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError> {
+        Ok(Box::new(CancellableMockSession {
+            prompt_started: Arc::clone(&self.prompt_started),
+            cancel_seen: Arc::clone(&self.cancel_seen),
+            cancel_calls: Arc::clone(&self.cancel_calls),
+        }))
+    }
+
+    async fn health_check(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+struct CancellableMockSession {
+    prompt_started: Arc<Notify>,
+    cancel_seen: Arc<AtomicBool>,
+    cancel_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentSession for CancellableMockSession {
+    fn session_id(&self) -> &str {
+        "cancellable-session"
+    }
+
+    async fn prompt(
+        &self,
+        input: String,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<String, AgentError> {
+        self.prompt_started.notify_one();
+        while !self.cancel_seen.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let _ = event_tx.send(AgentEvent::Completed).await;
+        Ok(input)
+    }
+
+    async fn set_effort(&self, _tier: EffortTier) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn cancel(&self) -> Result<(), AgentError> {
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+        self.cancel_seen.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct PanickingMockEngine {
+    prompt_started: Arc<Notify>,
+}
+
+#[async_trait]
+impl AgentEnginePort for PanickingMockEngine {
+    fn id(&self) -> &str {
+        "mock:panicking-engine"
+    }
+
+    async fn create_session(
+        &self,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError> {
+        Ok(Box::new(PanickingMockSession {
+            prompt_started: Arc::clone(&self.prompt_started),
+        }))
+    }
+
+    async fn health_check(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+struct PanickingMockSession {
+    prompt_started: Arc<Notify>,
+}
+
+#[async_trait]
+impl AgentSession for PanickingMockSession {
+    fn session_id(&self) -> &str {
+        "panicking-session"
+    }
+
+    async fn prompt(
+        &self,
+        _input: String,
+        _event_tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<String, AgentError> {
+        self.prompt_started.notify_one();
+        panic!("engine turn failed");
+    }
+
+    async fn set_effort(&self, _tier: EffortTier) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn cancel(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -111,7 +237,7 @@ impl ToolExecutor for CountingTool {
 struct CountingRunner {
     concurrent: Arc<AtomicUsize>,
     started: Arc<Mutex<Vec<TaskId>>>,
-    gate: Arc<Notify>,
+    gate: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -124,9 +250,8 @@ impl TaskRunner for CountingRunner {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        let active = self.concurrent.fetch_add(1, Ordering::SeqCst) + 1;
-        if active == 1 {
-            self.gate.notified().await;
+        while !self.gate.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
         self.concurrent.fetch_sub(1, Ordering::SeqCst);
@@ -292,12 +417,21 @@ fn task(task_id: &str, class: TaskClass, resource: &str) -> TaskSpec {
     }
 }
 
+fn task_without_resources(task_id: &str, class: TaskClass) -> TaskSpec {
+    TaskSpec {
+        task_id: TaskId::new(task_id),
+        class,
+        resource_keys: BTreeSet::new(),
+        input: task_id.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn task_lane_uses_class_limits_and_conflict_skipping() {
     let runner = CountingRunner {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
-        gate: Arc::new(Notify::new()),
+        gate: Arc::new(AtomicBool::new(false)),
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let first = lane
@@ -315,7 +449,7 @@ async fn task_lane_uses_class_limits_and_conflict_skipping() {
         lane_for_wait.run_until_idle(CancellationToken::new()).await;
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
-    runner.gate.notify_one();
+    runner.gate.store(true, Ordering::SeqCst);
 
     assert_eq!(
         first.result().await.expect("first task succeeds").as_str(),
@@ -345,7 +479,7 @@ async fn task_lane_dispatch_reaches_task_runner() {
     let runner = CountingRunner {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
-        gate: Arc::new(Notify::new()),
+        gate: Arc::new(AtomicBool::new(false)),
     };
     let task_lane = TaskLane::new(Arc::new(runner.clone()));
     let chat = ChatLane::new(
@@ -367,7 +501,7 @@ async fn task_lane_dispatch_reaches_task_runner() {
     let waiter = tokio::spawn(async move {
         task_lane.run_until_idle(CancellationToken::new()).await;
     });
-    runner.gate.notify_one();
+    runner.gate.store(true, Ordering::SeqCst);
     assert_eq!(
         handle
             .result()
@@ -412,12 +546,99 @@ async fn chat_cancellation_returns_prompt_result() {
     let _ = prompt.result().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_cancellation_cancels_the_engine_turn_once() {
+    let engine = CancellableMockEngine {
+        prompt_started: Arc::new(Notify::new()),
+        cancel_seen: Arc::new(AtomicBool::new(false)),
+        cancel_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let chat = ChatLane::new(
+        Arc::new(engine.clone()),
+        ".".into(),
+        tool_registry(),
+        Arc::new(CountingTool {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let session = SessionId::new("cancellable");
+    let mut prompt = chat
+        .prompt(session.clone(), "first".into())
+        .await
+        .expect("prompt starts");
+    engine.prompt_started.notified().await;
+
+    prompt.cancel();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !engine.cancel_seen.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("engine cancellation is observed");
+    assert!(matches!(prompt.wait().await, Err(AgentError::Cancelled)));
+    let _ = prompt.result().await;
+    assert_eq!(
+        engine.cancel_calls.load(Ordering::SeqCst),
+        1,
+        "engine cancel call count"
+    );
+
+    let second = chat
+        .prompt(session, "second".into())
+        .await
+        .expect("new prompt starts after cancellation");
+    engine.prompt_started.notified().await;
+    engine.cancel_seen.store(true, Ordering::SeqCst);
+    assert_eq!(
+        second.result().await.expect("new prompt succeeds"),
+        "second"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_panicking_turn_releases_the_session_for_the_next_prompt() {
+    let engine = PanickingMockEngine {
+        prompt_started: Arc::new(Notify::new()),
+    };
+    let chat = ChatLane::new(
+        Arc::new(engine.clone()),
+        ".".into(),
+        tool_registry(),
+        Arc::new(CountingTool {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let session = SessionId::new("panicking");
+    let first = chat
+        .prompt(session.clone(), "first".into())
+        .await
+        .expect("first prompt starts");
+    engine.prompt_started.notified().await;
+    assert!(matches!(
+        first.result().await,
+        Err(AgentError::EngineUnavailable { .. })
+    ));
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(1),
+        chat.prompt(session, "second".into()),
+    )
+    .await
+    .expect("second prompt is not stranded");
+    assert!(
+        !matches!(second, Err(AgentError::SessionBusy { .. })),
+        "second prompt must not be SessionBusy"
+    );
+    engine.prompt_started.notified().await;
+}
+
 #[tokio::test]
 async fn task_lane_cancellation_removes_task_from_scheduler() {
     let runner = CountingRunner {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
-        gate: Arc::new(Notify::new()),
+        gate: Arc::new(AtomicBool::new(false)),
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let first = lane
@@ -444,7 +665,7 @@ async fn task_lane_conflict_does_not_starve_later_work() {
     let runner = CountingRunner {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
-        gate: Arc::new(Notify::new()),
+        gate: Arc::new(AtomicBool::new(false)),
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let blocking = lane
@@ -458,7 +679,7 @@ async fn task_lane_conflict_does_not_starve_later_work() {
         .expect("nonconflicting task queues");
 
     tokio::time::sleep(Duration::from_millis(2)).await;
-    runner.gate.notify_one();
+    runner.gate.store(true, Ordering::SeqCst);
     assert_eq!(
         next.result()
             .await
@@ -487,4 +708,201 @@ async fn task_lane_conflict_does_not_starve_later_work() {
         lane.run_until_idle(CancellationToken::new()).await;
     });
     waiter.await.expect("scheduler exits");
+}
+
+#[tokio::test]
+async fn task_lane_cancelled_queued_task_wakes_scheduler() {
+    let runner = CountingRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Mutex::new(Vec::new())),
+        gate: Arc::new(AtomicBool::new(false)),
+    };
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
+    let holder = lane
+        .submit(task("holder", TaskClass::Fast, "resource"))
+        .expect("holder queues");
+    let victim = lane
+        .submit(task("victim", TaskClass::Fast, "resource"))
+        .expect("victim queues");
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    victim.cancel();
+    tokio::time::timeout(Duration::from_secs(1), victim.result())
+        .await
+        .expect("cancelled queued task resolves promptly")
+        .expect_err("cancelled queued task is cancelled");
+
+    runner.gate.store(true, Ordering::SeqCst);
+    assert_eq!(holder.result().await.expect("holder succeeds"), "holder");
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(CancellationToken::new()).await;
+    });
+    waiter.await.expect("scheduler exits");
+}
+
+#[tokio::test]
+async fn task_lane_clone_drop_does_not_stop_scheduler() {
+    let runner = CountingRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Mutex::new(Vec::new())),
+        gate: Arc::new(AtomicBool::new(false)),
+    };
+    let lane = TaskLane::new(Arc::new(runner.clone()));
+    drop(lane.clone());
+
+    let handle = lane
+        .submit(task("after-clone-drop", TaskClass::Fast, "resource"))
+        .expect("original lane still accepts work");
+    runner.gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle.result().await.expect("task runs after clone drop"),
+        "after-clone-drop"
+    );
+
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(CancellationToken::new()).await;
+    });
+    waiter.await.expect("scheduler exits");
+}
+
+#[tokio::test]
+async fn task_lane_run_until_idle_waits_for_running_task() {
+    let runner = CountingRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Mutex::new(Vec::new())),
+        gate: Arc::new(AtomicBool::new(false)),
+    };
+    let lane = TaskLane::new(Arc::new(runner.clone()));
+    let handle = lane
+        .submit(task("running", TaskClass::Fast, "resource"))
+        .expect("running task queues");
+
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(CancellationToken::new()).await;
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    runner.gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle.result().await.expect("running task succeeds"),
+        "running"
+    );
+    waiter.await.expect("scheduler exits after work");
+}
+
+#[tokio::test]
+async fn task_lane_shutdown_propagates_cooperatively() {
+    let shutdown = CancellationToken::new();
+    let finished = Arc::new(AtomicBool::new(false));
+    let lane = TaskLane::new(Arc::new(CooperativeRunner {
+        finished: Arc::clone(&finished),
+    }));
+    let handle = lane
+        .submit(task("cooperative", TaskClass::Fast, "resource"))
+        .expect("cooperative task queues");
+    let run_shutdown = shutdown.clone();
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(run_shutdown).await;
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    shutdown.cancel();
+
+    assert!(matches!(handle.result().await, Err(AgentError::Cancelled)));
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "runner reaches its final statement before run_until_idle returns"
+    );
+    waiter.await.expect("run_until_idle waits for runner");
+}
+
+#[tokio::test]
+async fn run_until_idle_waits_for_running_task_without_resources() {
+    let runner = CountingRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Mutex::new(Vec::new())),
+        gate: Arc::new(AtomicBool::new(false)),
+    };
+    let lane = TaskLane::new(Arc::new(runner.clone()));
+    let handle = lane
+        .submit(task_without_resources("unclaimed", TaskClass::Fast))
+        .expect("task without resources queues");
+
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(CancellationToken::new()).await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiter.is_finished(),
+        "run_until_idle must wait for the running task"
+    );
+
+    runner.gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle.result().await.expect("running task succeeds"),
+        "unclaimed"
+    );
+    waiter.await.expect("run_until_idle waits for runner");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_last_lane_handle_does_not_abort_running_task() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let runner_finished = Arc::clone(&finished);
+    let runner = GatedRunner {
+        finished: runner_finished,
+    };
+    let lane = TaskLane::new(Arc::new(runner));
+    let handle = lane
+        .submit(task_without_resources("kept-alive", TaskClass::Fast))
+        .expect("running task queues");
+    let result = tokio::spawn(async move {
+        assert_eq!(
+            handle
+                .result()
+                .await
+                .expect("running task reaches its result"),
+            "kept-alive"
+        );
+    });
+
+    drop(lane);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(1), result)
+        .await
+        .expect("running task completes after lane drop")
+        .expect("result waiter completes");
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "runner reaches its final statement"
+    );
+}
+
+struct GatedRunner {
+    finished: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl TaskRunner for GatedRunner {
+    async fn run(&self, spec: TaskSpec, _cancel: CancellationToken) -> Result<String, AgentError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let result = Ok(spec.input);
+        self.finished.store(true, Ordering::SeqCst);
+        result
+    }
+}
+
+struct CooperativeRunner {
+    finished: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl TaskRunner for CooperativeRunner {
+    async fn run(
+        &self,
+        _spec: TaskSpec,
+        cancellation: CancellationToken,
+    ) -> Result<String, AgentError> {
+        cancellation.cancelled().await;
+        self.finished.store(true, Ordering::SeqCst);
+        Err(AgentError::Cancelled)
+    }
 }
