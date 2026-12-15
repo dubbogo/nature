@@ -1668,6 +1668,7 @@ L1 是版本与工作区隔离，不是安全沙箱。
 |---|---|---|
 | ACP | agent-client-protocol | Phase 1 |
 | MCP | rmcp | Phase 2 |
+| CSPRNG | getrandom | Phase 2（Scoped Token） |
 | HTTP Client | Reqwest | Phase 1（需要时） |
 | 进程组信号 | rustix（仅 Unix；Windows 无进程组） | Phase 1（ACP 子进程树回收） |
 | Database | sqlx 0.9 + SQLite | Phase 4 |

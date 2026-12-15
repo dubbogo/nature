@@ -12,5 +12,6 @@
 pub mod effort_router;
 pub mod permission;
 pub mod routing;
+pub mod scoped_token;
 pub mod tool_name;
 pub mod tool_registry;
