@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Phase 2 复查修复：MCP 工具调用不再在权限允许后伪造成功结果，而是明确返回生产
+  ToolExecutor 尚未配置；身份校验改用 Token 自身绑定的 Task / Lane，不再信任客户端
+  `taskId`，且无效 Token 对已注册与未注册工具返回一致错误，避免枚举注册状态；
+  `McpServerHandle::shutdown` 会同时等待 accept 循环与连接任务退出。
+
+### Documentation
+
+- 完成 Phase 2 文档收口：新增 `docs/PHASE2_REPORT.md`，同步 README（中英）、
+  `IMPLEMENTATION_PLAN.md` 与 `docs/README.md`；修正 Scoped Token 未绑定 `session_id` 的
+  文档表述。
+
+### Added
+
+- **Phase 2：MCP 与权限**：`InternalToolSpec` 注册表、进程内 Scoped Token 生命周期、官方
+  `rmcp` 本地 MCP Server、暴露 / 执行双重授权与 fail-closed 权限边界；工具执行仍等待
+  后续阶段接入生产 ToolExecutor。
+
 ### Documentation
 
 - 完成 Phase 1 文档收口：新增 [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)，记录双引擎、

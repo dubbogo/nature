@@ -59,10 +59,20 @@ fn registry() -> InternalToolRegistry {
         .register(InternalToolSpec {
             name: "workspace.read".to_string(),
             description: "Read workspace state".to_string(),
-            lane_scope: LaneScope::Both,
+            lane_scope: LaneScope::TaskOnly,
             permission_level: PermissionLevel::AutoAllow,
             side_effect: SideEffect::None,
             required_scopes: BTreeSet::from(["workspace:read".to_string()]),
+        })
+        .expect("test tool is valid");
+    registry
+        .register(InternalToolSpec {
+            name: "chat.workspace.read".to_string(),
+            description: "Read workspace state from Chat".to_string(),
+            lane_scope: LaneScope::ChatOnly,
+            permission_level: PermissionLevel::AutoAllow,
+            side_effect: SideEffect::None,
+            required_scopes: BTreeSet::from(["chat:execute".to_string()]),
         })
         .expect("test tool is valid");
     registry
@@ -208,6 +218,17 @@ async fn task_lane_filters_exposure_and_doubles_execution_checks() {
             .all(|tool| tool.name == "workspace.read"),
         "listing must be filtered by the token scopes"
     );
+    let request = call_request(
+        &token,
+        "chat.workspace.read",
+        &serde_json::json!({"sessionId": "session-1"}).to_string(),
+    );
+    let result = client.peer().call_tool(request).await.unwrap();
+    assert_eq!(
+        result.is_error,
+        Some(true),
+        "task tokens must not execute Chat-only tools"
+    );
 
     let request = call_request(
         &token,
@@ -234,13 +255,14 @@ async fn task_lane_filters_exposure_and_doubles_execution_checks() {
 }
 
 #[tokio::test]
-async fn chat_token_cannot_execute_task_only_tool() {
+async fn chat_token_reaches_permissions_and_does_not_fake_execution() {
     let mut tokens = ScopedTokenManager::new();
     let token = tokens.issue_chat(Duration::from_secs(60));
     let permission = Arc::new(PermissionRecorder {
         decisions: Mutex::new(Vec::new()),
         allow: true,
     });
+    let seen_permission = Arc::clone(&permission);
     let server = McpServer::new(registry(), tokens, permission, ".".to_string());
     let (server_service, client) = start_in_memory(server).await;
 
@@ -251,16 +273,74 @@ async fn chat_token_cannot_execute_task_only_tool() {
         listing
             .tools
             .iter()
-            .all(|tool| tool.name == "workspace.read")
+            .all(|tool| tool.name == "chat.workspace.read"),
+        "chat listing must be filtered by the chat scope"
     );
 
     let request = call_request(
         &token,
-        "workspace.read",
+        "chat.workspace.read",
         &serde_json::json!({"sessionId": "session-1"}).to_string(),
     );
     let result = client.peer().call_tool(request).await.unwrap();
     assert_eq!(result.is_error, Some(true));
+    let response = result
+        .content
+        .first()
+        .and_then(|content| match content {
+            rmcp::model::ContentBlock::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert_eq!(response, "tool execution is not configured in this phase");
+    assert_eq!(
+        seen_permission
+            .decisions
+            .lock()
+            .expect("permission recorder lock is not poisoned")
+            .len(),
+        1,
+        "chat execution must reach the permission handler"
+    );
+
+    shutdown(server_service, client).await;
+}
+
+#[tokio::test]
+async fn invalid_tokens_do_not_reveal_tool_registration() {
+    let mut tokens = ScopedTokenManager::new();
+    let _token = task_token(&mut tokens);
+    let permission = Arc::new(PermissionRecorder {
+        decisions: Mutex::new(Vec::new()),
+        allow: true,
+    });
+    let server = McpServer::new(registry(), tokens, permission, ".".to_string());
+    let (server_service, client) = start_in_memory(server).await;
+    let token = ScopedTokenValue::parse(
+        "nature_scoped_0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
+
+    for tool in ["workspace.read", "not.registered"] {
+        let request = call_request(
+            &token,
+            tool,
+            &serde_json::json!({"sessionId": "session-1"}).to_string(),
+        );
+        let result = client.peer().call_tool_once(request).await.unwrap();
+        let CallToolResponse::Complete(result) = result else {
+            panic!("invalid token calls must return a complete response");
+        };
+        let message = result
+            .content
+            .first()
+            .and_then(|content| match content {
+                rmcp::model::ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(message, "invalid or unknown scoped token");
+    }
 
     shutdown(server_service, client).await;
 }

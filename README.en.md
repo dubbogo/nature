@@ -8,12 +8,14 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phase 0 and Phase 1 are delivered; Phase 2 has not started**: the workspace skeleton, core contracts,
-the Task state machine, EffortRouter, architecture checker, dual engines and unified cancellation are
-in place. See [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md) for the Phase 1 close-out. The registry
-holds `acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
-`llm:openai:chat` or `llm:openai-compatible:chat`. Phase 1 has no approval flow, so every tool call is
-denied (fail-closed).
+**Phases 0–2 are delivered**: the workspace skeleton, core contracts, Task state machine,
+EffortRouter, architecture checker, dual engines, unified cancellation, tool registry, in-process
+Scoped Tokens and the local MCP Server are in place. See
+[docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md) for the Phase 2 close-out. The registry holds
+`acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
+`llm:openai:chat` or `llm:openai-compatible:chat`. The permission boundary remains fail-closed:
+tool calls pass exposure and execution checks, but Phase 2 has no production ToolExecutor, so an
+allowance returns an explicit "not configured" error.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -29,6 +31,7 @@ denied (fail-closed).
 | Read-only snapshot of an external implementation | `reference/mate/` | Read-only, not compiled |
 | ACP engine (Claude Code / Codex CLI) | `crates/nature-core/src/adapters/engines/acp/` | Delivered in Phase 1 |
 | Model-provider engine | `crates/nature-core/src/adapters/engines/llm/` | Delivered in Phase 1 (needs a configured provider) |
+| MCP Server and Scoped Tokens | `crates/nature-core/src/adapters/mcp/`, `crates/nature-core/src/kernel/` | Delivered in Phase 2 |
 | Persistence / scheduling | — | Phase 3–4 |
 
 ## Design highlights
@@ -69,8 +72,8 @@ Phases must be implemented in order: the next phase starts only after the previo
 
 ## Acceptance commands
 
-Run from the repository root (CI and the local WSL environment passed them at Phase 1 close-out; see
-the report):
+Run from the repository root (CI and the local WSL environment passed them at Phase 1 close-out;
+see the phase reports):
 
 ```
 cargo fmt --all -- --check
@@ -84,6 +87,7 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md): the specification. The authoritative definitions of the state machine, locking, approval, ledger and recovery live here.
 - [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md): Phase 0 delivery report — what shipped, the interfaces, the state machine, the verification results and what is not implemented yet.
 - [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md): Phase 1 delivery report — dual engines, cancellation propagation, the acceptance matrix, and real-engine/provider boundaries.
+- [docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md): Phase 2 delivery report — MCP authorization, Scoped Token lifecycle, and verification boundaries.
 - [docs/MATE_REUSE.md](docs/MATE_REUSE.md): per-file verdicts for the implementations borrowed from `reference/mate/` (portable / needs rework / reference only / not applicable) and where each one lands.
 - [docs/MIGRATION.md](docs/MIGRATION.md): snapshot source, commit, exclusions and license handling.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.

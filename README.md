@@ -8,11 +8,12 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0 与 Phase 1 已交付，Phase 2 待开工**：骨架、核心契约、Task 状态机、EffortRouter、
-架构门禁、双引擎与统一取消机制已落地；Phase 1 收口报告见
-[docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)。注册表默认登记 `acp:claude-code` 与
+**Phase 0～2 已交付**：骨架、核心契约、Task 状态机、EffortRouter、架构门禁、双引擎、统一取消
+机制、工具注册表、进程内 Scoped Token 与本地 MCP Server 已落地；Phase 2 收口报告见
+[docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md)。注册表默认登记 `acp:claude-code` 与
 `acp:codex`；配置模型供应商时按名称登记（例如 `llm:openai:chat` 或
-`llm:openai-compatible:chat`）。Phase 1 没有审批流，工具调用一律 fail-closed 拒绝。
+`llm:openai-compatible:chat`）。当前权限策略仍 fail-closed：工具调用会经过暴露与执行两道
+校验，但 Phase 2 尚无生产 ToolExecutor，允许后返回明确的「未配置执行」错误。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -28,6 +29,7 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
 | ACP Engine（Claude Code / Codex CLI） | `crates/nature-core/src/adapters/engines/acp/` | Phase 1 已交付 |
 | ModelProviderEngine | `crates/nature-core/src/adapters/engines/llm/` | Phase 1 已交付（需配置供应商） |
+| MCP Server 与 Scoped Token | `crates/nature-core/src/adapters/mcp/`、`crates/nature-core/src/kernel/` | Phase 2 已交付 |
 | 持久化 / 调度 | — | Phase 3～4 |
 
 ## 设计要点
@@ -68,7 +70,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 
 ## 验收命令
 
-在根目录执行（Phase 1 收口时 CI 与 WSL 本地均通过；见收口报告）：
+在根目录执行（Phase 1 收口时 CI 与 WSL 本地均通过；见各阶段收口报告）：
 
 ```
 cargo fmt --all -- --check
@@ -82,6 +84,7 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：规格。状态机、锁、审批、账本、恢复的权威定义都在这里。
 - [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)：Phase 0 交付报告——已交付内容、接口、状态机、验收结果与尚未实现项。
 - [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)：Phase 1 交付报告——双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
+- [docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md)：Phase 2 交付报告——MCP 授权、Scoped Token 生命周期与验收边界。
 - [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（可搬 / 需改造 / 仅参考 / 不适用）与落点。
 - [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。

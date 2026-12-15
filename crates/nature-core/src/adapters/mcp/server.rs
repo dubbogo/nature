@@ -16,12 +16,13 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, serve_server};
 use thiserror::Error;
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::models::{Lane, SessionId, TaskId};
 use crate::contracts::permissions::{PermissionDecision, PermissionLevel, PermissionRequest};
 use crate::contracts::ports::PermissionHandler;
-use crate::kernel::scoped_token::{ScopedTokenManager, ScopedTokenValue};
+use crate::kernel::scoped_token::{ScopedToken, ScopedTokenManager, ScopedTokenValue};
 use crate::kernel::tool_registry::{InternalToolRegistry, SideEffect};
 
 /// Request metadata key carrying the scoped Bearer Token.
@@ -145,37 +146,51 @@ impl McpServer {
                 reason: error.to_string(),
             })?;
         let cancellation = CancellationToken::new();
+        let connections = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
         let task = tokio::spawn(Self::serve_connections(
             self,
             listener,
             cancellation.clone(),
+            Arc::clone(&connections),
         ));
 
         Ok(McpServerHandle {
             local_address,
             cancellation,
             task,
+            connections,
         })
     }
 
     /// Accepts loopback connections until the server is cancelled.
-    async fn serve_connections(self, listener: TcpListener, cancellation: CancellationToken) {
+    async fn serve_connections(
+        self,
+        listener: TcpListener,
+        cancellation: CancellationToken,
+        connections: Arc<tokio::sync::Mutex<JoinSet<()>>>,
+    ) {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     let server = self.clone();
                     let connection_cancellation = cancellation.clone();
-                    tokio::spawn(async move {
-                        if let Ok(service) = serve_server(server, stream).await {
-                            tokio::select! {
-                                _ = connection_cancellation.cancelled() => {}
-                                outcome = service.waiting() => {
-                                    let _ = outcome;
+                    let task = async move {
+                        tokio::select! {
+                            _ = connection_cancellation.cancelled() => {}
+                            service = serve_server(server, stream) => {
+                                if let Ok(service) = service {
+                                    tokio::select! {
+                                        _ = connection_cancellation.cancelled() => {}
+                                        outcome = service.waiting() => {
+                                            let _ = outcome;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    });
+                    };
+                    connections.lock().await.spawn(task);
                 }
                 _ = cancellation.cancelled() => break,
             }
@@ -223,7 +238,6 @@ impl McpServer {
     async fn authorize(
         &self,
         meta: &rmcp::model::RequestMetaObject,
-        task_id: Option<&TaskId>,
         requested_tool: Option<&str>,
     ) -> Result<AuthorizedRequest<'_>, RequestAuthorizationError> {
         let raw_token = meta
@@ -232,30 +246,22 @@ impl McpServer {
             .ok_or(RequestAuthorizationError::MissingToken)?;
         let token =
             ScopedTokenValue::parse(raw_token).ok_or(RequestAuthorizationError::MalformedToken)?;
-        let lane = if task_id.is_some() {
-            Lane::Task
-        } else {
-            Lane::Chat
-        };
-
-        let spec = requested_tool
-            .map(|name| {
-                self.registry.get(name).ok_or_else(|| {
-                    RequestAuthorizationError::ScopedToken(format!("tool {name} is not registered"))
-                })
-            })
-            .transpose()?;
-        let scopes = spec
-            .map(|spec| spec.required_scopes.clone())
-            .unwrap_or_else(BTreeSet::new);
-
         let (lane, task_id, allowed_scopes) = {
             let tokens = self.tokens.lock().map_err(|_| {
                 RequestAuthorizationError::ScopedToken("token manager lock is poisoned".to_string())
             })?;
-            let validated = tokens
-                .validate(&token, task_id, lane, &scopes)
-                .map_err(|error| RequestAuthorizationError::ScopedToken(error.to_string()))?;
+            let validated = {
+                let expected_lane = tokens.binding(&token).map(ScopedToken::lane);
+                let expected_task = tokens
+                    .binding(&token)
+                    .and_then(ScopedToken::task_id)
+                    .cloned();
+                let lane = expected_lane.unwrap_or(Lane::Chat);
+                let required_scopes = BTreeSet::new();
+                tokens
+                    .validate(&token, expected_task.as_ref(), lane, &required_scopes)
+                    .map_err(|error| RequestAuthorizationError::ScopedToken(error.to_string()))?
+            };
             (
                 validated.lane(),
                 validated.task_id().cloned(),
@@ -263,21 +269,27 @@ impl McpServer {
             )
         };
 
-        let spec = if let Some(spec) = spec {
-            if !spec.allows_lane(lane) {
-                return Err(RequestAuthorizationError::ScopedToken(
-                    "tool is not allowed on this lane".to_string(),
-                ));
-            }
-            if spec.permission_level == PermissionLevel::HardDeny {
-                return Err(RequestAuthorizationError::PermissionDenied(
-                    "tool is hard-denied".to_string(),
-                ));
-            }
-            Some(spec)
-        } else {
-            None
-        };
+        let spec = requested_tool
+            .and_then(|name| self.registry.get(name))
+            .map(|spec| {
+                if !spec.allows_lane(lane) {
+                    return Err(RequestAuthorizationError::ScopedToken(
+                        "tool is not allowed on this lane".to_string(),
+                    ));
+                }
+                if spec.permission_level == PermissionLevel::HardDeny {
+                    return Err(RequestAuthorizationError::PermissionDenied(
+                        "tool is hard-denied".to_string(),
+                    ));
+                }
+                if !spec.required_scopes.is_subset(&allowed_scopes) {
+                    return Err(RequestAuthorizationError::ScopedToken(
+                        "tool is not allowed for this token scope".to_string(),
+                    ));
+                }
+                Ok(spec)
+            })
+            .transpose()?;
 
         Ok(AuthorizedRequest {
             context: AuthorizedContext {
@@ -328,17 +340,11 @@ impl McpServer {
         context: &RequestContext<RoleServer>,
     ) -> CallToolResult {
         let tool_name = request.name.to_string();
-        let Some(task_id) = extract_task_id(request) else {
-            return denied("tool call is missing a session identity");
-        };
         let Some(session_id) = extract_session_id(request) else {
             return denied("tool call is missing a session identity");
         };
 
-        let authorization = match self
-            .authorize(&context.meta, Some(&task_id), Some(&tool_name))
-            .await
-        {
+        let authorization = match self.authorize(&context.meta, Some(&tool_name)).await {
             Ok(authorization) => authorization,
             Err(error) => return denied(&authorization_reason(error)),
         };
@@ -357,7 +363,10 @@ impl McpServer {
             mcp_server: None,
         };
         match self.permission.decide(&permission_request).await {
-            Ok(PermissionDecision::AllowOnce) => success(spec.name.clone()),
+            Ok(PermissionDecision::AllowOnce) => {
+                let _ = spec;
+                denied("tool execution is not configured in this phase")
+            }
             Ok(PermissionDecision::Deny { reason }) => denied(&reason),
             Err(error) => denied(&error.to_string()),
         }
@@ -410,6 +419,7 @@ pub struct McpServerHandle {
     local_address: SocketAddr,
     cancellation: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    connections: Arc<tokio::sync::Mutex<JoinSet<()>>>,
 }
 
 impl McpServerHandle {
@@ -418,10 +428,11 @@ impl McpServerHandle {
         self.local_address
     }
 
-    /// Cancels the accept loop and each connection, then awaits the loop.
+    /// Cancels the accept loop and each connection, then awaits both.
     pub async fn shutdown(self) {
         self.cancellation.cancel();
         let _ = self.task.await;
+        while self.connections.lock().await.join_next().await.is_some() {}
     }
 }
 
@@ -430,7 +441,6 @@ fn exposed_tool(name: &str, description: &str, side_effect: SideEffect) -> Tool 
         "type": "object",
         "properties": {
             "sessionId": {"type": "string"},
-            "taskId": {"type": "string"},
             "arguments": {"type": "object"}
         },
         "required": ["sessionId"]
@@ -453,19 +463,6 @@ fn extract_session_id(request: &CallToolRequestParams) -> Option<String> {
         .and_then(|arguments| arguments.get("sessionId"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-}
-
-fn extract_task_id(request: &CallToolRequestParams) -> Option<TaskId> {
-    request
-        .arguments
-        .as_ref()
-        .and_then(|arguments| arguments.get("taskId"))
-        .and_then(serde_json::Value::as_str)
-        .map(TaskId::new)
-}
-
-fn success(content: String) -> CallToolResult {
-    CallToolResult::success(vec![ContentBlock::text(content)])
 }
 
 fn denied(reason: &str) -> CallToolResult {

@@ -12,6 +12,7 @@ docs/
 ├── PROJECT_SPEC.md  # 项目规格：唯一需求事实源
 ├── PHASE0_REPORT.md # Phase 0 交付报告（§18.4）
 ├── PHASE1_REPORT.md # Phase 1 收口报告
+├── PHASE2_REPORT.md # Phase 2 收口报告
 ├── MATE_REUSE.md    # 外部实现（reference/mate）的移植结论与落点
 ├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
 └── rfcs/            # 重大设计提案（Request for Comments）
@@ -38,9 +39,10 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 4. [实施计划](../IMPLEMENTATION_PLAN.md) —— 每个 Phase 的交付物状态、落点与验收重点。它是**执行台账**，不是需求来源；与规格冲突时以规格为准。
 5. [Phase 0 交付报告](PHASE0_REPORT.md) —— 已交付内容、接口、状态机与验收结果，以及尚未实现项。
 6. [Phase 1 收口报告](PHASE1_REPORT.md) —— 双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
-7. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
-8. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
-9. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+7. [Phase 2 收口报告](PHASE2_REPORT.md) —— MCP 授权、Scoped Token 生命周期与验收边界。
+8. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
+9. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
+10. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
 
 ## 文档规则
 

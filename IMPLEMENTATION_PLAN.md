@@ -82,8 +82,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   以 Scoped Token 元数据认证，暴露阶段按 Lane / scope / 权限过滤，执行阶段重复校验
   Token、工具注册、Lane、scope 与 Permission Handler。Phase 2 交付只覆盖进程内
   Token 状态，持久化撤销查询仍由 Phase 4 存储 Adapter 实现。
-- Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 进入 `WaitingApproval`、
-  `NeedsHumanCheck` 或终态时立即撤销（规格 §8.3、§6.2）。
+- Scoped Token：绑定 `task_id` / Lane / scopes + TTL；Task 进入 `WaitingApproval`、
+  `NeedsHumanCheck` 或终态时立即撤销（规格 §8.3、§6.2）。规格未要求绑定 `session_id`。
 - 权限强制点在**暴露**与**执行**两个阶段各有一道，且都以归一化工具名为准。
 
 验收重点：Token 过期、撤销后调用被拒、跨 Task/跨 Lane 调用被拒、挂起或终止执行即撤销、双重权限。
