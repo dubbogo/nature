@@ -985,7 +985,7 @@ async fn task_runner_panic_releases_resources_and_returns_error() {
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let panicking = lane
-        .submit(task("panicking", TaskClass::Fast, "resource"))
+        .submit(task_without_resources("panicking", TaskClass::Fast))
         .expect("panicking task queues");
 
     tokio::time::timeout(Duration::from_secs(1), panicking.result())
@@ -994,7 +994,7 @@ async fn task_runner_panic_releases_resources_and_returns_error() {
         .expect_err("task runner panic is reported as an error");
 
     let follower = lane
-        .submit(task("follower", TaskClass::Fast, "resource"))
+        .submit(task_without_resources("follower", TaskClass::Fast))
         .expect("follower queues after panic cleanup");
     runner.gate.store(true, Ordering::SeqCst);
     assert_eq!(
