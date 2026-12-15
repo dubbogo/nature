@@ -39,6 +39,7 @@ Phase 5 的 Context、Memory、Session Rotation 或 Worktree 管理已经存在�
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`：PASS（本地与 CI）
 - `cargo test --locked --workspace`：PASS（CI）；本地 Windows 的 `llm_effort` 回环测试存在既有环境超时
 - `cargo run --locked --quiet -p nature-archcheck`：PASS（本地与 CI）
+- `cargo run --locked --quiet -p nature-archcheck`（Phase 5 收口 PR）：PASS（本地与 CI）
 - `SQLX_OFFLINE=true cargo test --locked -p nature-core --test phase4_recovery_crash -- --test-threads=1`：PASS（本地）
 
 本地 `llm_effort` 超时不作为行为失败解释；全量验收以同一 commit 的 CI 为准。
