@@ -18,7 +18,7 @@ use crate::contracts::ports::AgentEnginePort;
 pub struct EngineRegistry {
     /// A `BTreeMap` keeps [`EngineRegistry::ids`] deterministic, so logs and tests do not depend
     /// on insertion order.
-    engines: BTreeMap<&'static str, Arc<dyn AgentEnginePort>>,
+    engines: BTreeMap<String, Arc<dyn AgentEnginePort>>,
 }
 
 impl EngineRegistry {
@@ -33,13 +33,13 @@ impl EngineRegistry {
     /// fighting over one id is a wiring bug that configuration cannot reveal afterwards.
     /// Ids must also follow `<acp|llm>:<name>`, so a typo cannot create an unreachable Engine.
     pub fn register(&mut self, engine: Arc<dyn AgentEnginePort>) -> Result<(), EngineError> {
-        let id = engine.id();
-        if EngineKind::from_id(id).is_none() {
+        let id = engine.id().to_string();
+        if EngineKind::from_id(&id).is_none() {
             return Err(EngineError::InvalidId {
                 engine: id.to_string(),
             });
         }
-        if self.engines.contains_key(id) {
+        if self.engines.contains_key(id.as_str()) {
             return Err(EngineError::DuplicateId {
                 engine: id.to_string(),
             });
@@ -59,8 +59,8 @@ impl EngineRegistry {
     }
 
     /// Registered ids, sorted.
-    pub fn ids(&self) -> Vec<&'static str> {
-        self.engines.keys().copied().collect()
+    pub fn ids(&self) -> Vec<&str> {
+        self.engines.keys().map(String::as_str).collect()
     }
 
     /// Number of registered Engines.

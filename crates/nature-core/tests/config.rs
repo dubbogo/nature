@@ -14,7 +14,8 @@ use tempfile::TempDir;
 
 use nature_core::bootstrap::{
     Config, ConfigError, ENV_ENGINE_CHAT, ENV_ENGINE_TASK, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
-    default_data_dir, default_data_dir_from, engine_config_from_values, llm_engine_from_values,
+    ENV_LLM_TASK_BASE_URL, ENV_LLM_TASK_MODEL, default_data_dir, default_data_dir_from,
+    engine_config_from_values, llm_engine_from_values,
 };
 
 #[test]
@@ -257,6 +258,65 @@ fn a_complete_provider_is_parsed_with_its_dialect() {
         defaulted.provider, "openai",
         "the dialect defaults to OpenAI when it is not stated"
     );
+}
+
+/// A named provider can be bound to a Lane; its dialect default does not rewrite an explicit id.
+#[test]
+fn a_named_task_provider_defaults_only_an_unconfigured_task_lane() {
+    let dir = TempDir::new().expect("create temporary directory");
+    let config = Config::new(dir.path())
+        .with_engines(
+            engine_config_from_values(None, Some("acp:codex"), None, None)
+                .expect("explicit routing")
+                .0,
+            Default::default(),
+        )
+        .with_named_llm(
+            "task",
+            nature_core::bootstrap::LlmSettings {
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                model: "group/pro".to_string(),
+                api_key_env: None,
+                provider: "openai-compatible".to_string(),
+            },
+        );
+
+    assert_eq!(config.routing().task(), "acp:codex");
+
+    let config = Config::new(dir.path()).with_named_llm(
+        "task",
+        nature_core::bootstrap::LlmSettings {
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            model: "group/pro".to_string(),
+            api_key_env: None,
+            provider: "openai-compatible".to_string(),
+        },
+    );
+    assert_eq!(config.routing().task(), "llm:openai-compatible:task");
+    assert_eq!(
+        config.routing().chat(),
+        "llm:openai",
+        "the task provider must not take over the chat default"
+    );
+
+    assert_eq!(ENV_LLM_TASK_BASE_URL, "NATURE_LLM_TASK_BASE_URL");
+    assert_eq!(ENV_LLM_TASK_MODEL, "NATURE_LLM_TASK_MODEL");
+}
+
+#[test]
+fn an_empty_named_provider_falls_back_to_the_chat_name() {
+    let dir = TempDir::new().expect("create temporary directory");
+    let config = Config::new(dir.path()).with_named_llm(
+        "  ",
+        nature_core::bootstrap::LlmSettings {
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            model: "group/flash".to_string(),
+            api_key_env: None,
+            provider: "openai-compatible".to_string(),
+        },
+    );
+
+    assert_eq!(config.routing().chat(), "llm:openai-compatible:chat");
 }
 
 #[test]

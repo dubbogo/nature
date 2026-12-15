@@ -14,6 +14,7 @@ pub use composition_root::{Composition, build};
 pub use config::{
     Config, ConfigError, ENV_DATA_DIR, ENV_ENGINE_CHAT, ENV_ENGINE_FALLBACK_CHAT,
     ENV_ENGINE_FALLBACK_TASK, ENV_ENGINE_TASK, ENV_LLM_API_KEY_ENV, ENV_LLM_BASE_URL,
-    ENV_LLM_MODEL, ENV_LLM_PROVIDER, LlmSettings, default_data_dir, default_data_dir_from,
-    engine_config_from_values, llm_engine_from_values,
+    ENV_LLM_MODEL, ENV_LLM_PROVIDER, ENV_LLM_TASK_API_KEY_ENV, ENV_LLM_TASK_BASE_URL,
+    ENV_LLM_TASK_MODEL, ENV_LLM_TASK_PROVIDER, LlmSettings, default_data_dir,
+    default_data_dir_from, engine_config_from_values, llm_engine_from_values,
 };

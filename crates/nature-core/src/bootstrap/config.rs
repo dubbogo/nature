@@ -9,13 +9,14 @@
 //! the default value — config-file parsing waits until a phase that introduces TOML support
 //! through `serde`, so no dependency is added ahead of time.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::contracts::models::EngineKind;
-use crate::kernel::routing::{EngineRouting, FallbackPolicy, llm_engine_id};
+use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 
 /// Environment variable that explicitly sets the data directory.
 pub const ENV_DATA_DIR: &str = "NATURE_DATA_DIR";
@@ -41,8 +42,20 @@ pub const ENV_LLM_MODEL: &str = "NATURE_LLM_MODEL";
 /// Environment variable holding the **name** of the variable that carries the API key.
 pub const ENV_LLM_API_KEY_ENV: &str = "NATURE_LLM_API_KEY_ENV";
 
-/// Environment variable selecting the provider dialect (`openai` or `openai-compatible`).
+/// Prefix for named provider-dialect variables: `NATURE_LLM_<NAME>_PROVIDER`.
 pub const ENV_LLM_PROVIDER: &str = "NATURE_LLM_PROVIDER";
+
+/// Environment variable selecting the Task Lane model provider.
+pub const ENV_LLM_TASK_BASE_URL: &str = "NATURE_LLM_TASK_BASE_URL";
+
+/// Environment variable holding the Task Lane model name.
+pub const ENV_LLM_TASK_MODEL: &str = "NATURE_LLM_TASK_MODEL";
+
+/// Environment variable naming the variable that carries the Task Lane API key.
+pub const ENV_LLM_TASK_API_KEY_ENV: &str = "NATURE_LLM_TASK_API_KEY_ENV";
+
+/// Environment variable selecting the Task Lane provider dialect.
+pub const ENV_LLM_TASK_PROVIDER: &str = "NATURE_LLM_TASK_PROVIDER";
 
 /// Runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +63,7 @@ pub struct Config {
     data_dir: PathBuf,
     routing: EngineRouting,
     fallback: FallbackPolicy,
-    llm: Option<LlmSettings>,
+    llms: BTreeMap<String, LlmSettings>,
 }
 
 /// Model-provider settings, as plain values.
@@ -77,17 +90,27 @@ impl Config {
             data_dir: data_dir.into(),
             routing: EngineRouting::default(),
             fallback: FallbackPolicy::default(),
-            llm: None,
+            llms: BTreeMap::new(),
         }
     }
 
-    /// Configures the model-provider engine.
+    /// Configures the Chat Lane model-provider engine.
     ///
     /// A provider endpoint is opt-in: without it the runtime has no LLM Engine registered, which
     /// is honest for a build that was never given a model to call.
-    pub fn with_llm(mut self, llm: LlmSettings) -> Self {
-        self.llm = Some(llm);
-        self.apply_llm_chat_default(false);
+    pub fn with_llm(self, llm: LlmSettings) -> Self {
+        self.with_named_llm("chat", llm)
+    }
+
+    /// Configures a named model-provider engine.
+    pub fn with_named_llm(mut self, name: impl Into<String>, llm: LlmSettings) -> Self {
+        let name = provider_name_or_default(&name.into()).to_string();
+        if name == "chat" {
+            self.apply_llm_chat_default();
+        }
+        self.llms.insert(name, llm);
+        self.apply_llm_task_default();
+        self.apply_llm_chat_default();
         self
     }
 
@@ -98,17 +121,27 @@ impl Config {
     /// every Chat turn would fail with "not found". Only a Lane still holding the default is
     /// touched: an id the operator configured is never rewritten, because a wrong explicit id has
     /// to fail visibly instead of being quietly corrected.
-    fn apply_llm_chat_default(&mut self, chat_configured: bool) {
-        if chat_configured || self.routing.chat() != EngineRouting::default().chat() {
+    fn apply_llm_chat_default(&mut self) {
+        if self.routing.chat() != EngineRouting::default().chat() {
             return;
         }
-        let Some(settings) = &self.llm else {
+        let Some((name, settings)) = self.llms.get_key_value("chat") else {
             return;
         };
-        self.routing = EngineRouting::new(
-            llm_engine_id(&settings.provider),
-            self.routing.task().to_string(),
-        );
+        self.routing =
+            EngineRouting::new(settings.engine_id(name), self.routing.task().to_string());
+    }
+
+    /// Applies the Task Lane default to the built-in ACP agent id.
+    fn apply_llm_task_default(&mut self) {
+        if self.routing.task() != EngineRouting::default().task() {
+            return;
+        }
+        let Some((name, settings)) = self.llms.get_key_value("task") else {
+            return;
+        };
+        self.routing =
+            EngineRouting::new(self.routing.chat().to_string(), settings.engine_id(name));
     }
 
     /// Replaces the engine routing and fallback policy.
@@ -139,31 +172,57 @@ impl Config {
             fallback_chat.as_deref(),
             fallback_task.as_deref(),
         )?;
-        let base_url = std::env::var(ENV_LLM_BASE_URL).ok();
-        let model = std::env::var(ENV_LLM_MODEL).ok();
-        let api_key_env = std::env::var(ENV_LLM_API_KEY_ENV).ok();
-        let provider = std::env::var(ENV_LLM_PROVIDER).ok();
-        let llm = llm_engine_from_values(
-            base_url.as_deref(),
-            model.as_deref(),
-            api_key_env.as_deref(),
-            provider.as_deref(),
-        )?;
+        let mut llms = BTreeMap::new();
+        for (name, (base_url, model, api_key_env, provider)) in [
+            (
+                "chat",
+                (
+                    std::env::var(ENV_LLM_BASE_URL).ok(),
+                    std::env::var(ENV_LLM_MODEL).ok(),
+                    std::env::var(ENV_LLM_API_KEY_ENV).ok(),
+                    std::env::var(ENV_LLM_PROVIDER).ok(),
+                ),
+            ),
+            (
+                "task",
+                (
+                    std::env::var(ENV_LLM_TASK_BASE_URL).ok(),
+                    std::env::var(ENV_LLM_TASK_MODEL).ok(),
+                    std::env::var(ENV_LLM_TASK_API_KEY_ENV).ok(),
+                    std::env::var(ENV_LLM_TASK_PROVIDER).ok(),
+                ),
+            ),
+        ] {
+            let llm = llm_engine_from_values(
+                base_url.as_deref(),
+                model.as_deref(),
+                api_key_env.as_deref(),
+                provider.as_deref(),
+            )?;
+            if let Some(llm) = llm {
+                llms.insert(name.to_string(), llm);
+            }
+        }
+
         // A configured provider is registered under its own dialect id, so the Chat Lane default
         // has to follow it (see `apply_llm_chat_default`). An explicitly configured id is only
         // respected, never rewritten.
-        let routing = match (&llm, chat.is_none()) {
-            (Some(settings), true) => EngineRouting::new(
-                llm_engine_id(&settings.provider),
-                routing.task().to_string(),
-            ),
-            _ => routing,
+        let chat = if chat.is_none() {
+            llms.get("chat").map(|settings| settings.engine_id("chat"))
+        } else {
+            None
         };
+        let task = if task.is_none() && llms.contains_key("task") {
+            Some(llms["task"].engine_id("task"))
+        } else {
+            None
+        };
+        let routing = apply_llm_defaults(routing, chat, task);
         Ok(Self {
             data_dir,
             routing,
             fallback,
-            llm,
+            llms,
         })
     }
 
@@ -187,9 +246,9 @@ impl Config {
         &self.fallback
     }
 
-    /// Model-provider configuration, when one was given.
-    pub fn llm(&self) -> Option<&LlmSettings> {
-        self.llm.as_ref()
+    /// Named model-provider configurations, keyed by configuration name.
+    pub fn llms(&self) -> &BTreeMap<String, LlmSettings> {
+        &self.llms
     }
 }
 
@@ -372,4 +431,33 @@ pub enum ConfigError {
         /// The rejected value.
         value: String,
     },
+}
+/// LlmSettings needs an engine id without depending on the kernel type's full API.
+impl LlmSettings {
+    fn engine_id(&self, name: &str) -> String {
+        format!(
+            "{}:{name}",
+            crate::kernel::routing::llm_engine_id(&self.provider)
+        )
+    }
+}
+
+/// Provider names become part of an engine id, so they cannot be empty.
+fn provider_name_or_default(name: &str) -> &str {
+    if name.trim().is_empty() { "chat" } else { name }
+}
+
+/// Applies provider-derived defaults without rewriting explicitly configured Lane ids.
+fn apply_llm_defaults(
+    mut routing: EngineRouting,
+    chat: Option<String>,
+    task: Option<String>,
+) -> EngineRouting {
+    if let Some(chat) = chat {
+        routing = EngineRouting::new(chat, routing.task().to_string());
+    }
+    if let Some(task) = task {
+        routing = EngineRouting::new(routing.chat().to_string(), task);
+    }
+    routing
 }

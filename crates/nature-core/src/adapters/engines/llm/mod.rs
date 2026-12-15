@@ -52,7 +52,7 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Engine adapter for OpenAI-compatible endpoints.
 pub struct ModelProviderEngine {
-    id: &'static str,
+    id: String,
     config: LlmEngineConfig,
     executor: Option<Arc<dyn ToolExecutor>>,
     client: reqwest::Client,
@@ -75,16 +75,17 @@ impl ModelProviderEngine {
     /// `executor` is `None` until the tool chain exists; a model that asks for a tool in that state
     /// is a protocol violation, not something to paper over (see [`LlmSession::prompt`]).
     pub fn new(
-        id: &'static str,
+        id: impl Into<String>,
         config: LlmEngineConfig,
         executor: Option<Arc<dyn ToolExecutor>>,
     ) -> Result<Self, AgentError> {
-        config.validate(id)?;
+        let id = id.into();
+        config.validate(&id)?;
         let client = reqwest::Client::builder()
             .timeout(config.request_timeout_value())
             .build()
             .map_err(|error| {
-                startup_failed(id, format!("cannot build the HTTP client: {error}"))
+                startup_failed(&id, format!("cannot build the HTTP client: {error}"))
             })?;
         Ok(Self {
             id,
@@ -102,8 +103,8 @@ impl ModelProviderEngine {
 
 #[async_trait]
 impl AgentEnginePort for ModelProviderEngine {
-    fn id(&self) -> &'static str {
-        self.id
+    fn id(&self) -> &str {
+        &self.id
     }
 
     async fn create_session(
@@ -119,7 +120,7 @@ impl AgentEnginePort for ModelProviderEngine {
             _ => self.config.clone(),
         };
         Ok(Box::new(LlmSession::new(
-            self.id,
+            &self.id,
             config,
             self.client.clone(),
             self.executor.clone(),
@@ -128,7 +129,7 @@ impl AgentEnginePort for ModelProviderEngine {
     }
 
     async fn health_check(&self) -> Result<(), AgentError> {
-        self.config.validate(self.id)?;
+        self.config.validate(&self.id)?;
         if let Some(variable) = self.config.api_key_variable()
             && std::env::var_os(variable).is_none()
         {
@@ -153,7 +154,7 @@ impl AgentEnginePort for ModelProviderEngine {
 
 /// One Session's conversation and budget.
 pub struct LlmSession {
-    engine_id: &'static str,
+    engine_id: String,
     session_id: String,
     config: LlmEngineConfig,
     client: reqwest::Client,
@@ -206,14 +207,14 @@ impl std::fmt::Debug for LlmSession {
 
 impl LlmSession {
     fn new(
-        engine_id: &'static str,
+        engine_id: &str,
         config: LlmEngineConfig,
         client: reqwest::Client,
         executor: Option<Arc<dyn ToolExecutor>>,
         effort: EffortTier,
     ) -> Self {
         Self {
-            engine_id,
+            engine_id: engine_id.to_string(),
             session_id: next_session_id(engine_id),
             config,
             client,
