@@ -29,6 +29,9 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
 目标：ACP Engine（外部 Agent 进程）与 ModelProviderEngine（直接调模型）通过同一组 Ports 可用。
 
+当前状态：Phase 1 实现与测试已交付，收口见 [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)。
+在收口报告记录的四条验收命令全部通过且真实 Engine / 供应商边界明确前，不得开始 Phase 2 实现。
+
 **入口前置（缺一不得开工）**
 
 - `docs/rfcs/` 提交 Phase 1 设计提案（中英双份）：Engine 选型与 Session 绑定语义、ACP 握手与进程回收、工具名归一化规则、`reasoning_effort` 能力协商。设计需细到「非作者可据此实现」。
@@ -62,6 +65,9 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 - 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。**已交付**。
 
 验收重点：子进程秒退、握手超时、stderr 捕获、工具名归一化、不支持 `set_effort` 的模型降级。
+已覆盖：ACP 秒退 / 握手超时 / stderr / 超时后子进程清理 / 环境隔离；工具名归一化与失败
+closed；SSE 跨 Chunk UTF-8；`length` / `content_filter`；工具循环与上限；LLM 取消传播、
+Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 2 — MCP 与 Scoped Token
 
