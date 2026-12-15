@@ -76,6 +76,9 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   工具、不签发 token、不替代权限处理。
 - 依赖边界：本项不引入 `rmcp`；`rmcp` 仍留给 MCP Server Adapter 交付项按 Phase 2
   清单引入。
+- 已交付：进程内 Scoped Token 生命周期，包含 CSPRNG 生成、Task/Lane 绑定、scopes、
+  TTL、显式与状态驱动撤销；`RevocationState` 仅定义持久化撤销查询边界，持久化实现、
+  MCP Server 与权限执行仍留在后续 Phase 2 交付项。
 - 引入 `rmcp`。
 - `adapters/mcp/`：Server 生命周期与工具发现。
 - Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 进入 `WaitingApproval`、

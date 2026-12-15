@@ -22,11 +22,11 @@ repository = "https://github.com/dubbogo/nature"
 # introduces the new phase's dependencies, together with the allowlist table in
 # tools/archcheck/src/lib.rs.
 [workspace.metadata.nature]
-phase = 1
+phase = 2
 
-# Phase 1 dependency scope (spec §16): the Phase 0 set plus what the engine adapters need.
-# rmcp / sqlx / axum / sha2 are introduced with their own phase. `reqwest` belongs to the
-# model-provider engine and is not pulled in by the ACP engine.
+# Phase 2 dependency scope (spec §16): the Phase 1 set plus the Scoped Token CSPRNG. rmcp is
+# reserved for the MCP server; sqlx / axum / sha2 are introduced with their own phases. `reqwest`
+# belongs to the model-provider engine and is not pulled in by the ACP engine.
 [workspace.dependencies]
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -52,6 +52,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # JSON is a first-class dependency now: the provider adapter serializes requests and parses stream
 # chunks, so it is no longer test-only (RFC 0012 §7).
 serde_json = "1"
+getrandom = "0.3"
 
 # Test dependencies
 tempfile = "3"

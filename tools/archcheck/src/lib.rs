@@ -219,6 +219,10 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "reqwest",
             // Phase 2 introduces the MCP server (spec §15.2).
             "rmcp",
+            // Phase 2 introduces CSPRNG Bearer Tokens (spec §6.2).
+            "getrandom",
+            // Phase 1 process signal remains for ACP child reclamation.
+            "rustix",
         ],
         dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
     },
