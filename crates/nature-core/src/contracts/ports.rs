@@ -353,20 +353,6 @@ pub struct SandboxTicket {
     pub id: String,
     /// Approval it authorizes.
     pub approval_id: ApprovalId,
-    /// Task the ticket is bound to.
-    pub task_id: TaskId,
-    /// Operation the ticket is bound to, when issued for a specific call.
-    pub operation_id: Option<OperationId>,
-    /// Agent session the ticket is bound to.
-    pub session_id: String,
-    /// Normalized tool name the ticket authorizes.
-    pub tool_name: String,
-    /// Canonical-arguments digest the ticket authorizes.
-    pub args_hash: String,
-    /// Working directory the ticket authorizes.
-    pub workdir: String,
-    /// Approved snapshot digest the ticket authorizes.
-    pub snapshot_hash: String,
     /// Epoch-millisecond expiry.
     pub expires_at_millis: u64,
 }
