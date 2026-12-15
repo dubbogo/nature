@@ -1095,6 +1095,40 @@ async fn run_until_idle_stops_scheduler_after_work_drains() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn run_until_idle_rejects_or_cancels_every_submit_after_stop() {
+    for iteration in 0..64 {
+        let gate = Arc::new(AtomicBool::new(true));
+        let runner = probe_runner(Arc::clone(&gate), false);
+        let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            lane.run_until_idle(CancellationToken::new()),
+        )
+        .await
+        .expect("run_until_idle exits promptly");
+
+        let submission = lane.submit(task_without_resources(
+            &format!("after-stop-{iteration}"),
+            TaskClass::Fast,
+        ));
+        if let Err(error) = submission {
+            assert!(
+                matches!(error, AgentError::EngineUnavailable { .. }),
+                "failed post-stop submission must be rejected by a closed channel"
+            );
+        } else {
+            let result = tokio::time::timeout(Duration::from_secs(1), submission.unwrap().result())
+                .await
+                .expect("accepted post-stop submission resolves promptly");
+            assert!(
+                matches!(result, Err(AgentError::Cancelled)),
+                "accepted post-stop submission must resolve Cancelled, got {result:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn task_lane_remains_usable_after_idle() {
     let gate = Arc::new(AtomicBool::new(true));
