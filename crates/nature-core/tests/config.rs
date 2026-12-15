@@ -304,6 +304,22 @@ fn a_named_task_provider_defaults_only_an_unconfigured_task_lane() {
 }
 
 #[test]
+fn an_empty_named_provider_falls_back_to_the_chat_name() {
+    let dir = TempDir::new().expect("create temporary directory");
+    let config = Config::new(dir.path()).with_named_llm(
+        "  ",
+        nature_core::bootstrap::LlmSettings {
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            model: "group/flash".to_string(),
+            api_key_env: None,
+            provider: "openai-compatible".to_string(),
+        },
+    );
+
+    assert_eq!(config.routing().chat(), "llm:openai-compatible:chat");
+}
+
+#[test]
 fn an_unknown_dialect_is_rejected_instead_of_guessed() {
     let error = llm_engine_from_values(
         Some("https://api.example/v1"),

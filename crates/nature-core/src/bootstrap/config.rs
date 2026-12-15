@@ -104,7 +104,7 @@ impl Config {
 
     /// Configures a named model-provider engine.
     pub fn with_named_llm(mut self, name: impl Into<String>, llm: LlmSettings) -> Self {
-        let name = name.into();
+        let name = provider_name_or_default(&name.into()).to_string();
         if name == "chat" {
             self.apply_llm_chat_default();
         }
@@ -440,6 +440,11 @@ impl LlmSettings {
             crate::kernel::routing::llm_engine_id(&self.provider)
         )
     }
+}
+
+/// Provider names become part of an engine id, so they cannot be empty.
+fn provider_name_or_default(name: &str) -> &str {
+    if name.trim().is_empty() { "chat" } else { name }
 }
 
 /// Applies provider-derived defaults without rewriting explicitly configured Lane ids.
