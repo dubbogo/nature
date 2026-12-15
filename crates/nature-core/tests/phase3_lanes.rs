@@ -315,7 +315,7 @@ async fn chat_same_session_refuses_second_prompt_without_queueing() {
     );
 
     let second = chat
-        .prompt(session, "second".into())
+        .prompt(session.clone(), "second".into())
         .await
         .expect("second prompt starts after first");
     engine.release.notify_one();
@@ -585,7 +585,7 @@ async fn chat_cancellation_cancels_the_engine_turn_once() {
     );
 
     let second = chat
-        .prompt(session, "second".into())
+        .prompt(session.clone(), "second".into())
         .await
         .expect("new prompt starts after cancellation");
     engine.prompt_started.notified().await;
@@ -593,6 +593,21 @@ async fn chat_cancellation_cancels_the_engine_turn_once() {
     assert_eq!(
         second.result().await.expect("new prompt succeeds"),
         "second"
+    );
+
+    let mut stale_cancel = chat
+        .prompt(session.clone(), "stale".into())
+        .await
+        .expect("stale prompt starts");
+    stale_cancel.cancel();
+    stale_cancel
+        .wait()
+        .await
+        .expect_err("stale cancellation observes the caller-side cancelled state");
+    assert_eq!(
+        engine.cancel_calls.load(Ordering::SeqCst),
+        1,
+        "caller cancellation must not call engine cancel after the turn has completed"
     );
 }
 

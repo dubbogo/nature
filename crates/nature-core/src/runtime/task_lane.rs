@@ -133,8 +133,23 @@ pub struct TaskLane {
     inner: Arc<TaskLaneInner>,
 }
 
+#[derive(Debug)]
 struct RunningTask {
     cancellation: CancellationToken,
+}
+
+struct RunningTaskGuard {
+    tasks: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
+    task_id: TaskId,
+}
+
+impl Drop for RunningTaskGuard {
+    fn drop(&mut self) {
+        self.tasks
+            .lock()
+            .expect("running task state is valid")
+            .remove(&self.task_id);
+    }
 }
 
 impl TaskLane {
@@ -452,7 +467,8 @@ async fn launch_ready(
         let spec = task.spec.clone();
         let cancellation = task.cancellation.clone();
         let completion = Arc::clone(&completion);
-        running_tasks
+        let running_tasks_for_task = Arc::clone(&running_tasks);
+        running_tasks_for_task
             .lock()
             .expect("running task state is valid")
             .insert(
@@ -461,8 +477,12 @@ async fn launch_ready(
                     cancellation: cancellation.clone(),
                 },
             );
-        let running_tasks_for_task = Arc::clone(&running_tasks);
+        let running_guard = RunningTaskGuard {
+            tasks: Arc::clone(&running_tasks_for_task),
+            task_id: spec.task_id.clone(),
+        };
         running.spawn(async move {
+            let _running_guard = running_guard;
             let result = runner.run(spec.clone(), cancellation).await;
             {
                 let mut scheduler = state.lock().await;
@@ -473,10 +493,6 @@ async fn launch_ready(
                 scheduler.task_ids.remove(&spec.task_id);
             }
             let _ = task.result.send(result);
-            running_tasks_for_task
-                .lock()
-                .expect("running task state is valid")
-                .remove(&spec.task_id);
             completion.notify_one();
             notify.notify_one();
         });

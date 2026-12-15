@@ -7,7 +7,8 @@
 ### Fixed
 
 - 架构门禁的 Phase 3～6 依赖清单补齐从 Phase 2 继承的 `getrandom`，并新增 Phase 3 语料。
-- Chat Prompt 取消现在会传播到 Engine，同一 Session 的 `cancel()` 只触发一次，且 Session 活动状态保持到 Turn 返回。
+- Chat Prompt 取消现在会传播到 Engine；Turn 已结束后调用方再取消不会调用 Engine `cancel()`，
+  且 Session 活动状态保持到 Turn 返回。
 - Task Lane 调度器在停止时会等待已运行任务完成，不会中止这些任务。
 - Engine Turn panic 时会同步释放 Session 活动标记，后续 Prompt 不再永久 `SessionBusy`。
 - 取消排队中的 Task 会唤醒调度器并立即返回 `Cancelled`，同时修正批量启动时的资源占用判定。
