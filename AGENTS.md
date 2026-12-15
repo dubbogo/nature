@@ -6,18 +6,18 @@
 
 ## 当前状态
 
-- **Phase 0～3 已交付；Phase 4 存储基座已合并（PR #41），Phase 4 尚未验收**：`crates/nature-core` 已有契约层（`contracts/`）、
+- **Phase 0～3 已交付；Phase 4 进行中且尚未验收**：`crates/nature-core` 已有契约层（`contracts/`）、
   Task 状态机（`domain/task_fsm.rs`）、EffortRouter（`kernel/effort_router.rs`）、引擎路由策略
   （`kernel/routing.rs`）、工具名归一化（`kernel/tool_name.rs`）、fail-closed 权限策略
   （`kernel/permission.rs`）、Engine 注册表与路由器（`adapters/engines/`）、ACP Engine
   （`adapters/engines/acp/`，含 `preset` 里的 Claude Code / Codex CLI）、ModelProviderEngine
-  （`adapters/engines/llm/`，OpenAI 兼容流式 + 工具循环）、配置加载
+  （`adapters/engines/llm/`，OpenAI 兼容流式 + 工具循环）、MCP 与 Scoped Token、配置加载
   （`bootstrap/config.rs`）、唯一装配点（`bootstrap/composition_root.rs`）与架构门禁二进制。
   注册表默认登记 `acp:claude-code` 与 `acp:codex`；配置模型供应商时按名称登记（例如
-  `llm:openai:chat` 或 `llm:openai-compatible:chat`）。没有审批流，因此任何工具调用都会被拒
-  （fail-closed）。Phase 3 已交付 Chat / Task 双 Lane（`runtime/chat_pool.rs`、
-  `runtime/chat_lane.rs`、`runtime/task_lane.rs`），Phase 3 收口报告是
-  `docs/PHASE3_REPORT.md`。
+  `llm:openai:chat` 或 `llm:openai-compatible:chat`）。Phase 3 已交付 Chat / Task 双 Lane
+  （`runtime/chat_pool.rs`、`runtime/chat_lane.rs`、`runtime/task_lane.rs`），Phase 3 收口报告是
+  `docs/PHASE3_REPORT.md`。Phase 4 已合入 SQLite 存储基座、锁与审批、Operations Ledger 和
+  启动恢复等部分实现，但不得据此声称 Phase 4 已通过整阶段验收。
 - 不要声称某个未落地的 Phase 1+ 模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段与交付物，§18 是 Phase 0 当时的执行任务与验收命令（规格本身贯穿 Phase 0～6，不随阶段作废）。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
 
@@ -54,17 +54,17 @@
 9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
 10. **取消传播**：从 Phase 1 起统一使用 `CancellationToken`，传播到所有长生命周期异步流程（ACP 子进程、ModelProvider 请求与流式响应、Tool Loop、Session 生命周期），并定义取消时的资源清理顺序。Phase 0 不要求实现该机制。
 
-## 阶段边界（当前 Phase 1）
+## 阶段边界（当前 Phase 4）
 
 阶段目标与交付物以规格 §16 为准，依赖允许清单以根 `Cargo.toml` 的
 `[workspace.metadata.nature] phase` 为准；本文件不另维护一份清单，避免两处打架。
 
-- 当前（Phase 1）**允许引入**：`tokio-util`、`agent-client-protocol`，以及 `reqwest`（仅 ModelProviderEngine 实际需要时）。
-- 当前**不得引入**：`rmcp`（Phase 2）、`sqlx`、`sha2`（Phase 4）、`axum`（Phase 6）。
-- 当前**不得实现**：MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate，以及 Chat Lane / Task Lane。
+- 当前（Phase 4）**允许引入**：`sqlx` 0.9（feature 要求见下文）与 `sha2`；此前阶段的依赖继续按累积清单使用。
+- 当前**不得引入**：`axum`（Phase 6），以及其他尚未到对应阶段且无实际用途的依赖。
+- 当前**不得实现**：Phase 5 的 Context、Memory、Session Rotation 与 Worktree 管理，以及 Phase 6 的 HTTP 入口。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
-- Phase 0 的禁止项（ACP Adapter、MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate；`agent-client-protocol`、`tokio-util`）随 Phase 1 开场解除，但解除不等于可以跳过 Phase 1 的验收，见规格 §16。
+- Phase 4 的持久化、安全恢复与验收矩阵未完成前，不得进入 Phase 5；解除早期禁止项不等于可以跳过任一阶段验收，见规格 §16。
 
 ## 架构门禁（固定门禁）
 
@@ -126,7 +126,7 @@ cargo run --locked --quiet -p nature-archcheck
 
 新增命令先确认在本地可复现，再写入本文件与 CI。
 
-CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `crates/` 下出现 `sqlx` 依赖时要求提交与 `SQLX_OFFLINE=true` 一致的 `.sqlx/`；当前阶段还没有 `sqlx`，走 not-applicable 分支。它是 CI 附加门禁，不属于本地验收命令。
+CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `crates/` 下出现 `sqlx` 依赖时要求提交与 `SQLX_OFFLINE=true` 一致的 `.sqlx/`；当前 Phase 4 已引入 `sqlx`，必须实际通过该检查，不能走 not-applicable 分支。它是 CI 附加门禁，不属于本地验收命令。
 
 ## 语言规则
 

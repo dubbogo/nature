@@ -5,10 +5,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -74,6 +73,7 @@ struct SchedulerState {
     active: HashMap<TaskClass, usize>,
     resources: HashMap<String, TaskId>,
     task_ids: HashSet<TaskId>,
+    pending_submissions: usize,
 }
 
 #[derive(Debug)]
@@ -85,16 +85,17 @@ enum SchedulerCommand {
 struct TaskLaneInner {
     commands: mpsc::UnboundedSender<SchedulerCommand>,
     notify: Arc<Notify>,
-    state: Arc<Mutex<SchedulerState>>,
+    state: Arc<std::sync::Mutex<SchedulerState>>,
     running: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
     completion: Arc<Notify>,
 }
 
 impl Drop for TaskLaneInner {
     fn drop(&mut self) {
-        // Only the final clone drops this shared sender, so exactly one Stop wakes the
-        // background scheduler when the public handle graph is gone.
+        // Only the final clone drops this shared sender, so exactly one Stop wakes
+        // the background scheduler when the public handle graph is gone.
         let _ = self.commands.send(SchedulerCommand::Stop);
+        self.notify.notify_one();
     }
 }
 
@@ -179,7 +180,7 @@ impl TaskLane {
 
         let (commands, command_rx) = mpsc::unbounded_channel();
         let notify = Arc::new(Notify::new());
-        let state = Arc::new(Mutex::new(SchedulerState::default()));
+        let state = Arc::new(std::sync::Mutex::new(SchedulerState::default()));
         let limits = HashMap::from([
             (TaskClass::Fast, fast),
             (TaskClass::Workspace, workspace),
@@ -216,11 +217,25 @@ impl TaskLane {
             cancellation: cancellation.clone(),
             result,
         };
+        {
+            let mut scheduler = self.inner.state.lock().expect("scheduler state is valid");
+            scheduler.pending_submissions = scheduler
+                .pending_submissions
+                .checked_add(1)
+                .expect("pending submission count is within usize");
+        }
         self.inner
             .commands
             .send(SchedulerCommand::Submit { task })
-            .map_err(|_| AgentError::EngineUnavailable {
-                reason: "task scheduler is stopped".to_string(),
+            .map_err(|_| {
+                let mut scheduler = self.inner.state.lock().expect("scheduler state is valid");
+                scheduler.pending_submissions = scheduler
+                    .pending_submissions
+                    .checked_sub(1)
+                    .expect("failed Submit owns one pending submission");
+                AgentError::EngineUnavailable {
+                    reason: "task scheduler is stopped".to_string(),
+                }
             })?;
         self.inner.notify.notify_one();
         Ok(TaskHandle {
@@ -232,78 +247,67 @@ impl TaskLane {
 
     /// Waits until all submitted work has completed, then stops the scheduler loop.
     ///
-    /// Running tasks are not aborted: cancellation must be propagated by the TaskRunner.
-    /// This keeps process cleanup cooperative and avoids silently killing a side effect
-    /// before it can report its result.
+    /// Running tasks are not aborted: cancellation must be propagated by the
+    /// TaskRunner. This keeps process cleanup cooperative and avoids silently
+    /// killing a side effect before it can report its result.
     pub async fn run_until_idle(&self, shutdown: CancellationToken) {
         loop {
-            {
-                let state = self.inner.state.lock().await;
+            let has_work = {
+                let scheduler = self.inner.state.lock().expect("scheduler state is valid");
+                let running = self
+                    .inner
+                    .running
+                    .lock()
+                    .expect("running task state is valid");
                 if shutdown.is_cancelled() {
-                    for task in &state.queued {
+                    for task in &scheduler.queued {
                         task.cancellation.cancel();
                     }
+                    for task in running.values() {
+                        task.cancellation.cancel();
+                    }
+                    self.inner.notify.notify_one();
                 }
-                let has_work = !state.queued.is_empty() || !state.resources.is_empty();
-                drop(state);
-                let running_count = self
-                    .inner
-                    .running
-                    .lock()
-                    .expect("running task state is valid")
-                    .len();
-                let has_work = has_work || running_count > 0;
-                if !has_work {
-                    let _ = self.inner.commands.send(SchedulerCommand::Stop);
-                    return;
-                }
+                scheduler.pending_submissions > 0
+                    || !scheduler.queued.is_empty()
+                    || !scheduler.resources.is_empty()
+                    || !running.is_empty()
+            };
+
+            if !has_work {
+                let _ = self.inner.commands.send(SchedulerCommand::Stop);
+                self.inner.notify.notify_one();
+                return;
             }
+
             tokio::select! {
                 _ = self.inner.completion.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-            }
-            if shutdown.is_cancelled() {
-                for task in self
-                    .inner
-                    .running
-                    .lock()
-                    .expect("running task state is valid")
-                    .values()
-                {
-                    task.cancellation.cancel();
-                }
-                self.inner.notify.notify_one();
+                _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
             }
         }
     }
 }
-
 async fn run_scheduler(
     runner: Arc<dyn TaskRunner>,
     limits: HashMap<TaskClass, usize>,
     mut command_rx: mpsc::UnboundedReceiver<SchedulerCommand>,
     notify: Arc<Notify>,
-    state: Arc<Mutex<SchedulerState>>,
+    state: Arc<std::sync::Mutex<SchedulerState>>,
     running_tasks: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
     completion: Arc<Notify>,
 ) {
     let mut running: JoinSet<()> = JoinSet::new();
-    let running_tasks = running_tasks;
     let mut stopping = false;
     let mut command_open = true;
 
     loop {
         while let Ok(command) = command_rx.try_recv() {
-            if stopping {
-                if let SchedulerCommand::Submit { task } = command {
-                    let _ = task.result.send(Err(AgentError::Cancelled));
-                }
-            } else if handle_command(&state, command, &limits).await {
+            if handle_command(&state, command, stopping) {
                 stopping = true;
             }
         }
 
-        drain_cancelled(&state).await;
+        drain_cancelled(&state);
 
         if !stopping {
             launch_ready(
@@ -318,46 +322,45 @@ async fn run_scheduler(
             .await;
         }
 
+        if stopping {
+            if running.is_empty() {
+                let mut scheduler = state.lock().expect("scheduler state is valid");
+                while let Some(task) = scheduler.queued.pop_front() {
+                    scheduler.task_ids.remove(&task.spec.task_id);
+                    let _ = task.result.send(Err(AgentError::Cancelled));
+                }
+                drop(scheduler);
+                completion.notify_waiters();
+                return;
+            }
+
+            tokio::select! {
+                _ = running.join_next() => {}
+                command = command_rx.recv(), if command_open => {
+                    match command {
+                        Some(command) => {
+                            let _ = handle_command(&state, command, true);
+                        }
+                        None => {
+                            command_open = false;
+                        }
+                    }
+                }
+                _ = notify.notified() => {}
+            }
+            continue;
+        }
+
         if let Some(_completed) = running.try_join_next() {
             notify.notify_one();
             continue;
         }
 
-        {
-            let scheduler = state.lock().await;
-            if command_rx.is_empty() && scheduler.queued.is_empty() && running.is_empty() {
-                return;
-            }
-        }
-
         tokio::select! {
-            _ = async {
-                while !running.is_empty() {
-                    let _ = running.join_next().await;
-                }
-                let queued_len = state.lock().await.queued.len();
-                if queued_len > 0 {
-                    loop {
-                        let mut scheduler = state.lock().await;
-                        let Some(task) = scheduler.queued.pop_front() else {
-                            break;
-                        };
-                        scheduler.task_ids.remove(&task.spec.task_id);
-                        drop(scheduler);
-                        let _ = task.result.send(Err(AgentError::Cancelled));
-                    }
-                }
-            }, if stopping => {}
-            // A closed receiver is always ready, so without this guard the select
-            // arm busy-spins instead of yielding to running-task completion.
             command = command_rx.recv(), if command_open => {
                 match command {
                     Some(command) => {
-                        if stopping {
-                            if let SchedulerCommand::Submit { task } = command {
-                                let _ = task.result.send(Err(AgentError::Cancelled));
-                            }
-                        } else if handle_command(&state, command, &limits).await {
+                        if handle_command(&state, command, stopping) {
                             stopping = true;
                         }
                     }
@@ -373,8 +376,8 @@ async fn run_scheduler(
     }
 }
 
-async fn drain_cancelled(state: &Arc<Mutex<SchedulerState>>) {
-    let mut scheduler = state.lock().await;
+fn drain_cancelled(state: &Arc<std::sync::Mutex<SchedulerState>>) {
+    let mut scheduler = state.lock().expect("scheduler state is valid");
     let mut indexes = Vec::new();
     for (index, task) in scheduler.queued.iter().enumerate() {
         if task.cancellation.is_cancelled() {
@@ -389,15 +392,21 @@ async fn drain_cancelled(state: &Arc<Mutex<SchedulerState>>) {
     }
 }
 
-async fn handle_command(
-    state: &Arc<Mutex<SchedulerState>>,
+fn handle_command(
+    state: &Arc<std::sync::Mutex<SchedulerState>>,
     command: SchedulerCommand,
-    limits: &HashMap<TaskClass, usize>,
+    stopping: bool,
 ) -> bool {
-    let mut scheduler = state.lock().await;
+    let mut scheduler = state.lock().expect("scheduler state is valid");
     match command {
         SchedulerCommand::Submit { task } => {
-            if scheduler.task_ids.contains(&task.spec.task_id) {
+            scheduler.pending_submissions = scheduler
+                .pending_submissions
+                .checked_sub(1)
+                .expect("every received Submit owns one pending submission");
+            if stopping {
+                let _ = task.result.send(Err(AgentError::Cancelled));
+            } else if scheduler.task_ids.contains(&task.spec.task_id) {
                 let _ = task.result.send(Err(AgentError::EngineUnavailable {
                     reason: format!("task {} is already queued or running", task.spec.task_id),
                 }));
@@ -408,22 +417,22 @@ async fn handle_command(
         }
         SchedulerCommand::Stop => return true,
     }
-    let _ = limits;
     false
 }
 
 async fn launch_ready(
     runner: Arc<dyn TaskRunner>,
-    state: &Arc<Mutex<SchedulerState>>,
+    state: &Arc<std::sync::Mutex<SchedulerState>>,
     notify: &Arc<Notify>,
     running: &mut JoinSet<()>,
     limits: &HashMap<TaskClass, usize>,
     running_tasks: Arc<std::sync::Mutex<HashMap<TaskId, RunningTask>>>,
     completion: Arc<Notify>,
 ) {
-    let mut scheduler = state.lock().await;
+    let mut scheduler = state.lock().expect("scheduler state is valid");
     let mut selected = Vec::new();
-    let mut claimed_resources: HashSet<String> = HashSet::new();
+    let mut claimed_resources = HashSet::new();
+    let mut selected_classes = HashMap::new();
 
     for (index, task) in scheduler.queued.iter().enumerate() {
         if task.cancellation.is_cancelled() {
@@ -431,13 +440,15 @@ async fn launch_ready(
             continue;
         }
 
-        let active = scheduler.active.get(&task.spec.class).copied().unwrap_or(0);
+        let active = scheduler.active.get(&task.spec.class).copied().unwrap_or(0)
+            + selected_classes.get(&task.spec.class).copied().unwrap_or(0);
         let limit = limits.get(&task.spec.class).copied().unwrap_or_default();
         let conflict = task.spec.resource_keys.iter().any(|resource| {
             scheduler.resources.contains_key(resource) || claimed_resources.contains(resource)
         });
         if active < limit && !conflict {
             selected.push(index);
+            *selected_classes.entry(task.spec.class).or_insert(0) += 1;
             for resource in &task.spec.resource_keys {
                 claimed_resources.insert(resource.clone());
             }
@@ -451,19 +462,20 @@ async fn launch_ready(
         if task.cancellation.is_cancelled() {
             let _ = task.result.send(Err(AgentError::Cancelled));
             scheduler.task_ids.remove(&task.spec.task_id);
+            notify.notify_one();
             continue;
         }
 
+        *scheduler.active.entry(task.spec.class).or_insert(0) += 1;
         for resource in &task.spec.resource_keys {
             scheduler
                 .resources
                 .insert(resource.clone(), task.spec.task_id.clone());
         }
-        *scheduler.active.entry(task.spec.class).or_insert(0) += 1;
 
-        let runner = Arc::clone(&runner);
         let notify = Arc::clone(notify);
         let state = Arc::clone(state);
+        let runner_for_task = Arc::clone(&runner);
         let spec = task.spec.clone();
         let cancellation = task.cancellation.clone();
         let completion = Arc::clone(&completion);
@@ -483,13 +495,27 @@ async fn launch_ready(
         };
         running.spawn(async move {
             let _running_guard = running_guard;
-            let result = runner.run(spec.clone(), cancellation).await;
+            let turn_spec = spec.clone();
+            let turn =
+                tokio::spawn(async move { runner_for_task.run(turn_spec, cancellation).await });
+            let result = match turn.await {
+                Ok(result) => result,
+                Err(join_error) if join_error.is_panic() => Err(AgentError::EngineUnavailable {
+                    reason: "task runner panicked".to_string(),
+                }),
+                Err(_) => Err(AgentError::EngineUnavailable {
+                    reason: "task runner stopped without a result".to_string(),
+                }),
+            };
             {
-                let mut scheduler = state.lock().await;
+                let mut scheduler = state.lock().expect("scheduler state is valid");
                 for resource in &spec.resource_keys {
                     scheduler.resources.remove(resource);
                 }
-                *scheduler.active.entry(spec.class).or_insert(0) -= 1;
+                let active = scheduler.active.entry(spec.class).or_insert(0);
+                *active = active
+                    .checked_sub(1)
+                    .expect("every launched task owns one active count");
                 scheduler.task_ids.remove(&spec.task_id);
             }
             let _ = task.result.send(result);

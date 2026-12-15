@@ -14,6 +14,10 @@
 - 取消排队中的 Task 会唤醒调度器并立即返回 `Cancelled`，同时修正批量启动时的资源占用判定。
 - `TaskLane` 克隆 drop 不再停止调度器，只有最后一个克隆停止后台循环。
 - `run_until_idle` 改为协作语义：不中止运行中任务，等待其正常交付结果；shutdown 会协作传播取消并清理未启动任务。
+- Task Lane 普通空闲不再退出；`run_until_idle` 会等待已接受但尚未被调度器接收的提交，不会在排空前停止。
+- 批量启动同时计入同批类别与资源占用；任务在启动前取消时不会遗留并发名额，被跳过的可运行任务会重新调度。
+- Task Runner panic 会返回 `EngineUnavailable`，并释放类别名额、资源键与 Task ID；相同 Task 可在观察结果后重新提交。
+- `ChatPrompt::wait` 在调用方取消与 Engine 结果同时就绪时优先返回 `Cancelled`；`result()` 的 Engine 结果语义不变。
 
 ### Added
 

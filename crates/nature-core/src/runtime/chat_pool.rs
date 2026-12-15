@@ -40,12 +40,13 @@ impl ChatPrompt {
     /// Waits for completion or caller cancellation.
     pub async fn wait(&mut self) -> Result<String, AgentError> {
         tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(AgentError::Cancelled),
             result = &mut self.result => {
                 result.map_err(|_| AgentError::EngineUnavailable {
                     reason: "chat prompt task stopped without a result".to_string(),
                 })?
             }
-            _ = self.cancellation.cancelled() => Err(AgentError::Cancelled),
         }
     }
 }

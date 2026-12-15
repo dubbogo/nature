@@ -238,6 +238,7 @@ struct CountingRunner {
     concurrent: Arc<AtomicUsize>,
     started: Arc<Mutex<Vec<TaskId>>>,
     gate: Arc<AtomicBool>,
+    panic_task_id: Option<TaskId>,
 }
 
 #[async_trait]
@@ -247,6 +248,9 @@ impl TaskRunner for CountingRunner {
             .lock()
             .expect("runner state is not poisoned")
             .push(spec.task_id.clone());
+        if self.panic_task_id.as_ref() == Some(&spec.task_id) {
+            panic!("task runner failed");
+        }
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -256,6 +260,46 @@ impl TaskRunner for CountingRunner {
         tokio::time::sleep(Duration::from_millis(1)).await;
         self.concurrent.fetch_sub(1, Ordering::SeqCst);
         Ok(spec.input)
+    }
+}
+
+#[derive(Clone)]
+struct ProbeRunner {
+    concurrent: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+    gate: Arc<AtomicBool>,
+    panic_once: bool,
+    panicked: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl TaskRunner for ProbeRunner {
+    async fn run(&self, spec: TaskSpec, _cancel: CancellationToken) -> Result<String, AgentError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let concurrent = self.concurrent.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(concurrent, Ordering::SeqCst);
+        if self.panic_once && !self.panicked.swap(true, Ordering::SeqCst) {
+            self.concurrent.fetch_sub(1, Ordering::SeqCst);
+            panic!("task runner failed");
+        }
+        while !self.gate.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        self.concurrent.fetch_sub(1, Ordering::SeqCst);
+        Ok(spec.input)
+    }
+}
+
+fn probe_runner(gate: Arc<AtomicBool>, panic_once: bool) -> ProbeRunner {
+    ProbeRunner {
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        peak: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(AtomicUsize::new(0)),
+        gate,
+        panic_once,
+        panicked: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -432,6 +476,7 @@ async fn task_lane_uses_class_limits_and_conflict_skipping() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let first = lane
@@ -480,6 +525,7 @@ async fn task_lane_dispatch_reaches_task_runner() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let task_lane = TaskLane::new(Arc::new(runner.clone()));
     let chat = ChatLane::new(
@@ -656,6 +702,7 @@ async fn task_lane_cancellation_removes_task_from_scheduler() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let first = lane
@@ -683,6 +730,7 @@ async fn task_lane_conflict_does_not_starve_later_work() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let blocking = lane
@@ -733,6 +781,7 @@ async fn task_lane_cancelled_queued_task_wakes_scheduler() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let holder = lane
@@ -763,6 +812,7 @@ async fn task_lane_clone_drop_does_not_stop_scheduler() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     drop(lane.clone());
@@ -788,6 +838,7 @@ async fn task_lane_run_until_idle_waits_for_running_task() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let handle = lane
@@ -823,12 +874,18 @@ async fn task_lane_shutdown_propagates_cooperatively() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     shutdown.cancel();
 
-    assert!(matches!(handle.result().await, Err(AgentError::Cancelled)));
+    let handle_result = tokio::time::timeout(Duration::from_secs(1), handle.result())
+        .await
+        .expect("cancelled running task resolves promptly");
+    assert!(matches!(handle_result, Err(AgentError::Cancelled)));
     assert!(
         finished.load(Ordering::SeqCst),
         "runner reaches its final statement before run_until_idle returns"
     );
-    waiter.await.expect("run_until_idle waits for runner");
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("run_until_idle exits promptly")
+        .expect("run_until_idle waits for runner");
 }
 
 #[tokio::test]
@@ -837,6 +894,7 @@ async fn run_until_idle_waits_for_running_task_without_resources() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::new(Arc::new(runner.clone()));
     let handle = lane
@@ -937,6 +995,7 @@ async fn stopping_does_not_launch_ready_queued_task() {
         concurrent: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(Mutex::new(Vec::new())),
         gate: Arc::new(AtomicBool::new(false)),
+        panic_task_id: None,
     };
     let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
     let ready = lane
@@ -959,6 +1018,235 @@ async fn stopping_does_not_launch_ready_queued_task() {
             .expect("runner state is not poisoned")
             .contains(&TaskId::new("ready-when-stopped")),
         "ready queued task runner must not run after Stop"
+    );
+}
+
+#[tokio::test]
+async fn task_runner_panic_releases_resources_and_returns_error() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let runner = probe_runner(Arc::clone(&gate), true);
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 1, 1, 1).expect("valid limits");
+    let panicking = lane
+        .submit(task("panicking", TaskClass::Fast, "resource"))
+        .expect("panicking task queues");
+
+    tokio::time::timeout(Duration::from_secs(1), panicking.result())
+        .await
+        .expect("panic cleanup completes promptly")
+        .expect_err("task runner panic is reported as an error");
+
+    let follower = lane
+        .submit(task("panicking", TaskClass::Fast, "resource"))
+        .expect("follower queues after panic cleanup");
+    runner.gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), follower.result())
+            .await
+            .expect("follower cleanup completes promptly")
+            .expect("follower can acquire resources"),
+        "panicking"
+    );
+
+    let waiter = tokio::spawn(async move {
+        lane.run_until_idle(CancellationToken::new()).await;
+    });
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("scheduler exits promptly after panic recovery")
+        .expect("scheduler exits without a panic");
+    assert_eq!(
+        runner.started.load(Ordering::SeqCst),
+        2,
+        "panic must not consume scheduler capacity"
+    );
+}
+
+#[tokio::test]
+async fn run_until_idle_stops_scheduler_after_work_drains() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let runner = probe_runner(Arc::clone(&gate), false);
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 4, 1, 1).expect("valid limits");
+    let handle = lane
+        .submit(task("drain", TaskClass::Fast, "resource"))
+        .expect("work is accepted before draining");
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        lane.run_until_idle(CancellationToken::new()),
+    )
+    .await
+    .expect("run_until_idle exits promptly");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), handle.result())
+            .await
+            .expect("accepted work resolves promptly")
+            .expect("accepted work succeeds"),
+        "drain"
+    );
+
+    let result = lane.submit(task("after-stop", TaskClass::Fast, "resource"));
+    assert!(
+        result.is_err()
+            || matches!(
+                tokio::time::timeout(Duration::from_secs(1), result.unwrap().result()).await,
+                Ok(Err(AgentError::Cancelled))
+            ),
+        "scheduler stopped by run_until_idle must reject or cancel later submission"
+    );
+}
+
+#[tokio::test]
+async fn task_lane_remains_usable_after_idle() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let runner = probe_runner(Arc::clone(&gate), false);
+    let lane = TaskLane::new(Arc::new(runner));
+
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+
+    let first = lane
+        .submit(task("after-idle-1", TaskClass::Fast, "resource"))
+        .expect("lane must remain alive through ordinary idle");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), first.result())
+            .await
+            .expect("first post-idle task completes")
+            .expect("first post-idle task succeeds"),
+        "after-idle-1"
+    );
+
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+
+    let second = lane
+        .submit(task("after-idle-2", TaskClass::Fast, "resource"))
+        .expect("lane must accept later work after idle");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), second.result())
+            .await
+            .expect("second post-idle task completes")
+            .expect("second post-idle task succeeds"),
+        "after-idle-2"
+    );
+}
+
+#[tokio::test]
+async fn run_until_idle_observes_submission_before_scheduler_poll() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let runner = probe_runner(Arc::clone(&gate), false);
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 4, 1, 1).expect("valid limits");
+    let first = lane
+        .submit(task("submit-1", TaskClass::Fast, "resource-1"))
+        .expect("first submission is accepted");
+    let second = lane
+        .submit(task("submit-2", TaskClass::Fast, "resource-2"))
+        .expect("second submission is accepted");
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        lane.run_until_idle(CancellationToken::new()),
+    )
+    .await
+    .expect("run_until_idle completes promptly");
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), first.result())
+            .await
+            .expect("first accepted task resolves")
+            .expect("first accepted task succeeds"),
+        "submit-1"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), second.result())
+            .await
+            .expect("second accepted task resolves")
+            .expect("second accepted task succeeds"),
+        "submit-2"
+    );
+    assert_eq!(
+        runner.started.load(Ordering::SeqCst),
+        2,
+        "run_until_idle must execute both accepted submissions"
+    );
+}
+
+#[tokio::test]
+async fn task_lane_enforces_class_limit_within_one_launch_batch() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let runner = probe_runner(Arc::clone(&gate), false);
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 4, 1, 1).expect("valid limits");
+    let first = lane
+        .submit(task("heavy-1", TaskClass::Heavy, "resource-1"))
+        .expect("first heavy task queues");
+    let second = lane
+        .submit(task("heavy-2", TaskClass::Heavy, "resource-2"))
+        .expect("second nonconflicting heavy task queues");
+
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        runner.peak.load(Ordering::SeqCst),
+        1,
+        "one launch batch must respect the class limit"
+    );
+
+    gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), first.result())
+            .await
+            .expect("first heavy task completes")
+            .expect("first heavy task succeeds"),
+        "heavy-1"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), second.result())
+            .await
+            .expect("second heavy task completes")
+            .expect("second heavy task succeeds"),
+        "heavy-2"
+    );
+}
+
+#[tokio::test]
+async fn task_lane_enforces_resource_conflict_within_one_launch_batch() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let runner = probe_runner(Arc::clone(&gate), false);
+    let lane = TaskLane::with_limits(Arc::new(runner.clone()), 4, 1, 1).expect("valid limits");
+    let first = lane
+        .submit(task("fast-1", TaskClass::Fast, "shared"))
+        .expect("first fast task queues");
+    let second = lane
+        .submit(task("fast-2", TaskClass::Fast, "shared"))
+        .expect("second conflicting fast task queues");
+
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        runner.peak.load(Ordering::SeqCst),
+        1,
+        "one launch batch must respect resource occupancy"
+    );
+
+    gate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), first.result())
+            .await
+            .expect("first fast task completes")
+            .expect("first fast task succeeds"),
+        "fast-1"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), second.result())
+            .await
+            .expect("second fast task completes")
+            .expect("second fast task succeeds"),
+        "fast-2"
     );
 }
 
