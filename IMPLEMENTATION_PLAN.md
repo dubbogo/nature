@@ -74,13 +74,14 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 已交付：`InternalToolSpec` 注册表（名称、描述、Lane 范围、权限级别、副作用、所需
   scopes），包含归一化名称校验、重复注册拒绝与确定性列表；仅作为元数据事实源，不执行
   工具、不签发 token、不替代权限处理。
-- 依赖边界：本项不引入 `rmcp`；`rmcp` 仍留给 MCP Server Adapter 交付项按 Phase 2
-  清单引入。
 - 已交付：进程内 Scoped Token 生命周期，包含 CSPRNG 生成、Task/Lane 绑定、scopes、
   TTL、显式与状态驱动撤销；`RevocationState` 仅定义持久化撤销查询边界，持久化实现、
-  MCP Server 与权限执行仍留在后续 Phase 2 交付项。
-- 引入 `rmcp`。
-- `adapters/mcp/`：Server 生命周期与工具发现。
+  权限执行由 MCP Server Adapter 强制，持久化撤销查询仍留在 Phase 4。
+- 已交付：MCP Server Adapter，使用官方 `rmcp` SDK 处理协议与传输，不做自研
+  JSON-RPC；仅允许 IPv4 loopback 监听（默认 `127.0.0.1`，支持随机或显式端口）；
+  以 Scoped Token 元数据认证，暴露阶段按 Lane / scope / 权限过滤，执行阶段重复校验
+  Token、工具注册、Lane、scope 与 Permission Handler。Phase 2 交付只覆盖进程内
+  Token 状态，持久化撤销查询仍由 Phase 4 存储 Adapter 实现。
 - Scoped Token：绑定 `task_id` / `session_id` + TTL；Task 进入 `WaitingApproval`、
   `NeedsHumanCheck` 或终态时立即撤销（规格 §8.3、§6.2）。
 - 权限强制点在**暴露**与**执行**两个阶段各有一道，且都以归一化工具名为准。

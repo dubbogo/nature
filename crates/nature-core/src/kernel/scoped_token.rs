@@ -271,6 +271,11 @@ impl ScopedTokenManager {
         self.revoked.insert(token.clone(), ());
     }
 
+    /// Returns a token's issued binding without validating expiry or revocation.
+    pub fn binding(&self, token: &ScopedTokenValue) -> Option<&ScopedToken> {
+        self.tokens.get(token)
+    }
+
     /// Revokes all in-process tokens for a Task.
     pub fn revoke_task(&mut self, task_id: &TaskId) {
         let tokens = self
