@@ -163,6 +163,11 @@ fn git_output(root: &Path, arguments: &[&str]) -> Result<String, StorageError> {
         .arg("-c")
         .arg("commit.gpgsign=false")
         .args(arguments)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", empty_git_config()?)
         .output()
         .map_err(unavailable)?;
     if output.status.success() {
@@ -181,6 +186,12 @@ fn git_output(root: &Path, arguments: &[&str]) -> Result<String, StorageError> {
 fn empty_hooks_dir() -> Result<PathBuf, StorageError> {
     let path = std::env::temp_dir().join(format!("nature-git-hooks-{}", std::process::id()));
     std::fs::create_dir_all(&path).map_err(unavailable)?;
+    Ok(path)
+}
+
+fn empty_git_config() -> Result<PathBuf, StorageError> {
+    let path = std::env::temp_dir().join(format!("nature-git-config-{}", std::process::id()));
+    std::fs::write(&path, []).map_err(unavailable)?;
     Ok(path)
 }
 
