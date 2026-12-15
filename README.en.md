@@ -8,11 +8,12 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phase 0 is delivered and Phase 1 is in progress**: the workspace skeleton, core contracts, the Task
-state machine, EffortRouter and the architecture checker are in place. Phase 1 has delivered the engine
-registry, the router, the single composition root, the ACP engine and the model-provider engine. The
-registry holds `acp:claude-code` and `acp:codex`, plus `llm:openai` / `llm:openai-compatible` when a
-provider is configured. Phase 1 has no approval flow, so every tool call is denied (fail-closed).
+**Phase 0 and Phase 1 are delivered; Phase 2 has not started**: the workspace skeleton, core contracts,
+the Task state machine, EffortRouter, architecture checker, dual engines and unified cancellation are
+in place. See [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md) for the Phase 1 close-out. The registry
+holds `acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
+`llm:openai:chat` or `llm:openai-compatible:chat`. Phase 1 has no approval flow, so every tool call is
+denied (fail-closed).
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -68,7 +69,8 @@ Phases must be implemented in order: the next phase starts only after the previo
 
 ## Acceptance commands
 
-Run from the repository root (all of these pass in Phase 0):
+Run from the repository root (CI and the local WSL environment passed them at Phase 1 close-out; see
+the report):
 
 ```
 cargo fmt --all -- --check
@@ -81,6 +83,7 @@ cargo run --locked --quiet -p nature-archcheck
 
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md): the specification. The authoritative definitions of the state machine, locking, approval, ledger and recovery live here.
 - [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md): Phase 0 delivery report — what shipped, the interfaces, the state machine, the verification results and what is not implemented yet.
+- [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md): Phase 1 delivery report — dual engines, cancellation propagation, the acceptance matrix, and real-engine/provider boundaries.
 - [docs/MATE_REUSE.md](docs/MATE_REUSE.md): per-file verdicts for the implementations borrowed from `reference/mate/` (portable / needs rework / reference only / not applicable) and where each one lands.
 - [docs/MIGRATION.md](docs/MIGRATION.md): snapshot source, commit, exclusions and license handling.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.

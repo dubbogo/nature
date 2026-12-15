@@ -8,10 +8,11 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0 已交付，Phase 1 进行中**：骨架、核心契约、Task 状态机、EffortRouter 与架构门禁
-（`tools/archcheck`）已落地；Phase 1 的 Engine 注册表、路由器、唯一装配点、ACP Engine 与 ModelProviderEngine 已落地；
-注册表默认登记 `acp:claude-code` 与 `acp:codex`，配置了模型供应商时再登记 `llm:openai` /
-`llm:openai-compatible`。Phase 1 没有审批流，工具调用一律 fail-closed 拒绝。
+**Phase 0 与 Phase 1 已交付，Phase 2 待开工**：骨架、核心契约、Task 状态机、EffortRouter、
+架构门禁、双引擎与统一取消机制已落地；Phase 1 收口报告见
+[docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)。注册表默认登记 `acp:claude-code` 与
+`acp:codex`；配置模型供应商时按名称登记（例如 `llm:openai:chat` 或
+`llm:openai-compatible:chat`）。Phase 1 没有审批流，工具调用一律 fail-closed 拒绝。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -67,7 +68,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 
 ## 验收命令
 
-在根目录执行（Phase 0 已全部通过）：
+在根目录执行（Phase 1 收口时 CI 与 WSL 本地均通过；见收口报告）：
 
 ```
 cargo fmt --all -- --check
@@ -80,6 +81,7 @@ cargo run --locked --quiet -p nature-archcheck
 
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：规格。状态机、锁、审批、账本、恢复的权威定义都在这里。
 - [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)：Phase 0 交付报告——已交付内容、接口、状态机、验收结果与尚未实现项。
+- [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)：Phase 1 交付报告——双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
 - [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（可搬 / 需改造 / 仅参考 / 不适用）与落点。
 - [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。

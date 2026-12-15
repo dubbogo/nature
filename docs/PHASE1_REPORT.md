@@ -2,8 +2,13 @@
 
 ## 状态
 
-Phase 1 实现与测试交付完成。固定验收命令以收口分支实际运行为准；本报告不把 mock / shell
-夹具的通过表述为真实 Engine 或真实模型供应商验证。
+Phase 1 实现与测试交付完成。本报告不把 mock / shell 夹具的通过表述为真实 Engine 或真实模型
+供应商验证。
+
+- 验证 commit：`5225e1b0e4f8e1970164e5c581f80f74cd83b2a2`（main）
+- 收口 PR：[#26](https://github.com/dubbogo/nature/pull/26)
+- CI run：[49433257917](https://github.com/dubbogo/nature/actions/runs/49433257917)（四项 required job 全部 SUCCESS）
+- 本地验证环境：WSL，`rustc 1.95.0`
 
 ## 交付物
 
@@ -34,17 +39,16 @@ Phase 1 实现与测试交付完成。固定验收命令以收口分支实际运
 
 ## 验收命令
 
-以下结果以收口 PR 的 CI 与本地实际输出为准：
-
-- `cargo fmt --all -- --check`
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`
-- `cargo test --locked --workspace`
-- `cargo run --locked --quiet -p nature-archcheck`
+- `cargo fmt --all -- --check`：PASS（CI）
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`：PASS（CI）
+- `cargo test --locked --workspace`：PASS（CI；WSL 本地同套件通过）
+- `cargo run --locked --quiet -p nature-archcheck`：PASS（CI；WSL 本地通过）
 
 已知本机差异：Windows 本机 `llm_effort` 曾出现 FakeProvider loopback 5 秒超时，CI 同套件
 通过。该差异按环境问题记录，不作为阶段验收通过证据；最终以 CI 与至少一个干净本地环境为准。
 
 ## Phase 2 入口结论
 
-在上述四条验收命令全部通过，且团队接受真实 Engine / 供应商 `NOT_RUN` 边界后，Phase 1 可
-关闭并进入 Phase 2 设计与实现。Phase 2 仍不得引入本报告未批准的依赖或提前实现后续阶段模块。
+上述四条验收命令全部通过。真实 Engine / 供应商边界保持 `NOT_RUN`，属于当前发布声明的
+已知限制，不阻塞 Phase 2 的设计与实现；后续补充真实端到端验证时，应更新本报告并记录
+新的验证 commit 与环境。Phase 2 仍不得引入本报告未批准的依赖或提前实现后续阶段模块。

@@ -53,10 +53,10 @@ properties.
 
 ## New concepts
 
-**Engine id**: a stable identifier of the form `<kind>:<name>` with `kind ∈ {acp, llm}`. Phase 1 ships
-three built-ins: `acp:claude-code`, `acp:codex`, `llm:openai`. The id is provided by the implementation
-at compile time (`AgentEnginePort::id()` returns `&'static str`); configuration may only reference ids
-that are actually registered.
+**Engine id**: ACP ids use `<kind>:<name>`, while LLM ids use `<kind>:<dialect>:<name>`. Phase 1 ships
+`acp:claude-code` and `acp:codex`; configured model providers register under their names (for example,
+`llm:openai:chat` and `llm:openai-compatible:task`). The implementation provides the id
+(`AgentEnginePort::id()` returns `&str`), and configuration may only reference registered ids.
 
 **Binding**: the result of creating one Session, including the engine id actually used. A binding never
 changes, and a Session exposes no method that could move it to another engine.
@@ -70,7 +70,7 @@ Target configuration shape (TOML lands with the config-file phase, see "Unresolv
 
 ```toml
 [engine.routing]
-chat = "llm:openai"
+chat = "llm:openai:chat"
 task = "acp:claude-code"
 
 [engine.fallback]

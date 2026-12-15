@@ -146,9 +146,9 @@ task = "acp"
 - 已创建的 Session 不允许静默切换 Engine。
 - Engine 不可用时，是否允许 fallback 必须由显式配置决定。
 - fallback 必须产生可观察事件和日志。
-- 未显式配置 Chat Lane 引擎时，默认引擎取所配置供应商方言对应的 id（`llm:openai` 或
-  `llm:openai-compatible`）。显式配置的 id 不会被改写：错的显式配置必须可见地失败，而不是被
-  自动纠正。
+- 未显式配置 Chat Lane 引擎时，默认引擎取所配置供应商方言与名称生成的 id（例如
+  `llm:openai:chat` 或 `llm:openai-compatible:chat`）。显式配置的 id 不会被改写：错的显式配置
+  必须可见地失败，而不是被自动纠正。
 
 ### 2.3 EffortRouter
 

@@ -1,12 +1,12 @@
 # 贡献指南
 
-感谢你关注 nature。本项目当前 **Phase 0 已交付、Phase 1 进行中**。本指南说明如何参与贡献，以及贡献必须遵守的边界。
+感谢你关注 nature。本项目当前 **Phase 0 与 Phase 1 已交付、Phase 2 待开工**。本指南说明如何参与贡献，以及贡献必须遵守的边界。
 
 ## 贡献前必读
 
 - **先读规格**：[docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。它是唯一需求事实源：状态机、资源锁、审批、副作用账本与恢复语义的权威定义都在这里，任何涉及这些边界的改动都必须与规格一致。
 - **阶段门禁**：Phase 0～6 必须按顺序实施，前一阶段验收通过才能进入下一阶段（规格 §16）。不要提交属于后续阶段的实现。
-- **当前阶段范围**：Phase 1 交付双引擎（ACP / ModelProvider）与统一取消机制；MCP Server、SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate、Chat/Task Lane 仍属于后续阶段。当前进度与落点见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，依赖允许清单以根 `Cargo.toml` 的 `[workspace.metadata.nature] phase` 为准。
+- **当前阶段范围**：Phase 2 交付 MCP 与 Scoped Token 权限；SQLite Repository、Scheduler、ResourceLockManager、ApprovalGate、Chat/Task Lane 仍属于后续阶段。Phase 1 的收口证据见 [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)，当前进度与落点见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，依赖允许清单以根 `Cargo.toml` 的 `[workspace.metadata.nature] phase` 为准。
 - **不提前固化抽象**：扩展机制由真实消费者驱动。没有消费者的通用接口、为假想第二引擎预留的抽象，通常不会被合并。
 - **重大设计先记录**：涉及公共接口、持久化格式、恢复语义、信任边界或权限强制点的改动，先在 [docs/rfcs/](docs/rfcs/README.md) 提交设计，再进入实现。
 
