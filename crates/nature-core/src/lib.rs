@@ -25,6 +25,7 @@ pub mod bootstrap;
 pub mod contracts;
 pub mod domain;
 pub mod kernel;
+pub mod runtime;
 
 /// Version of this crate (from `Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

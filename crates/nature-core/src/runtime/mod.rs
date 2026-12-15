@@ -1,0 +1,8 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runtime lanes and scheduling (spec section 16, Phase 3).
+
+pub mod chat_lane;
+pub mod chat_pool;
+pub mod task_lane;
