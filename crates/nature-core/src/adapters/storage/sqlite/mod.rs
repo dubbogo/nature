@@ -4,7 +4,9 @@
 //! SQLite implementation of the Phase 4 storage primitives.
 
 pub mod approvals;
+pub mod ledger;
 pub mod pool;
+pub mod recovery;
 pub mod resource_locks;
 pub mod sandbox_tickets;
 

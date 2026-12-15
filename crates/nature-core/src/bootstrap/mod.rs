@@ -10,7 +10,7 @@
 pub mod composition_root;
 pub mod config;
 
-pub use composition_root::{Composition, build};
+pub use composition_root::{Composition, build, build_persistent};
 pub use config::{
     Config, ConfigError, ENV_DATA_DIR, ENV_ENGINE_CHAT, ENV_ENGINE_FALLBACK_CHAT,
     ENV_ENGINE_FALLBACK_TASK, ENV_ENGINE_TASK, ENV_LLM_API_KEY_ENV, ENV_LLM_BASE_URL,

@@ -20,10 +20,16 @@ use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
+use crate::adapters::storage::sqlite::ledger::{
+    SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
+};
+use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
+use crate::contracts::ports::StartupReconciliation;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::runtime::outbox_publisher::OutboxPublisher;
 
 use super::{Config, LlmSettings};
 
@@ -38,6 +44,10 @@ pub struct Composition {
     /// the wiring stays here: a consumer that drops the receiver only loses events, it never
     /// blocks Session creation (the sink is best-effort by design).
     events: mpsc::Receiver<DomainEvent>,
+    task_ledger: Option<SqliteTaskLedger>,
+    operation_ledger: Option<SqliteOperationLedger>,
+    outbox: Option<SqliteOutbox>,
+    reconciliation: Option<SqliteStartupReconciliation>,
 }
 
 impl Composition {
@@ -65,6 +75,26 @@ impl Composition {
     pub fn events(&mut self) -> &mut mpsc::Receiver<DomainEvent> {
         &mut self.events
     }
+
+    /// Durable Task ledger, when persistence was wired.
+    pub fn task_ledger(&self) -> Option<&SqliteTaskLedger> {
+        self.task_ledger.as_ref()
+    }
+
+    /// Durable operations ledger, when persistence was wired.
+    pub fn operation_ledger(&self) -> Option<&SqliteOperationLedger> {
+        self.operation_ledger.as_ref()
+    }
+
+    /// Durable outbox, when persistence was wired.
+    pub fn outbox(&self) -> Option<&SqliteOutbox> {
+        self.outbox.as_ref()
+    }
+
+    /// Startup reconciler, when persistence was wired.
+    pub fn reconciliation(&self) -> Option<&SqliteStartupReconciliation> {
+        self.reconciliation.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -82,7 +112,45 @@ pub fn build(config: &Config) -> Composition {
         routing,
         fallback,
         events: event_rx,
+        task_ledger: None,
+        operation_ledger: None,
+        outbox: None,
+        reconciliation: None,
     }
+}
+
+/// Builds the runtime with durable persistence and runs startup reconciliation.
+///
+/// This is the only assembly point that touches the storage adapters. A reconciliation failure
+/// fails startup fail-closed (spec §12).
+pub async fn build_persistent(
+    config: &Config,
+) -> Result<
+    (
+        Composition,
+        crate::runtime::outbox_publisher::OutboxPublisher,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    let mut composition = build(config);
+    std::fs::create_dir_all(config.data_dir()).map_err(|error| {
+        crate::contracts::errors::StorageError::Unavailable {
+            reason: error.to_string(),
+        }
+    })?;
+    let pool = open(&config.database_path()).await?;
+    migration_delta_after_second_run(&pool).await?;
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    reconciliation.reconcile_on_startup().await?;
+    let task_ledger = SqliteTaskLedger::new(pool.clone());
+    let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    let outbox = SqliteOutbox::new(pool.clone());
+    let publisher = OutboxPublisher::new(std::sync::Arc::new(outbox.clone()));
+    composition.task_ledger = Some(task_ledger);
+    composition.operation_ledger = Some(operation_ledger);
+    composition.outbox = Some(outbox);
+    composition.reconciliation = Some(reconciliation);
+    Ok((composition, publisher))
 }
 
 /// Engines this phase can offer.

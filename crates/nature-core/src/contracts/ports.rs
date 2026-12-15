@@ -400,6 +400,8 @@ pub struct OperationRecord {
     pub operation_id: OperationId,
     /// Owning Task.
     pub task_id: TaskId,
+    /// Normalized tool name.
+    pub tool_name: String,
     /// Status string owned by the operation domain.
     pub status: String,
     /// SHA-256 digest of the canonical operation arguments.
@@ -412,6 +414,78 @@ pub struct OperationRecord {
     pub claimed_at_millis: Option<u64>,
     /// Epoch-millisecond completion time, when completed.
     pub completed_at_millis: Option<u64>,
+}
+
+/// Outcome of an external side effect. `Unknown` never retries automatically (spec §12.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationOutcome {
+    /// The tool reported success.
+    Succeeded,
+    /// The tool reported failure and the failure itself is known.
+    Failed,
+    /// The result cannot be proven; the operation stays non-replayable.
+    Unknown,
+}
+
+impl OperationOutcome {
+    /// Stable string form used by persistence and events.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Everything one `BEGIN IMMEDIATE` fused transaction needs to start a side effect (spec §11.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationExecutionRequest {
+    /// Operation to create and atomically claim.
+    pub operation: OperationRecord,
+    /// External idempotency key, when the tool supports one.
+    pub idempotency_key: Option<String>,
+    /// One-shot ticket authorizing this call.
+    pub ticket_id: String,
+    /// Approval the ticket belongs to.
+    pub approval_id: ApprovalId,
+    /// Session the ticket must be bound to.
+    pub session_id: String,
+    /// Working directory the ticket must be bound to.
+    pub workdir: String,
+    /// Snapshot digest the ticket must be bound to.
+    pub snapshot_hash: String,
+    /// Task event emitted when the operation enters `Executing`.
+    pub event_kind: String,
+    /// Canonical JSON payload of the event.
+    pub event_payload: String,
+    /// Outbox event, when the start of the effect must be published.
+    pub outbox_event_id: Option<String>,
+    /// Outbox topic, paired with [`OperationExecutionRequest::outbox_event_id`].
+    pub outbox_topic: Option<String>,
+    /// Epoch-millisecond commit timestamp.
+    pub timestamp_millis: u64,
+}
+
+/// Completion record written in one transaction after the external call returns (spec §11.5 C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationCompletion {
+    /// Operation being finished.
+    pub operation_id: OperationId,
+    /// Proven outcome; uncertain results must use [`OperationOutcome::Unknown`].
+    pub outcome: OperationOutcome,
+    /// JSON result, when one exists.
+    pub result_json: Option<String>,
+    /// Task event emitted with the completion.
+    pub event_kind: String,
+    /// Canonical JSON payload of the event.
+    pub event_payload: String,
+    /// Outbox event, when the completion must be published.
+    pub outbox_event_id: Option<String>,
+    /// Outbox topic, paired with [`OperationCompletion::outbox_event_id`].
+    pub outbox_topic: Option<String>,
+    /// Epoch-millisecond commit timestamp.
+    pub timestamp_millis: u64,
 }
 
 /// Phase 4 operation-ledger persistence contract.
@@ -440,4 +514,70 @@ pub trait OperationRepository: Send + Sync {
         &self,
         idempotency_key: &str,
     ) -> Result<Option<OperationRecord>, StorageError>;
+
+    /// Runs the fused pre-call transaction: validates the Task is `Running`, consumes the bound
+    /// ticket, creates the `Pending` operation and claims it to `Executing`, and writes the
+    /// event/outbox records. Nothing may call the tool before this commits.
+    async fn begin_execution(&self, request: OperationExecutionRequest)
+    -> Result<(), StorageError>;
+
+    /// Runs the fused result transaction: records the proven outcome plus its event/outbox.
+    async fn complete_execution(&self, completion: OperationCompletion)
+    -> Result<(), StorageError>;
+}
+
+/// One undelivered event (spec §11.3). Delivery is at-least-once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxMessage {
+    /// Stable event identifier used by consumers for deduplication.
+    pub event_id: String,
+    /// Delivery topic.
+    pub topic: String,
+    /// Event payload.
+    pub payload: String,
+    /// Epoch-millisecond creation time.
+    pub created_at_millis: u64,
+}
+
+/// Phase 4 outbox contract.
+#[async_trait::async_trait]
+pub trait OutboxRepository: Send + Sync {
+    /// Appends one message.
+    async fn append(&self, message: OutboxMessage) -> Result<(), StorageError>;
+
+    /// Returns every message that has not been marked published yet.
+    async fn pending(&self) -> Result<Vec<OutboxMessage>, StorageError>;
+
+    /// Marks one message published after delivery.
+    async fn mark_published(
+        &self,
+        event_id: &str,
+        published_at_millis: u64,
+    ) -> Result<(), StorageError>;
+}
+
+/// Result of one startup reconciliation run (spec §12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReconciliationReport {
+    /// Operations moved from `Executing` to `Unknown`.
+    pub operations_unknown: usize,
+    /// Tasks moved from `Running` back to `Queued`.
+    pub tasks_requeued: usize,
+    /// Tasks moved from `Running` or `WaitingApproval` to `NeedsHumanCheck`.
+    pub tasks_suspended: usize,
+    /// Expired resource locks removed.
+    pub expired_locks_removed: usize,
+    /// Resource locks whose owning Task is no longer `Running`.
+    pub orphan_locks_removed: usize,
+    /// Approvals closed because their Task left `WaitingApproval`.
+    pub orphan_approvals_closed: usize,
+    /// Outbox messages still awaiting delivery after reconciliation.
+    pub pending_outbox: usize,
+}
+
+/// Phase 4 startup reconciliation contract (spec §12).
+#[async_trait::async_trait]
+pub trait StartupReconciliation: Send + Sync {
+    /// Reconciles the whole ledger in one idempotent pass. A failure fails startup.
+    async fn reconcile_on_startup(&self) -> Result<ReconciliationReport, StorageError>;
 }
