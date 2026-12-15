@@ -45,9 +45,10 @@ Phase 0 已交付契约、Task 状态机、EffortRouter 与架构门禁，但没
 
 ## 新概念
 
-**Engine id**：形如 `<kind>:<name>` 的稳定标识，`kind ∈ {acp, llm}`。Phase 1 内建三个：
-`acp:claude-code`、`acp:codex`、`llm:openai`。id 由实现方在编译期给出
-（`AgentEnginePort::id()` 返回 `&'static str`），配置里只能引用已注册的 id。
+**Engine id**：ACP 形如 `<kind>:<name>`，LLM 形如 `<kind>:<dialect>:<name>`。Phase 1 内建
+`acp:claude-code` 与 `acp:codex`；配置模型供应商后按名称注册（例如
+`llm:openai:chat`、`llm:openai-compatible:task`）。id 由实现方给出
+（`AgentEnginePort::id()` 返回 `&str`），配置里只能引用已注册的 id。
 
 **绑定（binding）**：一次 Session 创建的结果，包含实际使用的 Engine id。绑定一旦产生就不再变化；
 Session 上没有「切到别的 Engine」的方法。
@@ -61,7 +62,7 @@ Session 上没有「切到别的 Engine」的方法。
 
 ```toml
 [engine.routing]
-chat = "llm:openai"
+chat = "llm:openai:chat"
 task = "acp:claude-code"
 
 [engine.fallback]

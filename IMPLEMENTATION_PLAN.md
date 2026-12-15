@@ -60,7 +60,7 @@ ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
   回填 → 再请求」的循环；`max_steps` 用尽报 `AgentError::ToolLoopExceeded`。`ToolExecutor` 的生产实现
   随 Phase 2 的 MCP 接入，Phase 1 只有测试里的脚本化实现。
 - `bootstrap/composition_root.rs`：唯一装配点。**已交付**（登记 `acp:claude-code`、`acp:codex`，并在
-  配置了模型供应商时登记 `llm:openai` / `llm:openai-compatible`）；Phase 1 尚无审批流，权限处理器为
+  配置模型供应商时按名称登记，例如 `llm:openai:chat` / `llm:openai-compatible:chat`）；Phase 1 尚无审批流，权限处理器为
   fail-closed 的 `DenyAllTools`。
 - 允许更改 Engine 的只有显式配置，且 fallback 必须产生可观察事件与日志。**已交付**。
 

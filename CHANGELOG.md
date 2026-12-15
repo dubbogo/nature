@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Documentation
+
+- 完成 Phase 1 文档收口：新增 [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)，记录双引擎、
+  取消传播、验收矩阵、CI/本地验证证据与真实 Engine / 模型供应商 `NOT_RUN` 边界；同步更新
+  README（中英）、`AGENTS.md`、`CONTRIBUTING.md`、`IMPLEMENTATION_PLAN.md` 与 `docs/README.md`。
+- 修正 LLM Engine id 文档语义：配置模型供应商后按 `<kind>:<dialect>:<name>` 注册（例如
+  `llm:openai:chat`），同步规格与 RFC 0012 中英文。
+
 ### Added
 
 - [RFC 0012](docs/rfcs/0012-dual-engine.md)：Phase 1 双引擎设计提案（中英双份），定义 Engine id 与
@@ -261,8 +269,8 @@
 
 ### Notes
 
-- Phase 0 已交付，Phase 1 进行中：契约层、Task FSM、EffortRouter 与架构门禁已落地；Phase 1 的
-  Engine 注册表、路由器、ACP Engine、ModelProviderEngine、统一装配点与取消机制已交付。持久化
-  （SQLite）、调度器、资源锁、审批与恢复尚未实现，属于 Phase 3～4。阶段进度见
-  [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，需求与验收口径见
-  [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。
+- Phase 0 与 Phase 1 已交付，Phase 2 待开工：契约层、Task FSM、EffortRouter、架构门禁、双引擎、
+  统一装配点与取消机制已交付。持久化（SQLite）、调度器、资源锁、审批与恢复尚未实现，属于
+  Phase 3～4。阶段进度见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，需求与验收口径见
+  [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)，Phase 1 收口证据见
+  [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)。
