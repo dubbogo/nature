@@ -205,8 +205,8 @@ impl ScopedTokenManager {
         self
     }
 
-    /// Installs an injectable clock.
-    pub fn with_clock(mut self, clock: Box<dyn MonotonicClock + Send + Sync>) -> Self {
+    /// Replaces the clock without discarding issued tokens or durable revocation state.
+    pub fn replace_clock(&mut self, clock: Box<dyn MonotonicClock + Send + Sync>) -> &mut Self {
         self.clock = clock;
         self
     }
@@ -402,13 +402,14 @@ mod tests {
     #[test]
     fn rejects_expired_tokens() {
         let start = Instant::now();
-        let mut manager = ScopedTokenManager::new().with_clock(Box::new(FixedClock(start)));
+        let mut manager = ScopedTokenManager::new();
+        manager.replace_clock(Box::new(FixedClock(start)));
         let token = manager.issue_task(
             task_id("task"),
             scopes("workspace:read"),
             Duration::from_secs(60),
         );
-        manager = manager.with_clock(Box::new(FixedClock(start + Duration::from_secs(60))));
+        manager.replace_clock(Box::new(FixedClock(start + Duration::from_secs(60))));
 
         assert_eq!(
             manager
@@ -520,13 +521,34 @@ mod tests {
     fn durable_revocation_is_checked_on_every_validation() {
         let start = Instant::now();
         let mut manager = ScopedTokenManager::new()
-            .with_clock(Box::new(FixedClock(start)))
             .with_revocation_state(Box::new(PersistedRevocation { revoked: true }));
+        manager.replace_clock(Box::new(FixedClock(start)));
         let token = manager.issue_task(
             task_id("task"),
             scopes("workspace:read"),
             Duration::from_secs(60),
         );
+
+        assert_eq!(
+            manager
+                .validate(&token, Some(&task_id("task")), Lane::Task, &BTreeSet::new())
+                .unwrap_err(),
+            ScopedTokenError::Revoked
+        );
+    }
+
+    #[test]
+    fn expiring_after_durable_revocation_reports_revocation() {
+        let start = Instant::now();
+        let mut manager = ScopedTokenManager::new()
+            .with_revocation_state(Box::new(PersistedRevocation { revoked: true }));
+        manager.replace_clock(Box::new(FixedClock(start)));
+        let token = manager.issue_task(
+            task_id("task"),
+            scopes("workspace:read"),
+            Duration::from_secs(60),
+        );
+        manager.replace_clock(Box::new(FixedClock(start + Duration::from_secs(61))));
 
         assert_eq!(
             manager
