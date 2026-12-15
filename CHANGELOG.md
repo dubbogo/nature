@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Phase 3：双 Lane 与调度**：新增 `runtime/chat_pool.rs`（同 Session 活动 Prompt 互斥）、
+  `runtime/chat_lane.rs`（Chat 只读工具执行边界与 Task 派发）、`runtime/task_lane.rs`
+  （Fast / Workspace / Heavy 三级队列、默认 4/2/1 并发上限、冲突跳过、防饥饿与取消）。
+
+### Documentation
+
+- 完成 Phase 3 文档收口：新增 `docs/PHASE3_REPORT.md`，同步 README（中英）、
+  `IMPLEMENTATION_PLAN.md` 与 `docs/README.md`。
+
 ### Fixed
 
 - Phase 2 复查修复：MCP 工具调用不再在权限允许后伪造成功结果，而是明确返回生产

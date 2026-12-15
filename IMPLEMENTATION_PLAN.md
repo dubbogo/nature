@@ -90,6 +90,10 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 3 — 双 Lane 与调度
 
+- 已交付：`runtime/chat_pool.rs` 支持同一 Session 的活动 Prompt 互斥与后续复用；
+  `runtime/chat_lane.rs` 在执行层拒绝非 Chat / side-effect 工具并支持派发 Task；
+  `runtime/task_lane.rs` 提供 Fast / Workspace / Heavy 三级队列（默认 4/2/1）、FIFO
+  冲突跳过、防饥饿与 CancellationToken 语义。测试见 `tests/phase3_lanes.rs`。
 - `runtime/chat_lane.rs`：只读默认、高风险工具在执行层拒绝、需要副作用时派发到 Task Lane。
 - `runtime/chat_pool.rs`：预热、复用、轮换、异常清理；同一 Session 同时只允许一个活动 Prompt。
 - `runtime/task_lane.rs`：Fast/Workspace/Heavy 三级队列（默认 4/2/1），FIFO + 冲突跳过 + 防饥饿。
