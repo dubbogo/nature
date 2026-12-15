@@ -4,7 +4,7 @@
 //! Approval gate and Worktree-state validation (spec section 10).
 
 use crate::contracts::errors::{ApprovalError, StorageError};
-use crate::contracts::models::{ApprovalId, TaskId, TaskStatus};
+use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use crate::contracts::ports::{
     ApprovalRecord, ApprovalRepository, SandboxTicket, SandboxTicketRepository, TaskRepository,
     TaskTransition, TicketBinding, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
@@ -24,6 +24,25 @@ pub enum ApprovalOutcome {
     Denied,
     /// Worktree validation failed; the Task moves to human review.
     NeedsHumanCheck,
+}
+
+/// Parameters for atomically entering the approval-waiting state.
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    /// Task to suspend.
+    pub task_id: TaskId,
+    /// Attempt whose approval context is recorded.
+    pub attempt_id: AttemptId,
+    /// Approval identifier.
+    pub approval_id: ApprovalId,
+    /// Worktree HEAD expected by the approval.
+    pub worktree_head: String,
+    /// Canonical snapshot hash expected by the approval.
+    pub snapshot_hash: String,
+    /// Epoch-millisecond request timestamp.
+    pub now_millis: u64,
+    /// Tokens that must be revoked after the durable commit.
+    pub revoked_tokens: Vec<String>,
 }
 
 /// Atomic approval entry and scheduler-safe resumption.
@@ -101,33 +120,26 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     /// The repository adapter is responsible for the single `BEGIN IMMEDIATE` transaction that
     /// moves the Task, inserts the approval and appends its ledger/outbox records. This runtime
     /// method revokes in-process tokens only after the durable commit succeeds.
-    pub async fn request(
-        &self,
-        task_id: TaskId,
-        approval_id: ApprovalId,
-        worktree_head: String,
-        snapshot_hash: String,
-        now_millis: u64,
-        revoked_tokens: Vec<String>,
-    ) -> Result<(), ApprovalError> {
+    pub async fn request(&self, request: ApprovalRequest) -> Result<(), ApprovalError> {
         let approval = ApprovalRecord {
-            approval_id: approval_id.clone(),
-            task_id: task_id.clone(),
+            approval_id: request.approval_id.clone(),
+            task_id: request.task_id.clone(),
+            attempt_id: request.attempt_id,
             status: "requested".to_string(),
-            worktree_head,
-            snapshot_hash,
-            created_at_millis: now_millis,
+            worktree_head: request.worktree_head,
+            snapshot_hash: request.snapshot_hash,
+            created_at_millis: request.now_millis,
         };
         self.approvals
-            .enter_waiting(approval, revoked_tokens, now_millis)
+            .enter_waiting(approval, request.revoked_tokens, request.now_millis)
             .await
             .map_err(|_| ApprovalError::NotFound {
-                approval_id: approval_id.to_string(),
+                approval_id: request.approval_id.to_string(),
             })?;
         self.tokens
             .lock()
             .expect("token manager lock")
-            .apply_task_status(&task_id, TaskStatus::WaitingApproval);
+            .apply_task_status(&request.task_id, TaskStatus::WaitingApproval);
         Ok(())
     }
 

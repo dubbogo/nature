@@ -21,7 +21,7 @@ use super::errors::{
     AgentError, ApprovalError, LockError, PermissionError, StorageError, ToolError,
 };
 use super::events::AgentEvent;
-use super::models::{ApprovalId, EffortTier, Lane, OperationId, TaskId, TaskStatus};
+use super::models::{ApprovalId, AttemptId, EffortTier, Lane, OperationId, TaskId, TaskStatus};
 use super::permissions::{PermissionDecision, PermissionRequest};
 
 /// Parameters for creating a Session.
@@ -314,6 +314,8 @@ pub struct ApprovalRecord {
     pub approval_id: ApprovalId,
     /// Owning Task.
     pub task_id: TaskId,
+    /// Attempt whose approval context this record belongs to.
+    pub attempt_id: AttemptId,
     /// Status string owned by the approval domain.
     pub status: String,
     /// Worktree `HEAD` captured at creation.
@@ -353,6 +355,8 @@ pub struct SandboxTicket {
     pub id: String,
     /// Approval it authorizes.
     pub approval_id: ApprovalId,
+    /// Attempt whose call this ticket authorizes.
+    pub attempt_id: AttemptId,
     /// Epoch-millisecond expiry.
     pub expires_at_millis: u64,
 }
@@ -364,6 +368,8 @@ pub struct TicketBinding {
     pub ticket_id: String,
     /// Task making the sensitive call.
     pub task_id: TaskId,
+    /// Attempt making the sensitive call.
+    pub attempt_id: AttemptId,
     /// Approval authorizing the call.
     pub approval_id: ApprovalId,
     /// Normalized tool name.
@@ -400,6 +406,8 @@ pub struct OperationRecord {
     pub operation_id: OperationId,
     /// Owning Task.
     pub task_id: TaskId,
+    /// Attempt that owns this side effect.
+    pub attempt_id: AttemptId,
     /// Normalized tool name.
     pub tool_name: String,
     /// Status string owned by the operation domain.

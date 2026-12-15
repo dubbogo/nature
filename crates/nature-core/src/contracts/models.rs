@@ -196,6 +196,7 @@ macro_rules! id_newtype {
 
 id_newtype!(TaskId, "Task");
 id_newtype!(SessionId, "Agent session");
+id_newtype!(AttemptId, "Task attempt");
 id_newtype!(OperationId, "Side-effect operation");
 id_newtype!(ApprovalId, "Approval");
 

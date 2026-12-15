@@ -12,7 +12,7 @@ use nature_core::adapters::storage::sqlite::ledger::{
 };
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::contracts::errors::StorageError;
-use nature_core::contracts::models::{OperationId, TaskId};
+use nature_core::contracts::models::{AttemptId, OperationId, TaskId};
 use nature_core::contracts::ports::{
     OperationCompletion, OperationExecutionRequest, OperationOutcome, OperationRecord,
     OperationRepository, OutboxMessage, OutboxRepository, StartupReconciliation, TaskRepository,
@@ -32,6 +32,10 @@ async fn pool() -> (sqlx::SqlitePool, TempDir) {
 }
 
 async fn seed_task(pool: &sqlx::SqlitePool, id: &str, status: &str) {
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+        .execute(pool)
+        .await
+        .expect("seed session");
     sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
         .bind(id)
         .bind(status)
@@ -46,15 +50,23 @@ async fn seed_ticket(
     operation: &str,
     expires_at: i64,
 ) -> String {
-    sqlx::query("INSERT INTO approvals (id, task_id, status, worktree_head, snapshot_hash, created_at) VALUES ('approval', ?, 'approved', 'head', 'snapshot', 1)")
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt', ?, 'session', 'initial', 1)",
+    )
+    .bind(task)
+    .execute(pool)
+    .await
+    .expect("seed attempt");
+    sqlx::query("INSERT INTO approvals (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at) VALUES ('approval', ?, 'attempt', 'approved', 'head', 'snapshot', 1)")
         .bind(task)
         .execute(pool)
         .await
         .expect("seed approval");
     sqlx::query(
         "INSERT INTO sandbox_tickets
-         (id, approval_id, task_id, operation_id, session_id, tool_name, args_hash, workdir, snapshot_hash, expires_at)
-         VALUES ('ticket', 'approval', ?, ?, 'session', 'tool', 'args', 'workdir', 'snapshot', ?)",
+         (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name, args_hash, workdir, snapshot_hash, expires_at)
+         VALUES ('ticket', 'approval', 'attempt', ?, ?, 'session', 'tool', 'args', 'workdir', 'snapshot', ?)",
     )
     .bind(task)
     .bind(operation)
@@ -69,6 +81,7 @@ fn operation(task: &str) -> OperationRecord {
     OperationRecord {
         operation_id: OperationId::new("operation"),
         task_id: TaskId::new(task),
+        attempt_id: AttemptId::new("attempt"),
         tool_name: "tool".to_string(),
         args_hash: "args".to_string(),
         status: "Pending".to_string(),
@@ -77,6 +90,43 @@ fn operation(task: &str) -> OperationRecord {
         claimed_at_millis: None,
         completed_at_millis: None,
     }
+}
+
+#[tokio::test]
+async fn attempt_bindings_are_persisted_and_enforced_for_operations() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    seed_ticket(&pool, "task", "operation", 10).await;
+    let operations = SqliteOperationLedger::new(pool.clone());
+    operations
+        .begin_execution(execution_request("task", "ticket"))
+        .await
+        .expect("commit with the bound attempt");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT a.id FROM operations o JOIN attempts a ON a.id = o.attempt_id WHERE o.id = 'operation'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("operation attempt"),
+        "attempt"
+    );
+
+    let mut mismatched = execution_request("task", "ticket");
+    mismatched.operation.operation_id = OperationId::new("other");
+    mismatched.operation.attempt_id = AttemptId::new("other");
+    let rejected = operations
+        .begin_execution(mismatched)
+        .await
+        .expect_err("ticket and operation attempts must match");
+    assert!(matches!(rejected, StorageError::TicketInvalidOrConsumed));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations WHERE id = 'other'")
+            .fetch_one(&pool)
+            .await
+            .expect("operation count"),
+        0
+    );
 }
 
 fn execution_request(task: &str, ticket_id: &str) -> OperationExecutionRequest {
@@ -199,6 +249,13 @@ async fn a05_duplicate_idempotency_and_outbox_delivery_are_safe() {
     let operations = SqliteOperationLedger::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     seed_task(&pool, "task", "running").await;
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt', 'task', 'session', 'initial', 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed attempt");
     operations
         .create(operation("task"), "idem".to_string())
         .await
@@ -358,7 +415,8 @@ async fn a11_crash_points_one_two_three_four_and_nine_recover_deterministically(
     assert_eq!(outbox.pending().await.expect("pending").len(), 1);
 
     seed_task(&pool, "crash-executing", "running").await;
-    sqlx::query("INSERT INTO operations (id, task_id, status, args_hash, tool_name, created_at) VALUES ('executing', 'crash-executing', 'Executing', 'args', 'tool', 1)")
+    sqlx::query("INSERT INTO attempts (id, task_id, session_id, reason, started_at) VALUES ('attempt-executing', 'crash-executing', 'session', 'initial', 1)").execute(&pool).await.expect("seed attempt");
+    sqlx::query("INSERT INTO operations (id, task_id, attempt_id, status, args_hash, tool_name, created_at) VALUES ('executing', 'crash-executing', 'attempt-executing', 'Executing', 'args', 'tool', 1)")
         .execute(&pool)
         .await
         .expect("seed point 3");
@@ -369,7 +427,8 @@ async fn a11_crash_points_one_two_three_four_and_nine_recover_deterministically(
     assert_eq!(operation_status(&pool, "executing").await, "Unknown");
 
     seed_task(&pool, "crash-result", "running").await;
-    sqlx::query("INSERT INTO operations (id, task_id, status, args_hash, tool_name, created_at) VALUES ('result', 'crash-result', 'Executing', 'args', 'tool', 1)")
+    sqlx::query("INSERT INTO attempts (id, task_id, session_id, reason, started_at) VALUES ('attempt-result', 'crash-result', 'session', 'initial', 1)").execute(&pool).await.expect("seed attempt");
+    sqlx::query("INSERT INTO operations (id, task_id, attempt_id, status, args_hash, tool_name, created_at) VALUES ('result', 'crash-result', 'attempt-result', 'Executing', 'args', 'tool', 1)")
         .execute(&pool)
         .await
         .expect("seed point 4/9");
