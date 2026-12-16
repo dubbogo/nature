@@ -9,5 +9,6 @@
 pub mod engines;
 pub mod mcp;
 pub mod memory;
+pub mod sandbox;
 pub mod storage;
 pub mod worktree;
