@@ -22,7 +22,10 @@ use super::errors::{
 };
 use super::events::AgentEvent;
 use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
-use super::models::{ApprovalId, AttemptId, EffortTier, Lane, OperationId, TaskId, TaskStatus};
+use super::models::{
+    ApprovalId, AttemptId, EffortTier, Lane, OperationId, OperationReviewEvidenceType,
+    OperationReviewId, OperationReviewOutcome, TaskId, TaskStatus,
+};
 pub use super::monitoring::{ResourceLeaseStatus, RuntimeSnapshot, RuntimeSnapshotError};
 use super::permissions::{PermissionDecision, PermissionRequest};
 
@@ -601,6 +604,56 @@ pub struct OperationCompletion {
     pub outbox_topic: Option<String>,
     /// Epoch-millisecond commit timestamp.
     pub timestamp_millis: u64,
+}
+
+/// Immutable audit record for one human review of an uncertain Operation (spec §11.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationReviewRecord {
+    /// Unique review identifier.
+    pub review_id: OperationReviewId,
+    /// Reviewed side-effect Operation.
+    pub operation_id: OperationId,
+    /// Sanitized operator identity supplied by the trusted host boundary.
+    pub reviewer: String,
+    /// Epoch-millisecond review time supplied by the caller's injected clock.
+    pub reviewed_at_millis: u64,
+    /// Human conclusion; it never changes the original `Unknown` execution fact implicitly.
+    pub outcome: OperationReviewOutcome,
+    /// Evidence class accepted by the Phase 8 contract.
+    pub evidence_type: OperationReviewEvidenceType,
+    /// Digest or controlled reference; never raw evidence, credentials or model output.
+    pub evidence_ref: String,
+}
+
+/// Request to persist one human review of an uncertain Operation.
+///
+/// Phase 8 defines only the schema and contract boundary; the SQLite implementation owns the
+/// complete transaction semantics in the next implementation step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationReviewRequest {
+    /// Unique review identifier supplied by the trusted boundary.
+    pub review_id: OperationReviewId,
+    /// Reviewed side-effect Operation.
+    pub operation_id: OperationId,
+    /// Owning Task, supplied for a single fused review-and-closure transaction.
+    pub task_id: TaskId,
+    /// Sanitized operator identity supplied by the trusted host boundary.
+    pub reviewer: String,
+    /// Epoch-millisecond review time supplied by the caller's injected clock.
+    pub reviewed_at_millis: u64,
+    /// Human conclusion.
+    pub outcome: OperationReviewOutcome,
+    /// Evidence class accepted by the Phase 8 contract.
+    pub evidence_type: OperationReviewEvidenceType,
+    /// Digest or controlled reference; never raw evidence, credentials or model output.
+    pub evidence_ref: String,
+}
+
+/// Phase 8 human-review persistence contract (schema and boundary only).
+#[async_trait::async_trait]
+pub trait OperationReviewRepository: Send + Sync {
+    /// Persists one immutable review for an uncertain Operation.
+    async fn submit(&self, review: OperationReviewRequest) -> Result<(), StorageError>;
 }
 
 /// Phase 4 operation-ledger persistence contract.
