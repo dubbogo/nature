@@ -18,14 +18,15 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::errors::{
-    AgentError, ApprovalError, LockError, MemoryError, OperationReviewError, PermissionError,
-    StorageError, ToolError,
+    AgentError, ApprovalError, LockError, MemoryError, OperationRetentionError,
+    OperationReviewError, PermissionError, StorageError, ToolError,
 };
 use super::events::AgentEvent;
 use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
 use super::models::{
-    ApprovalId, AttemptId, EffortTier, Lane, OperationId, OperationReviewEvidenceType,
-    OperationReviewId, OperationReviewOutcome, TaskId, TaskStatus,
+    ApprovalId, AttemptId, EffortTier, Lane, OperationId, OperationRetentionAction,
+    OperationRetentionWindowOrigin, OperationReviewEvidenceType, OperationReviewId,
+    OperationReviewOutcome, TaskId, TaskStatus,
 };
 pub use super::monitoring::{ResourceLeaseStatus, RuntimeSnapshot, RuntimeSnapshotError};
 use super::permissions::{PermissionDecision, PermissionRequest};
@@ -709,6 +710,123 @@ fn validate_boundary_value(field: &'static str, value: &str) -> Result<(), Opera
 pub trait OperationReviewRepository: Send + Sync {
     /// Persists one immutable review for an uncertain Operation.
     async fn submit(&self, review: OperationReviewRequest) -> Result<(), StorageError>;
+}
+
+/// Trusted-host request to define retention for reviewed Operation payload references.
+///
+/// The host must call [`validate`](Self::validate) before passing the request toward planning or
+/// any persistence boundary. Validation is pure and owns only domain time/action invariants;
+/// authentication, authorization, target selection and erasure execution remain host
+/// responsibilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRetentionPolicyInput {
+    /// Positive retention duration, in milliseconds.
+    pub retention_duration_millis: u64,
+    /// Explicit trusted origin source and its epoch-millisecond value.
+    pub window_origin: OperationRetentionWindowOrigin,
+    /// Explicit erasure action; `None` is always rejected.
+    pub action: Option<OperationRetentionAction>,
+}
+
+/// Deterministic, validated form of an [`OperationRetentionPolicyInput`].
+///
+/// Construction is intentionally private: a policy can exist only after
+/// [`OperationRetentionPolicyInput::validate`] has accepted every field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRetentionPolicy {
+    retention_duration_millis: u64,
+    window_origin: OperationRetentionWindowOrigin,
+    window_endpoint_millis: u64,
+    action: OperationRetentionAction,
+}
+
+impl OperationRetentionPolicy {
+    /// Returns exactly the validated positive retention duration.
+    pub fn retention_duration_millis(&self) -> u64 {
+        self.retention_duration_millis
+    }
+
+    /// Returns the validated trusted origin source and timestamp.
+    pub fn window_origin(&self) -> OperationRetentionWindowOrigin {
+        self.window_origin
+    }
+
+    /// Returns the representable epoch-millisecond endpoint produced by checked addition.
+    pub fn window_endpoint_millis(&self) -> u64 {
+        self.window_endpoint_millis
+    }
+
+    /// Returns the validated erasure action.
+    pub fn action(&self) -> OperationRetentionAction {
+        self.action
+    }
+}
+
+impl OperationRetentionPolicyInput {
+    /// Validates the policy and returns its deterministic representation.
+    ///
+    /// Origins and endpoints must fit the repository's signed epoch-millisecond range. The
+    /// endpoint is computed with checked addition, so no duration or timestamp is truncated.
+    /// Failure means no validated policy exists; callers must stop before planning, audit
+    /// events, transactions or side effects.
+    ///
+    /// ```compile_fail
+    /// use nature_core::contracts::errors::OperationRetentionError;
+    /// use nature_core::contracts::models::{
+    ///     OperationRetentionAction, OperationRetentionWindowOrigin,
+    /// };
+    /// use nature_core::contracts::ports::{
+    ///     OperationRetentionPolicy, OperationRetentionPolicyInput,
+    /// };
+    ///
+    /// let policy: OperationRetentionPolicy = OperationRetentionPolicyInput {
+    ///     retention_duration_millis: 1_000,
+    ///     window_origin: OperationRetentionWindowOrigin::InjectedClock {
+    ///         timestamp_millis: 42,
+    ///     },
+    ///     action: Some(OperationRetentionAction::EraseReferencedPayloads),
+    /// }
+    /// .validate()
+    /// .map_err(OperationRetentionError::from)
+    /// .unwrap();
+    ///
+    /// let _ = OperationRetentionPolicy {
+    ///     retention_duration_millis: policy.retention_duration_millis(),
+    ///     window_origin: policy.window_origin(),
+    ///     window_endpoint_millis: policy.window_endpoint_millis(),
+    ///     action: policy.action(),
+    /// };
+    /// ```
+    pub fn validate(&self) -> Result<OperationRetentionPolicy, OperationRetentionError> {
+        if self.retention_duration_millis == 0 {
+            return Err(OperationRetentionError::NonPositiveDuration);
+        }
+
+        let origin_millis = match self.window_origin {
+            OperationRetentionWindowOrigin::InjectedClock { timestamp_millis }
+            | OperationRetentionWindowOrigin::PersistedReviewTime { timestamp_millis } => {
+                timestamp_millis
+            }
+        };
+        if i64::try_from(origin_millis).is_err() {
+            return Err(OperationRetentionError::OriginOutOfRange);
+        }
+
+        let action = self.action.ok_or(OperationRetentionError::MissingAction)?;
+        let window_endpoint_millis = origin_millis
+            .checked_add(self.retention_duration_millis)
+            .ok_or(OperationRetentionError::EndpointOutOfRange)?;
+        if i64::try_from(window_endpoint_millis).is_err() {
+            return Err(OperationRetentionError::EndpointOutOfRange);
+        }
+
+        Ok(OperationRetentionPolicy {
+            retention_duration_millis: self.retention_duration_millis,
+            window_origin: self.window_origin,
+            window_endpoint_millis,
+            action,
+        })
+    }
 }
 
 /// Phase 4 operation-ledger persistence contract.
