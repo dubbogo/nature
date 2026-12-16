@@ -8,9 +8,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use nature_core::adapters::http::task_router as router;
+use nature_core::adapters::http::service_router;
 use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use nature_core::runtime::service_lifecycle::StorageReadiness;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -25,7 +26,8 @@ async fn app() -> (axum::Router, TempDir) {
         .expect("run migrations");
     let manager =
         nature_core::runtime::task_manager::TaskManager::new(Arc::new(SqliteTaskLedger::new(pool)));
-    (router(Arc::new(manager)), temp)
+    let health = Arc::new(StorageReadiness::new(Arc::new(manager.clone())));
+    (service_router(Arc::new(manager), health), temp)
 }
 
 async fn send(app: axum::Router, request: Request<Body>) -> (StatusCode, Value) {

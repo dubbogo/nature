@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
 
 use crate::contracts::ports::{ServiceHealth, TaskManagement};
 
@@ -37,11 +36,6 @@ async fn live() -> &'static str {
     "ok"
 }
 
-#[derive(Serialize)]
-struct ReadyResponse {
-    ready: bool,
-}
-
 async fn ready(State(health): State<Arc<dyn ServiceHealth>>) -> Response {
     match health.ready().await {
         Ok(()) => (StatusCode::OK, Json(ReadyResponse { ready: true })).into_response(),
@@ -51,4 +45,9 @@ async fn ready(State(health): State<Arc<dyn ServiceHealth>>) -> Response {
         )
             .into_response(),
     }
+}
+
+#[derive(serde::Serialize)]
+struct ReadyResponse {
+    ready: bool,
 }
