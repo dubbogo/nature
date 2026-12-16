@@ -4,4 +4,4 @@ members = ["crates/nature-core"]
 exclude = ["reference"]
 
 [workspace.metadata.nature]
-phase = 7
+phase = 8

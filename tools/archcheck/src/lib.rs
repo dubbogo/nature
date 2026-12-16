@@ -336,6 +336,43 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "tokio-stream",
         ],
     },
+    PhaseScope {
+        phase: 7,
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+            "getrandom",
+            "sqlx",
+            "sha2",
+            "axum",
+            "futures-util",
+            "tokio-stream",
+            // Phase 7 may use the test runner when implementation starts.
+            "cargo-nextest",
+        ],
+        dev_deps: &[
+            "serde_json",
+            "tempfile",
+            "tokio",
+            "async-trait",
+            "http-body-util",
+            "tower",
+            "futures-util",
+            "tokio-stream",
+            "cargo-nextest",
+        ],
+    },
 ];
 
 /// Phase declared in `[workspace.metadata.nature] phase`, or Phase 0 when the key is absent.

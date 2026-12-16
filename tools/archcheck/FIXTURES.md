@@ -215,6 +215,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Drop `getrandom` from the Phase 3 cumulative row | `v38_phase3_getrandom` (exit 0 → 1) |
 | Drop `axum` from the Phase 6 row | `v39_phase6_allowlist` (exit 0 → 1) |
 | Add `tower` to the Phase 6 row without a spec dependency entry | `v40_phase6_denied` (exit 1 → 0) |
+| Drop `cargo-nextest` from the Phase 7 row | `v41_phase7_allowlist` (exit 0 → 1) |
+| Add `tracing-subscriber` to Phase 7 without a spec dependency entry | `v42_phase7_denied` (exit 1 → 0) |
 | Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
