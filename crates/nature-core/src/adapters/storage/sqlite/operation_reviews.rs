@@ -5,7 +5,8 @@
 //!
 //! Reviews are append-only and are accepted only while the uncertain execution fact is
 //! still unresolved. The `BEGIN IMMEDIATE` transaction keeps the review audit, Operation
-//! review status, Task state transition, Task event and Outbox record all-or-nothing.
+//! review status, Task state transition, Task event, Outbox record and release of locks,
+//! approvals and sandbox tickets all-or-nothing.
 
 use sqlx::SqlitePool;
 
@@ -215,6 +216,22 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(rejected(format!("task {} changed during review", task_id)));
         }
+
+        sqlx::query("DELETE FROM sandbox_tickets WHERE approval_id IN (SELECT id FROM approvals WHERE task_id = ?)")
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        sqlx::query("DELETE FROM approvals WHERE task_id = ?")
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
 
         tx.commit().await.map_err(busy_as_conflict)?;
         Ok(())
