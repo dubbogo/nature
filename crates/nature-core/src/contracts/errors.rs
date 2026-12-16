@@ -313,6 +313,9 @@ pub enum OperationRetentionError {
     /// No explicit execution outcome was supplied.
     #[error("retention execution outcome must be explicit")]
     MissingExecutionOutcome,
+    /// The in-memory execution registry lock was poisoned.
+    #[error("retention execution registry state is unavailable")]
+    ExecutionRegistryPoisoned,
 }
 
 /// Resource lock errors.
