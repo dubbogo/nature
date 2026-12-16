@@ -26,7 +26,8 @@ use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
 use super::models::{
     ApprovalId, AttemptId, EffortTier, Lane, OperationId, OperationRetentionAction,
     OperationRetentionWindowOrigin, OperationReviewEvidenceType, OperationReviewId,
-    OperationReviewOutcome, TaskId, TaskStatus,
+    OperationReviewOutcome, RetentionExecutionAttemptId, RetentionExecutionOutcome, TaskId,
+    TaskStatus,
 };
 pub use super::monitoring::{ResourceLeaseStatus, RuntimeSnapshot, RuntimeSnapshotError};
 use super::permissions::{PermissionDecision, PermissionRequest};
@@ -827,6 +828,69 @@ impl OperationRetentionPolicyInput {
             action,
         })
     }
+}
+
+/// Trusted-host submission of one retention execution result (spec Phase 11).
+///
+/// Validation is pure and fail-closed. It owns only boundary invariants: authentication,
+/// authorization, target selection, irreversible deletion and failure evidence remain host
+/// responsibilities. A missing result is never interpreted as success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionExecutionResultInput {
+    /// Host-generated stable attempt identifier.
+    pub attempt_id: RetentionExecutionAttemptId,
+    /// Sanitized, deterministic representation of the Phase 10 erasure plan.
+    pub sanitized_plan: String,
+    /// Sanitized digest describing only the selected target set.
+    pub target_selection_digest: String,
+    /// Explicit injected-clock time, in epoch milliseconds.
+    pub completed_at_millis: u64,
+    /// Explicit host-verified outcome.
+    pub outcome: Option<RetentionExecutionOutcome>,
+}
+
+impl RetentionExecutionResultInput {
+    /// Validates the result before it can reach any recording or retry decision boundary.
+    ///
+    /// Empty or oversized identifiers, digests or plans, timestamps outside the signed
+    /// epoch-millisecond range, and missing outcomes are rejected. Rejected records must not
+    /// be persisted or used to make an automatic retry decision.
+    pub fn validate(&self) -> Result<(), OperationRetentionError> {
+        validate_retention_execution_field("attempt_id", self.attempt_id.as_str(), 128)?;
+        validate_retention_execution_field(
+            "target_selection_digest",
+            &self.target_selection_digest,
+            256,
+        )?;
+        validate_retention_execution_field("sanitized_plan", &self.sanitized_plan, 4096)?;
+        if i64::try_from(self.completed_at_millis).is_err() {
+            return Err(OperationRetentionError::ExecutionTimestampOutOfRange);
+        }
+        self.outcome
+            .ok_or(OperationRetentionError::MissingExecutionOutcome)?;
+        Ok(())
+    }
+}
+
+fn validate_retention_execution_field(
+    field: &'static str,
+    value: &str,
+    max_length: usize,
+) -> Result<(), OperationRetentionError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(OperationRetentionError::InvalidExecutionField {
+            field,
+            reason: "must not be empty or blank".to_owned(),
+        });
+    }
+    if value.len() > max_length {
+        return Err(OperationRetentionError::InvalidExecutionField {
+            field,
+            reason: format!("must not exceed {max_length} bytes"),
+        });
+    }
+    Ok(())
 }
 
 /// Phase 4 operation-ledger persistence contract.
