@@ -72,11 +72,12 @@ When a host supplies no policy, Phase 8/9 records remain unchanged; implicit era
 
 ## Time and plan validation
 
-The retention period must be greater than zero and representable as a number of epoch milliseconds.
-The retention-window origin may come only from an injected clock or an immutable persisted review
-time. Process-local formats, unvalidated strings, and nondeterministic derivation are forbidden. The
-endpoint calculation must check addition overflow, and the endpoint must be representable as epoch
-milliseconds. A zero-length or negative window is invalid, and no value may be implicitly truncated.
+The retention period is a positive, representable duration in milliseconds, not an absolute timestamp.
+The retention-window origin must be a representable epoch-millisecond timestamp and may come only from
+an injected clock or an immutable persisted review time. Process-local formats, unvalidated strings,
+and nondeterministic derivation are forbidden. The endpoint must be a representable epoch-millisecond
+timestamp and must be calculated with checked addition and no implicit truncation. A zero-length or
+negative window is invalid.
 
 The action must be explicit. Implementations may constrain it to controlled erasure categories, but a
 missing action must not mean “do nothing,” and a validation failure must not produce an empty plan.
