@@ -144,8 +144,10 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 当前状态：Phase 8 实现与测试已交付，收口见 [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)。
 
-- 本地 Windows `cargo test --locked --workspace` 因既有 ACP Windows 进程回收计时断言
-  FAIL；#98、#99、#100 的 Linux CI 四项检查全部 PASS。收口边界与 main 基线失败记录见
+- 最终 main `c100fca2b86a561be017058af9c9cc898c9b68de` 的 post-merge Linux CI run
+  [49785683847](https://github.com/dubbogo/nature/actions/runs/49785683847) 四项检查全部 PASS；
+  本地 Windows `cargo test --locked --workspace` 因既有 ACP Windows 进程回收计时断言 FAIL。
+  收口边界与 main 基线失败记录见
   [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)。
 - 迁移 `operations.review_status` 与 `operation_reviews`；Operation Review Repository 复用 SQLite 与 `BEGIN IMMEDIATE`。
 - 未核验 `Unknown` 与 `Executing` Operation 阻止 Task 终态；人工核验后按 FSM 迁移并原子释放 Task 资源。
