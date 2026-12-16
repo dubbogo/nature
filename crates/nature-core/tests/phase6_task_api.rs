@@ -199,7 +199,7 @@ async fn task_api_reports_one_winner_for_concurrent_cancellation() {
     let loser = first.err().or(second.err()).expect("cancellation conflict");
     assert!(matches!(
         loser,
-        TaskError::Storage(nature_core::contracts::errors::StorageError::Conflict { .. })
+        TaskError::Storage(nature_core::contracts::errors::StorageError::PreconditionFailed { .. })
     ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_events")

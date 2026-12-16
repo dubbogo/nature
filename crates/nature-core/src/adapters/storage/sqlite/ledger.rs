@@ -14,6 +14,7 @@ use crate::contracts::ports::{
     OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
     StartupReconciliation, TaskRecord, TaskRepository, TaskTransition,
 };
+use crate::domain::task_fsm::is_allowed;
 
 use super::{begin_immediate, busy_as_conflict};
 
@@ -148,6 +149,93 @@ impl TaskRepository for SqliteTaskLedger {
             timestamp_millis,
         )
         .await?;
+        let stored_status =
+            sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
+                .bind(transition.task_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_row)?;
+        let stored_status =
+            TaskStatus::parse(&stored_status).ok_or_else(|| StorageError::Corrupt {
+                reason: format!(
+                    "task {} has an unrecognized status {}",
+                    transition.task_id, stored_status
+                ),
+            })?;
+        if !is_allowed(stored_status, transition.to) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "task {} cannot transition from {} to {}",
+                    transition.task_id, stored_status, transition.to
+                ),
+            });
+        }
+        if stored_status != transition.from {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!(
+                    "task {} transition from {}",
+                    transition.task_id, transition.from
+                ),
+            });
+        }
+        if transition.to != TaskStatus::NeedsHumanCheck {
+            let unreviewed = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? \
+                 AND status = 'Unknown' AND review_status = 'Unreviewed')",
+            )
+            .bind(transition.task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if unreviewed == 1 {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::PreconditionFailed {
+                    reason: format!(
+                        "task {} has an unreviewed Unknown operation and may move only to NeedsHumanCheck",
+                        transition.task_id
+                    ),
+                });
+            }
+        }
+        if stored_status == TaskStatus::NeedsHumanCheck && transition.to == TaskStatus::Queued {
+            let not_confirmed_success = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? \
+                 AND status = 'Unknown' AND review_status != 'ConfirmedSuccess')",
+            )
+            .bind(transition.task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if not_confirmed_success == 1 {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::PreconditionFailed {
+                    reason: format!(
+                        "task {} cannot return to Queued without a ConfirmedSuccess review",
+                        transition.task_id
+                    ),
+                });
+            }
+        }
+        if transition.to.is_terminal() {
+            let executing = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? AND status = 'Executing')",
+            )
+            .bind(transition.task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if executing == 1 {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::PreconditionFailed {
+                    reason: format!(
+                        "task {} has an Executing operation and cannot reach a terminal status",
+                        transition.task_id
+                    ),
+                });
+            }
+        }
         let moved =
             sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
                 .bind(transition.to.as_str())

@@ -6,6 +6,7 @@
 pub mod approvals;
 pub mod ledger;
 pub mod memory_fts;
+pub mod operation_reviews;
 pub mod pool;
 pub mod recovery;
 pub mod resource_locks;
