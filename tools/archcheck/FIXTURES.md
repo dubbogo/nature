@@ -92,6 +92,8 @@ tests/fixtures/<case>/
 | `v36_phase4_allowlist` | spec | Root manifest declares `phase = 4`: `sqlx`, `sha2` and the still-used `getrandom` pass, summary names Phase 4 |
 | `v37_phase4_denied` | spec | `phase = 4` with `axum` (Phase 6): rejected as outside the Phase 4 allowlist |
 | `v38_phase3_getrandom` | spec | Root manifest declares `phase = 3` and the crate declares `getrandom`: the Phase 2 dependency remains allowed in the cumulative Phase 3 row |
+| `v39_phase6_allowlist` | spec | Root manifest declares `phase = 6`: the Phase 6 dependency `axum` and prior cumulative dependencies pass, summary names Phase 6 |
+| `v40_phase6_denied` | spec | `phase = 6` with `tower`: rejected as outside the Phase 6 allowlist even though it is a common Axum-adjacent dependency |
 
 ## Deltas from the oracle
 
@@ -211,6 +213,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Skip `[build-dependencies]` | `v34_build_dep_denied` (exit 1 → 0) |
 | Fall back to the newest phase row when `phase` is absent | `v35_phase_undeclared` (exit 1 → 0) |
 | Drop `getrandom` from the Phase 3 cumulative row | `v38_phase3_getrandom` (exit 0 → 1) |
+| Drop `axum` from the Phase 6 row | `v39_phase6_allowlist` (exit 0 → 1) |
+| Add `tower` to the Phase 6 row without a spec dependency entry | `v40_phase6_denied` (exit 1 → 0) |
 | Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
