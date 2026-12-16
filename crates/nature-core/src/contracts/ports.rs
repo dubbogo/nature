@@ -18,7 +18,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::errors::{
-    AgentError, ApprovalError, LockError, MemoryError, PermissionError, StorageError, ToolError,
+    AgentError, ApprovalError, LockError, MemoryError, OperationReviewError, PermissionError,
+    StorageError, ToolError,
 };
 use super::events::AgentEvent;
 use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
@@ -627,8 +628,9 @@ pub struct OperationReviewRecord {
 
 /// Request to persist one human review of an uncertain Operation.
 ///
-/// Phase 8 defines only the schema and contract boundary; the SQLite implementation owns the
-/// complete transaction semantics in the next implementation step.
+/// The trusted host must call [`validate`](Self::validate) before passing a request to
+/// [`OperationReviewRepository::submit`]. Validation owns Port-preflight shape checks only;
+/// authentication, authorization and identity sanitization remain host responsibilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationReviewRequest {
     /// Unique review identifier supplied by the trusted boundary.
@@ -647,6 +649,59 @@ pub struct OperationReviewRequest {
     pub evidence_type: OperationReviewEvidenceType,
     /// Digest or controlled reference; never raw evidence, credentials or model output.
     pub evidence_ref: String,
+}
+
+impl OperationReviewRequest {
+    /// Fixed maximum size, in bytes, for reviewer and evidence-reference boundary values.
+    ///
+    /// This observable limit prevents silent truncation across hosts; values are persisted
+    /// exactly as supplied when validation passes.
+    pub const MAX_BOUNDARY_VALUE_BYTES: usize = 512;
+
+    /// Validates all input invariants that must hold before the Repository Port is entered.
+    ///
+    /// Invalid requests fail closed and must not reach storage. Strongly typed outcome and
+    /// evidence enums already exclude unknown persisted values, while identifiers, sanitized
+    /// reviewer identity and evidence references are checked here for non-empty, non-blank
+    /// and bounded forms. `u64` timestamps beyond SQLite's signed epoch-millisecond range
+    /// are also rejected before any transaction begins.
+    pub fn validate(&self) -> Result<(), OperationReviewError> {
+        for (field, value) in [
+            ("review_id", self.review_id.as_str()),
+            ("operation_id", self.operation_id.as_str()),
+            ("task_id", self.task_id.as_str()),
+        ] {
+            validate_boundary_value(field, value)?;
+        }
+        validate_boundary_value("reviewer", &self.reviewer)?;
+        validate_boundary_value("evidence_ref", &self.evidence_ref)?;
+
+        if i64::try_from(self.reviewed_at_millis).is_err() {
+            return Err(OperationReviewError::TimestampOutOfRange);
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_boundary_value(field: &'static str, value: &str) -> Result<(), OperationReviewError> {
+    if value.trim().is_empty() {
+        return Err(OperationReviewError::InvalidField {
+            field,
+            reason: "must not be empty or whitespace-only".to_string(),
+        });
+    }
+    if value.len() > OperationReviewRequest::MAX_BOUNDARY_VALUE_BYTES {
+        return Err(OperationReviewError::InvalidField {
+            field,
+            reason: format!(
+                "must not exceed {} bytes; got {}",
+                OperationReviewRequest::MAX_BOUNDARY_VALUE_BYTES,
+                value.len()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Phase 8 human-review persistence contract (schema and boundary only).

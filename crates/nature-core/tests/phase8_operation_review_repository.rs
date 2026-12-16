@@ -9,7 +9,7 @@ use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
 use nature_core::adapters::storage::sqlite::open;
 use nature_core::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
-use nature_core::contracts::errors::StorageError;
+use nature_core::contracts::errors::{OperationReviewError, StorageError};
 use nature_core::contracts::models::{
     OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
     OperationReviewStatus, TaskId, TaskStatus,
@@ -84,6 +84,138 @@ fn request(outcome: OperationReviewOutcome) -> OperationReviewRequest {
         evidence_type: OperationReviewEvidenceType::ReadOnlyExternalQuery,
         evidence_ref: "external:query:1".to_string(),
     }
+}
+
+#[tokio::test]
+async fn b04_valid_request_with_boundary_values_passes_preflight() {
+    let request = request(OperationReviewOutcome::ConfirmedSuccess);
+    request.validate().expect("valid operation review request");
+}
+
+#[tokio::test]
+async fn b05_preflight_rejects_invalid_request_before_repository() {
+    let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+
+    let mut invalid = request(OperationReviewOutcome::ConfirmedSuccess);
+    invalid.review_id = OperationReviewId::new(" ");
+    invalid.reviewer = " \t\r\n".to_string();
+    invalid.evidence_ref = String::new();
+    invalid.reviewed_at_millis = i64::MAX as u64 + 1;
+
+    assert_eq!(
+        invalid.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "review_id",
+            reason: "must not be empty or whitespace-only".to_string()
+        })
+    );
+    assert!(repository.submit(invalid).await.is_err());
+
+    let (task_status, operation_status, review_status) = state(&pool).await;
+    assert_eq!(task_status, "needs_human_check");
+    assert_eq!(operation_status, "Unknown");
+    assert_eq!(review_status, OperationReviewStatus::Unreviewed.as_str());
+    assert_eq!(counts(&pool).await, (0, 0));
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(resource_counts(&pool).await, (1, 1, 1));
+}
+
+#[test]
+fn b06_preflight_rejects_each_empty_or_blank_boundary_field() {
+    let mut review_id_request = request(OperationReviewOutcome::ConfirmedSuccess);
+    review_id_request.review_id = OperationReviewId::new(String::new());
+    assert_eq!(
+        review_id_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "review_id",
+            reason: "must not be empty or whitespace-only".to_string()
+        })
+    );
+
+    let mut operation_id_request = request(OperationReviewOutcome::ConfirmedSuccess);
+    operation_id_request.operation_id = OperationId::new(String::new());
+    assert_eq!(
+        operation_id_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "operation_id",
+            reason: "must not be empty or whitespace-only".to_string()
+        })
+    );
+
+    let mut task_id_request = request(OperationReviewOutcome::ConfirmedSuccess);
+    task_id_request.task_id = TaskId::new("   ");
+    assert_eq!(
+        task_id_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "task_id",
+            reason: "must not be empty or whitespace-only".to_string()
+        })
+    );
+
+    let mut reviewer_request = request(OperationReviewOutcome::ConfirmedSuccess);
+    reviewer_request.reviewer = String::new();
+    assert_eq!(
+        reviewer_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "reviewer",
+            reason: "must not be empty or whitespace-only".to_string()
+        })
+    );
+
+    let mut evidence_ref_request = request(OperationReviewOutcome::ConfirmedSuccess);
+    evidence_ref_request.evidence_ref = "\n\t ".to_string();
+    assert_eq!(
+        evidence_ref_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "evidence_ref",
+            reason: "must not be empty or whitespace-only".to_string()
+        })
+    );
+}
+
+#[test]
+fn b07_preflight_rejects_timestamp_before_boundaries_are_fixed() {
+    let mut request = request(OperationReviewOutcome::ManuallyClosed);
+    request.reviewed_at_millis = i64::MAX as u64 + 1;
+    assert_eq!(
+        request.validate(),
+        Err(OperationReviewError::TimestampOutOfRange)
+    );
+}
+
+#[test]
+fn b08_preflight_preserves_boundary_values_without_truncation() {
+    let mut request = request(OperationReviewOutcome::ConfirmedFailure);
+    request.reviewer = "a".repeat(OperationReviewRequest::MAX_BOUNDARY_VALUE_BYTES);
+    request.evidence_ref = "é".repeat(OperationReviewRequest::MAX_BOUNDARY_VALUE_BYTES / 2);
+    request.validate().expect("byte boundary values are valid");
+    assert_eq!(request.reviewer.len(), 512);
+    assert_eq!(request.evidence_ref.chars().count(), 256);
+}
+
+#[test]
+fn b09_preflight_rejects_values_over_byte_boundary() {
+    let mut reviewer_request = request(OperationReviewOutcome::ManuallyClosed);
+    reviewer_request.reviewer = "a".repeat(OperationReviewRequest::MAX_BOUNDARY_VALUE_BYTES + 1);
+    assert_eq!(
+        reviewer_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "reviewer",
+            reason: "must not exceed 512 bytes; got 513".to_string()
+        })
+    );
+
+    let mut evidence_ref_request = request(OperationReviewOutcome::ManuallyClosed);
+    evidence_ref_request.evidence_ref =
+        "é".repeat((OperationReviewRequest::MAX_BOUNDARY_VALUE_BYTES / 2) + 1);
+    assert_eq!(
+        evidence_ref_request.validate(),
+        Err(OperationReviewError::InvalidField {
+            field: "evidence_ref",
+            reason: "must not exceed 512 bytes; got 514".to_string()
+        })
+    );
 }
 
 async fn seed_resources(pool: &SqlitePool) {

@@ -261,6 +261,26 @@ pub enum StorageError {
     TicketInvalidOrConsumed,
 }
 
+/// Operation Review request validation errors.
+///
+/// These failures are owned by the trusted host boundary and must be handled before calling
+/// [`crate::contracts::ports::OperationReviewRepository::submit`], so they never enter the
+/// review transaction.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum OperationReviewError {
+    /// A request field is empty, blank or longer than its fixed boundary.
+    #[error("invalid operation review request {field}: {reason}")]
+    InvalidField {
+        /// Validated field name.
+        field: &'static str,
+        /// Why the field was rejected.
+        reason: String,
+    },
+    /// The timestamp cannot be represented as an epoch millisecond value.
+    #[error("reviewed_at_millis is not representable as epoch milliseconds")]
+    TimestampOutOfRange,
+}
+
 /// Resource lock errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockError {
