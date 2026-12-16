@@ -24,6 +24,7 @@ use crate::adapters::engines::router::RouterEngine;
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
+use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
@@ -31,6 +32,7 @@ use crate::contracts::ports::StartupReconciliation;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::service_lifecycle::ServiceLifecycle;
 use crate::runtime::service_lifecycle::StorageReadiness;
@@ -60,6 +62,7 @@ pub struct Composition {
     watchdog: Option<Arc<TaskWatchdog>>,
     health: Option<Arc<StorageReadiness>>,
     service: Option<ServiceLifecycle>,
+    operation_review_host: Option<Arc<OperationReviewHostService>>,
 }
 
 impl Composition {
@@ -134,6 +137,11 @@ impl Composition {
     pub fn service(&self) -> Option<ServiceLifecycle> {
         self.service.clone()
     }
+
+    /// Phase 9 trusted-host Operation Review service, when persistence was wired.
+    pub fn operation_review_host(&self) -> Option<&Arc<OperationReviewHostService>> {
+        self.operation_review_host.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -160,6 +168,7 @@ pub fn build(config: &Config) -> Composition {
         watchdog: None,
         health: None,
         service: None,
+        operation_review_host: None,
     }
 }
 
@@ -195,6 +204,9 @@ pub async fn build_persistent(
     ));
     let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
+    let operation_review_host =
+        Arc::new(OperationReviewHostService::new(operation_review_repository));
     let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     let publisher = OutboxPublisher::new(std::sync::Arc::new(outbox.clone()));
@@ -226,6 +238,7 @@ pub async fn build_persistent(
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
     composition.operation_ledger = Some(operation_ledger);
+    composition.operation_review_host = Some(operation_review_host);
     composition.outbox = Some(outbox);
     composition.reconciliation = Some(reconciliation);
     Ok((composition, publisher))
