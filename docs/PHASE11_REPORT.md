@@ -48,9 +48,15 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 
 ## CI
 
-PR #138 main run `49911153780` 首次 `Verify sqlx offline metadata` 因
-`phase7_service_lifecycle` 的 SQLite open transient failure 失败；失败 job 已重跑并等待最终
-结论。PR #139 首次 test 失败也已重跑；最终结果以 GitHub checks 为准。
+| run | commit | checks | result |
+| --- | --- | --- | --- |
+| PR #139 run `49911208086` | head `42d437e8541588e424b291d0d594bb272a28355b` | fmt / clippy / test / architecture | PASS after reruns |
+| main run `49911153780` | merge `c9f70ef7a092bb38c992a4b619b5d6d4ade4c459` | fmt / clippy / test / architecture | PASS |
+
+PR #138 的 main run 首次 `Verify sqlx offline metadata` 因 `phase7_service_lifecycle` 的
+SQLite open transient failure 失败，失败 job 重跑后 run PASS。PR #139 的前两次 test 失败分别为
+SQLite open transient failure 与 GitHub runner linker `Bus error`，第三次重跑 PASS。PR #140
+与合并后 main 的最终 CI 结果在本 PR 合并前必须另行核验。
 
 ## NOT_RUN 边界
 
