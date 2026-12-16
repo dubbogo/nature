@@ -65,6 +65,10 @@ attempt id 必须非空、非空白且有长度上限；宿主必须保证它在
 attempt id 只能绑定同一 sanitized plan 确定性表示和同一 sanitized target-selection digest。
 冲突绑定必须 typed 拒绝，不得回放首次结果，也不得触发新的外部删除。
 
+宿主必须在任何不可逆删除之前原子创建 attempt reservation，并保证同一 attempt id 的并发首次
+提交只有一个请求获得执行权。reservation 必须先于删除持久化；竞争失败者只能读取既有状态或
+进入人工检查，不得执行删除。崩溃后无法证明删除未发生时必须保持 `Unknown`，禁止重新获取执行权。
+
 重复提交同一 attempt 只能返回宿主已记录的结果或明确要求人工检查；契约禁止把它解释为再次执行。
 宿主如果需要修改目标集合或清除计划，必须生成新 attempt 并重新走认证、授权与记录流程。
 

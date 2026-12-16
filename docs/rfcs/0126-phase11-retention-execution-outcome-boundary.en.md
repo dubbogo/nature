@@ -78,6 +78,12 @@ its execution records. The same attempt id can bind to only one deterministic sa
 representation and one sanitized target-selection digest. A conflicting binding must be rejected
 with a typed error, must not replay the first result, and must not trigger a new external deletion.
 
+Before any irreversible deletion, the host must atomically create an attempt reservation. Concurrent
+first submissions for the same attempt id must have exactly one winner; losers may only read the
+existing state or request human inspection, never execute deletion. The reservation must be persisted
+before deletion. If a crash makes it impossible to prove that deletion did not occur, the result must
+remain `Unknown` and execution authority must not be reacquired.
+
 Re-submitting the same attempt can only return the outcome already recorded by the host or request
 human inspection; the contract forbids interpreting it as another execution. If the host needs to
 change the target set or erasure plan, it must create a new attempt and repeat authentication,

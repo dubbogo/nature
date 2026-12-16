@@ -2035,6 +2035,8 @@ SDK、后台任务、调度器、部署能力或默认保留策略。
 - 确定性与失败语义：同一 attempt id 绑定同一 sanitized plan 和 target-selection digest；重复
   提交同一 attempt 不得产生第二次外部删除；崩溃、取消、超时、部分失败或结果不确定必须归类为
   `Unknown`，禁止自动重试、推断成败、改写核验结论或回放 `Unknown` Operation。
+- 宿主必须在任何不可逆删除之前原子创建 attempt reservation；同一 attempt id 的并发首次提交
+  只能有一个请求获得执行权，失败者只能读取既有状态或进入人工检查。
 - Phase 11 收口报告。
 
 Phase 11 只定义契约与验收边界，不在契约 PR 中实现产品代码。它复用 Phase 10 的 validated
@@ -2244,6 +2246,9 @@ policy 与 sanitized plan，不新增依赖、存储 schema、迁移、Runtime �
   值、超界长度、非注入时钟时间、不可表示 epoch 毫秒或缺失结果必须明确拒绝。
 - 同一 attempt id 必须只绑定同一 sanitized plan 和 target-selection digest；重复提交不得触发
   第二次外部删除，冲突绑定必须明确拒绝。
+- 宿主必须通过原子 reservation 获取执行权，且 reservation 必须先于任何不可逆删除持久化；
+  并发首次提交的失败者不得执行删除。崩溃后无法证明删除未发生时必须保持 `Unknown`，禁止重新
+  获取执行权。
 - 崩溃、取消、超时、部分失败或结果不确定必须保持 `Unknown`；运行时不得自动重试、推断成败、
   改写脱敏核验事实、修改 Task 状态、发出清除副作用或回放 `Unknown` Operation。
 - `Succeeded` 与 `Failed` 只表示宿主已实际核验的结果，宿主必须保留足够的失败证据供人工处理；
