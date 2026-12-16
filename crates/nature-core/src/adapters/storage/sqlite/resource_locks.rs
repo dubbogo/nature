@@ -9,7 +9,9 @@ use sqlx::SqlitePool;
 use crate::adapters::storage::sqlite::{begin_immediate, busy_as_conflict};
 use crate::contracts::errors::{LockError, StorageError};
 use crate::contracts::models::TaskId;
-use crate::contracts::ports::{ResourceLease, ResourceLeaseRequest, ResourceLockRepository};
+use crate::contracts::ports::{
+    ResourceLease, ResourceLeaseRequest, ResourceLeaseStatus, ResourceLockRepository,
+};
 
 /// Acquires, renews and releases durable resource locks.
 #[derive(Debug)]
@@ -50,6 +52,16 @@ fn storage_to_lock(error: StorageError, key: String) -> LockError {
             owner: "another writer".to_string(),
         },
         other => panic!("unexpected storage failure: {other}"),
+    }
+}
+
+fn map_row(error: sqlx::Error) -> StorageError {
+    match error {
+        sqlx::Error::RowNotFound => StorageError::NotFound {
+            entity: "resource lease".to_string(),
+            id: String::new(),
+        },
+        _ => crate::adapters::storage::sqlite::busy_as_conflict(error),
     }
 }
 
@@ -175,6 +187,23 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             .await
             .map_err(|error| busy_as_conflict(error).into_lock(task_id.to_string()))?;
         Ok(released)
+    }
+
+    async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT key, owner_task_id, expires_at FROM resource_locks ORDER BY key, owner_task_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(rows
+            .into_iter()
+            .map(|(key, owner_task_id, expires_at)| ResourceLeaseStatus {
+                key,
+                owner_task_id,
+                expires_at_millis: expires_at.max(0) as u64,
+            })
+            .collect())
     }
 }
 

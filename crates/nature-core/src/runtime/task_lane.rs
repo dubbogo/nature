@@ -87,6 +87,7 @@ struct TaskLaneInner {
     state: Arc<std::sync::Mutex<SchedulerState>>,
     running: Arc<std::sync::Mutex<HashMap<TaskId, Arc<RunningTask>>>>,
     completion: Arc<Notify>,
+    limits: Arc<HashMap<TaskClass, usize>>,
 }
 
 impl Drop for TaskLaneInner {
@@ -184,16 +185,17 @@ impl TaskLane {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let notify = Arc::new(Notify::new());
         let state = Arc::new(std::sync::Mutex::new(SchedulerState::default()));
-        let limits = HashMap::from([
+        let limits = Arc::new(HashMap::from([
             (TaskClass::Fast, fast),
             (TaskClass::Workspace, workspace),
             (TaskClass::Heavy, heavy),
-        ]);
+        ]));
         let running_tasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let completion = Arc::new(Notify::new());
+        let scheduler_limits = Arc::clone(&limits);
         tokio::spawn(run_scheduler(
             runner,
-            limits,
+            (*scheduler_limits).clone(),
             command_rx,
             Arc::clone(&notify),
             Arc::clone(&state),
@@ -207,6 +209,7 @@ impl TaskLane {
                 state,
                 running: running_tasks,
                 completion,
+                limits: Arc::clone(&limits),
             }),
         })
     }
@@ -289,7 +292,60 @@ impl TaskLane {
             }
         }
     }
+
+    /// Returns a sanitized queue view for runtime monitoring.
+    pub fn queue_metrics(&self) -> crate::runtime::status_monitor::RuntimeQueue {
+        crate::runtime::status_monitor::RuntimeQueue::new(Arc::new(TaskLaneQueueState {
+            state: Arc::clone(&self.inner.state),
+            running: Arc::clone(&self.inner.running),
+            limits: Arc::clone(&self.inner.limits),
+        }))
+    }
 }
+
+#[derive(Debug)]
+struct TaskLaneQueueState {
+    state: Arc<std::sync::Mutex<SchedulerState>>,
+    running: Arc<std::sync::Mutex<HashMap<TaskId, Arc<RunningTask>>>>,
+    limits: Arc<HashMap<TaskClass, usize>>,
+}
+
+impl crate::runtime::status_monitor::RuntimeQueueState for TaskLaneQueueState {
+    fn pending_submissions(&self) -> u64 {
+        let scheduler = self.state.lock().expect("scheduler state is valid");
+        scheduler.pending_submissions as u64
+    }
+
+    fn queued(&self) -> u64 {
+        let scheduler = self.state.lock().expect("scheduler state is valid");
+        scheduler.queued.len() as u64
+    }
+
+    fn running(&self) -> u64 {
+        let running = self.running.lock().expect("running task state is valid");
+        running.len() as u64
+    }
+
+    fn capacity(&self) -> [u64; 3] {
+        let fast = self
+            .limits
+            .get(&TaskClass::Fast)
+            .copied()
+            .unwrap_or_default();
+        let workspace = self
+            .limits
+            .get(&TaskClass::Workspace)
+            .copied()
+            .unwrap_or_default();
+        let heavy = self
+            .limits
+            .get(&TaskClass::Heavy)
+            .copied()
+            .unwrap_or_default();
+        [fast as u64, workspace as u64, heavy as u64]
+    }
+}
+
 async fn run_scheduler(
     runner: Arc<dyn TaskRunner>,
     limits: HashMap<TaskClass, usize>,

@@ -23,6 +23,7 @@ use super::errors::{
 use super::events::AgentEvent;
 use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
 use super::models::{ApprovalId, AttemptId, EffortTier, Lane, OperationId, TaskId, TaskStatus};
+pub use super::monitoring::{ResourceLeaseStatus, RuntimeSnapshot, RuntimeSnapshotError};
 use super::permissions::{PermissionDecision, PermissionRequest};
 
 /// Parameters for creating a Session.
@@ -378,6 +379,12 @@ pub trait ResourceLockRepository: Send + Sync {
 
     /// Releases every lock owned by `task_id`.
     async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError>;
+
+    /// Returns all currently held resource leases in stable key order.
+    ///
+    /// This is a read-only monitoring view. Expired entries are removed only by acquisition,
+    /// so callers should compare `expires_at_millis` with their own clock.
+    async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError>;
 }
 
 /// Durable approval record.
@@ -661,4 +668,15 @@ pub struct ReconciliationReport {
 pub trait StartupReconciliation: Send + Sync {
     /// Reconciles the whole ledger in one idempotent pass. A failure fails startup.
     async fn reconcile_on_startup(&self) -> Result<ReconciliationReport, StorageError>;
+}
+
+/// Read-only runtime monitoring boundary (spec section 17.6).
+///
+/// Implementations aggregate existing repositories and queue state. The returned snapshot must
+/// contain only sanitized operational data; persistence payloads and provider output never cross
+/// this boundary.
+#[async_trait::async_trait]
+pub trait RuntimeMonitoring: Send + Sync {
+    /// Builds a sanitized runtime status snapshot.
+    async fn snapshot(&self) -> Result<RuntimeSnapshot, RuntimeSnapshotError>;
 }
