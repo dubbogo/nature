@@ -317,7 +317,7 @@ async fn b01_confirmed_success_queues_and_persists_all_records() {
     assert_eq!(event.0, "operation_review_ConfirmedSuccess");
     assert_eq!(
         event.1,
-        r#"{"operation_id":"operation","review_id":"review","outcome":"ConfirmedSuccess","evidence_type":"ReadOnlyExternalQuery","evidence_ref":"external:query:1"}"#
+        r#"{"operation_id":"operation","review_id":"review","reviewer":"operator","outcome":"ConfirmedSuccess","evidence_type":"ReadOnlyExternalQuery","evidence_ref":"external:query:1"}"#
     );
     assert_eq!(event.2, 2);
 
@@ -392,7 +392,7 @@ async fn c01_manual_closure_writes_audit_before_releasing_resources() {
             .fetch_one(&pool)
             .await
             .expect("load manual closure event");
-    assert!(!event.contains("sha256:reviewer-digest"));
+    assert!(event.contains(r#""reviewer":"sha256:reviewer-digest""#));
     assert!(event.contains(r#""evidence_type":"HumanVoucher""#));
     assert!(event.contains(r#""evidence_ref":"voucher:sha256:evidence-digest""#));
     assert_eq!(resource_counts(&pool).await, (0, 0, 0));
@@ -589,14 +589,13 @@ async fn c05_review_event_omits_sensitive_content() {
             .await
             .expect("load review event");
 
-    assert!(!event.contains("sha256:reviewer-digest"));
     assert!(!event.contains("credential"));
     assert!(!event.contains("prompt"));
     assert!(!event.contains("model output"));
     assert!(!event.contains("C:\\secure\\path"));
     assert_eq!(
         event,
-        r#"{"operation_id":"operation","review_id":"review","outcome":"ConfirmedFailure","evidence_type":"HumanVoucher","evidence_ref":"voucher:sha256:evidence-digest"}"#
+        r#"{"operation_id":"operation","review_id":"review","reviewer":"sha256:reviewer-digest","outcome":"ConfirmedFailure","evidence_type":"HumanVoucher","evidence_ref":"voucher:sha256:evidence-digest"}"#
     );
 }
 

@@ -167,6 +167,7 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         let event_payload = serde_json::json!({
             "operation_id": review.operation_id.as_str(),
             "review_id": review.review_id.as_str(),
+            "reviewer": review.reviewer,
             "outcome": review.outcome.as_str(),
             "evidence_type": review.evidence_type.as_str(),
             "evidence_ref": review.evidence_ref,
