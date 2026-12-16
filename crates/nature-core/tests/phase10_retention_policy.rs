@@ -21,16 +21,16 @@ fn valid_input() -> OperationRetentionPolicyInput {
 fn valid_policy_preserves_fields_and_endpoint() {
     let policy = valid_input().validate().unwrap();
 
-    assert_eq!(policy.retention_duration_millis, 1_000);
+    assert_eq!(policy.retention_duration_millis(), 1_000);
     assert_eq!(
-        policy.window_origin,
+        policy.window_origin(),
         OperationRetentionWindowOrigin::InjectedClock {
             timestamp_millis: 42
         }
     );
-    assert_eq!(policy.window_endpoint_millis, 1_042);
+    assert_eq!(policy.window_endpoint_millis(), 1_042);
     assert_eq!(
-        policy.action,
+        policy.action(),
         OperationRetentionAction::EraseReferencedPayloads
     );
 }

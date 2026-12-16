@@ -729,16 +729,37 @@ pub struct OperationRetentionPolicyInput {
 }
 
 /// Deterministic, validated form of an [`OperationRetentionPolicyInput`].
+///
+/// Construction is intentionally private: a policy can exist only after
+/// [`OperationRetentionPolicyInput::validate`] has accepted every field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationRetentionPolicy {
-    /// Exactly the supplied positive retention duration.
-    pub retention_duration_millis: u64,
-    /// Exactly the supplied trusted origin source and timestamp.
-    pub window_origin: OperationRetentionWindowOrigin,
-    /// Representable epoch-millisecond endpoint produced by checked addition.
-    pub window_endpoint_millis: u64,
-    /// Exactly the supplied erasure action.
-    pub action: OperationRetentionAction,
+    retention_duration_millis: u64,
+    window_origin: OperationRetentionWindowOrigin,
+    window_endpoint_millis: u64,
+    action: OperationRetentionAction,
+}
+
+impl OperationRetentionPolicy {
+    /// Returns exactly the validated positive retention duration.
+    pub fn retention_duration_millis(&self) -> u64 {
+        self.retention_duration_millis
+    }
+
+    /// Returns the validated trusted origin source and timestamp.
+    pub fn window_origin(&self) -> OperationRetentionWindowOrigin {
+        self.window_origin
+    }
+
+    /// Returns the representable epoch-millisecond endpoint produced by checked addition.
+    pub fn window_endpoint_millis(&self) -> u64 {
+        self.window_endpoint_millis
+    }
+
+    /// Returns the validated erasure action.
+    pub fn action(&self) -> OperationRetentionAction {
+        self.action
+    }
 }
 
 impl OperationRetentionPolicyInput {
@@ -748,6 +769,34 @@ impl OperationRetentionPolicyInput {
     /// endpoint is computed with checked addition, so no duration or timestamp is truncated.
     /// Failure means no validated policy exists; callers must stop before planning, audit
     /// events, transactions or side effects.
+    ///
+    /// ```compile_fail
+    /// use nature_core::contracts::errors::OperationRetentionError;
+    /// use nature_core::contracts::models::{
+    ///     OperationRetentionAction, OperationRetentionWindowOrigin,
+    /// };
+    /// use nature_core::contracts::ports::{
+    ///     OperationRetentionPolicy, OperationRetentionPolicyInput,
+    /// };
+    ///
+    /// let policy: OperationRetentionPolicy = OperationRetentionPolicyInput {
+    ///     retention_duration_millis: 1_000,
+    ///     window_origin: OperationRetentionWindowOrigin::InjectedClock {
+    ///         timestamp_millis: 42,
+    ///     },
+    ///     action: Some(OperationRetentionAction::EraseReferencedPayloads),
+    /// }
+    /// .validate()
+    /// .map_err(OperationRetentionError::from)
+    /// .unwrap();
+    ///
+    /// let _ = OperationRetentionPolicy {
+    ///     retention_duration_millis: policy.retention_duration_millis(),
+    ///     window_origin: policy.window_origin(),
+    ///     window_endpoint_millis: policy.window_endpoint_millis(),
+    ///     action: policy.action(),
+    /// };
+    /// ```
     pub fn validate(&self) -> Result<OperationRetentionPolicy, OperationRetentionError> {
         if self.retention_duration_millis == 0 {
             return Err(OperationRetentionError::NonPositiveDuration);
