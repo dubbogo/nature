@@ -197,6 +197,18 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## 固定门禁（每个阶段都必须绿）
 
+## Phase 12 — Host Integration Boundary
+
+当前状态：契约待实现。
+
+- 基于 [RFC 0127](docs/rfcs/0127-phase12-host-integration-boundary.md) 定义可信宿主编排
+  Phase 9～11 契约的稳定集成边界。
+- 交付 trusted-host orchestration request / status contract、durable reservation repository Port
+  与 outcome persistence Port（仅契约）。
+- Repository 失败不得授予执行权；同一 attempt 幂等；绑定冲突拒绝；`Unknown` 永久不可重新授权。
+- 本阶段仍不实现宿主认证授权、目标选择、不可逆删除、存储 schema、执行器、调度器、HTTP API、
+  CLI 或 SDK。
+
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
 
 - 运行：根目录 `cargo run --locked --quiet -p nature-archcheck`；子树或任意目录用 `nature-archcheck --root <dir>`。

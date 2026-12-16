@@ -1771,6 +1771,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Trusted Host Integration | Runtime domain contracts | Phase 9（不新增身份存储、认证协议、权限模型、存储驱动或外部集成依赖） |
 | Review Retention Boundary | Runtime domain contracts | Phase 10（不新增依赖、存储 schema、后台清理、HTTP API、CLI、SDK、外部副作用或部署能力） |
 | Retention Execution Outcome Boundary | Runtime domain contracts | Phase 11（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
+| Host Integration Boundary | Runtime domain contracts | Phase 12（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2043,6 +2044,23 @@ Phase 11 只定义契约与验收边界，不在契约 PR 中实现产品代码�
 policy 与 sanitized plan，不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、
 默认保留策略、HTTP API、CLI、SDK、Agent Engine、权限模型或部署能力。
 
+### Phase 12：Host Integration Boundary
+
+目标：定义可信宿主组合 Phase 9～11 边界的只编排契约。宿主负责认证、授权、目标选择、
+不可逆删除和失败证据；Runtime 只接受已信任请求，校验 plan 与 attempt binding，把 durable
+reservation 与 outcome 记录委托给宿主 Repository Port，并提供只读状态投影。
+
+交付：
+
+- Trusted-host orchestration request / status contract。
+- Durable reservation repository Port（仅契约，不落库）。
+- Outcome persistence Port（仅契约，不落库）。
+- 不改写 review facts、不改 Task 状态、不自动重试 `Unknown` 的编排服务。
+- Phase 12 收口报告。
+
+Phase 12 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
+HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2254,6 +2272,19 @@ policy 与 sanitized plan，不新增依赖、存储 schema、迁移、Runtime �
 - `Succeeded` 与 `Failed` 只表示宿主已实际核验的结果，宿主必须保留足够的失败证据供人工处理；
   最小审查记录不得被清除执行结果覆盖或删除。
 - Phase 11 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
+  HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
+
+### 17.12 Phase 12
+
+- 未认证或未授权的宿主请求不得进入 orchestration service。
+- Orchestration service 在获取执行权前必须完成 plan 与 attempt binding 校验。
+- Durable reservation 必须由宿主 Repository Port 持久化；Repository 失败不得授予执行权。
+- 同一 attempt id 的重复请求必须返回既有 reservation 决策，不得创建第二条记录或触发第二次外部删除。
+- 绑定冲突必须拒绝，且不得调用 Repository 写入。
+- `Unknown` outcome 永久阻止重新获取执行权；`Succeeded` / `Failed` 只能由宿主显式提交且仅记录一次。
+- 状态查询为只读，不得修改 reservation、outcome、review facts 或 Task 状态。
+- 真实宿主认证授权、目标选择、不可逆删除、失败证据正文、持久化 Adapter 和部署路径均为 `NOT_RUN`。
+- Phase 12 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
   HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
 
 ## 18. Phase 0 执行任务
