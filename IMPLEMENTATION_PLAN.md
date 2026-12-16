@@ -165,6 +165,20 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 复用 Phase 8 `BEGIN IMMEDIATE` 原子事务、审计事件与资源清理；`ManuallyClosed` 保持 `Unknown`。
 - 架构门禁 phase 升级到 9，并新增 allow / deny 语料。
 
+## Phase 10 — Operation Review 保留与清除边界
+
+当前状态：Phase 10 实现与测试已交付，收口见
+[docs/PHASE10_REPORT.md](docs/PHASE10_REPORT.md)。
+
+- `OperationRetentionPolicyInput::validate` 在 Port 前拒绝非正 duration、越界 origin/endpoint、
+  endpoint 溢出与缺失动作；validated policy 不可绕过校验构造。
+- `OperationRetentionHostService::plan` 输出确定性、sanitized 的宿主清除计划，且无 storage、
+  audit/outbox、Task state、scheduler、executor 或 external side effect。
+- 计划只描述 reviewed Operation referenced payloads 与 host-held payload reference target shape；
+  宿主继续拥有认证、授权、策略版本、目标选择、计划记录、执行、结果核验和失败升级。
+- 认证/授权宿主执行、目标选择、存储或引用载荷删除、失败注入与外部副作用均为 `NOT_RUN` 边界，
+  不属于本阶段交付。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
