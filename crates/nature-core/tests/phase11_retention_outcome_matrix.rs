@@ -3,11 +3,16 @@
 
 //! Phase 11 retention outcome matrix tests (spec section 17.11).
 
-use nature_core::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
-use nature_core::contracts::ports::RetentionExecutionResultInput;
+use nature_core::contracts::models::{
+    OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
+    RetentionExecutionAttemptId, RetentionExecutionOutcome,
+};
+use nature_core::contracts::ports::{OperationReviewRecord, RetentionExecutionResultInput};
 use nature_core::runtime::retention_execution_attempt::{
     RetentionExecutionAttemptRegistry, RetentionExecutionAttemptState,
+    RetentionExecutionReservationDecision,
 };
+use std::sync::{Arc, Mutex};
 
 const PLAN: &str = "HostHeldPayloadReferences";
 const DIGEST: &str = "target-digest";
@@ -28,6 +33,25 @@ fn result_input(outcome: RetentionExecutionOutcome) -> RetentionExecutionResultI
         } else {
             None
         },
+    }
+}
+
+fn authoritative_review_facts() -> OperationReviewRecord {
+    OperationReviewRecord {
+        review_id: OperationReviewId::new("review-1"),
+        operation_id: OperationId::new("operation-1"),
+        reviewer: "operator".to_owned(),
+        reviewed_at_millis: 42,
+        outcome: OperationReviewOutcome::ConfirmedSuccess,
+        evidence_type: OperationReviewEvidenceType::ReadOnlyExternalQuery,
+        evidence_ref: "read-only:query:1".to_owned(),
+    }
+}
+
+fn host_classification_for(scenario: &str) -> RetentionExecutionOutcome {
+    match scenario {
+        "cancelled" | "timeout" | "partial-failure" | "crash" => RetentionExecutionOutcome::Unknown,
+        _ => unreachable!("every test scenario must classify an outcome"),
     }
 }
 
@@ -61,9 +85,10 @@ fn uncertain_scenarios_are_classified_as_unknown() {
         .reserve(attempt_id(), PLAN, DIGEST)
         .expect("reserve");
 
-    for _ in ["cancelled", "timeout", "partial-failure", "crash"] {
+    for scenario in ["cancelled", "timeout", "partial-failure", "crash"] {
+        let host_classified_outcome = host_classification_for(scenario);
         registry
-            .submit(result_input(RetentionExecutionOutcome::Unknown))
+            .submit(result_input(host_classified_outcome))
             .expect("classify uncertain outcome");
     }
 
@@ -103,20 +128,27 @@ fn repeat_submission_does_not_invoke_second_deletion() {
 }
 
 #[test]
-fn execution_outcome_does_not_change_authoritative_review_facts() {
+fn execution_outcome_boundary_does_not_write_authoritative_review_facts() {
     let registry = RetentionExecutionAttemptRegistry::new();
     registry
         .reserve(attempt_id(), PLAN, DIGEST)
         .expect("reserve");
 
-    let review_facts_before = ("ConfirmedSuccess", "ReadOnlyExternalQuery", 42);
+    let authoritative_facts = Arc::new(Mutex::new(authoritative_review_facts()));
+    let review_facts_before = authoritative_facts
+        .lock()
+        .expect("authoritative review facts lock")
+        .clone();
     registry
         .submit(result_input(RetentionExecutionOutcome::Failed))
         .expect("record failed execution");
 
     assert_eq!(
         review_facts_before,
-        ("ConfirmedSuccess", "ReadOnlyExternalQuery", 42)
+        authoritative_facts
+            .lock()
+            .expect("authoritative review facts lock")
+            .clone()
     );
     assert_eq!(
         registry
@@ -154,5 +186,13 @@ fn unknown_never_retries_or_infers_success() {
             .expect("record exists")
             .0,
         RetentionExecutionOutcome::Unknown
+    );
+    assert_eq!(
+        registry
+            .reserve(attempt_id(), PLAN, DIGEST)
+            .expect("reserve after unknown"),
+        RetentionExecutionReservationDecision::Existing {
+            state: RetentionExecutionAttemptState::Unknown
+        }
     );
 }

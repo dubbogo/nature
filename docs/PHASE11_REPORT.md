@@ -31,9 +31,9 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 | --- | --- | --- | --- |
 | A-01 | `Succeeded` 仅显式记录 | PASS | `phase11_retention_outcome_matrix` |
 | A-02 | `Failed` 携带 sanitized failure reason | PASS | `phase11_retention_execution_outcome` / matrix |
-| A-03 | 取消、超时、部分失败、崩溃归 `Unknown` | PASS | `phase11_retention_outcome_matrix` |
+| A-03 | Runtime 接受宿主显式提交的 `Unknown` 并保持不可重试 | PASS | `phase11_retention_outcome_matrix` |
 | A-04 | 重复提交不产生第二次执行权 | PASS | reservation / matrix tests |
-| A-05 | 权威 review facts 不被覆盖 | PASS | matrix test 保持 review facts 对照不变 |
+| A-05 | 权威 review facts 不被 Runtime outcome API 写入 | PASS | 架构边界：`RetentionExecutionAttemptRegistry` 不持有 review facts；真实宿主持久化集成为 `NOT_RUN` |
 | A-06 | 实施计划与报告同步 | PASS | `IMPLEMENTATION_PLAN.md` 与本文件 |
 | A-07 | 四项门禁 | PASS | 见「验证命令」 |
 | A-08 | 真实宿主边界 | NOT_RUN | 见「NOT_RUN 边界」 |
@@ -81,3 +81,5 @@ surface 无关；权威 workspace 测试结论采用同 commit 的 Linux main CI
 | 真实宿主失败证据正文 | NOT_RUN |
 | 存储持久化 reservation/outcome | NOT_RUN |
 | Runtime executor / scheduler / API / CLI / SDK | NOT_RUN |
+| 可信宿主的取消 / 超时 / 部分失败 / 崩溃分类行为 | NOT_RUN |
+| 真实权威 review facts 存储与 execution outcome 集成 | NOT_RUN |
