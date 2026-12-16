@@ -250,6 +250,12 @@ pub enum StorageError {
         /// Why the fused transaction refused to start the side effect.
         reason: String,
     },
+    /// An Operation review violated the append-only, state-matching review contract.
+    #[error("operation review rejected: {reason}")]
+    OperationReviewRejected {
+        /// Why the review request was not accepted.
+        reason: String,
+    },
     /// The one-shot ticket is missing, expired, already consumed or not bound to this call.
     #[error("ticket is invalid, expired or already consumed")]
     TicketInvalidOrConsumed,

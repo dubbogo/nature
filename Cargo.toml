@@ -22,7 +22,7 @@ repository = "https://github.com/dubbogo/nature"
 # introduces the new phase's dependencies, together with the allowlist table in
 # tools/archcheck/src/lib.rs.
 [workspace.metadata.nature]
-phase = 7
+phase = 8
 
 # Phase 2 dependency scope (spec §16): the Phase 1 set plus MCP and the Scoped Token CSPRNG.
 # sqlx / axum / sha2 are introduced with their own phases. `reqwest` belongs to the model-provider

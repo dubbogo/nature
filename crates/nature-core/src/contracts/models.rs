@@ -227,8 +227,145 @@ id_newtype!(TaskId, "Task");
 id_newtype!(SessionId, "Agent session");
 id_newtype!(AttemptId, "Task attempt");
 id_newtype!(OperationId, "Side-effect operation");
+id_newtype!(OperationReviewId, "Operation review");
 id_newtype!(ApprovalId, "Approval");
 id_newtype!(MemoryId, "Memory record");
+
+/// Human review status of an uncertain side-effect operation (spec §11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum OperationReviewStatus {
+    /// No human review has been persisted.
+    Unreviewed,
+    /// Evidence proves that the uncertain side effect succeeded.
+    ConfirmedSuccess,
+    /// Evidence proves that the uncertain side effect failed.
+    ConfirmedFailure,
+    /// A human decided not to continue chasing the uncertain side effect.
+    ManuallyClosed,
+}
+
+impl OperationReviewStatus {
+    /// Every status, for exhaustive traversal and tests.
+    pub const ALL: [Self; 4] = [
+        Self::Unreviewed,
+        Self::ConfirmedSuccess,
+        Self::ConfirmedFailure,
+        Self::ManuallyClosed,
+    ];
+
+    /// Stable string form used by persistence and events.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreviewed => "Unreviewed",
+            Self::ConfirmedSuccess => "ConfirmedSuccess",
+            Self::ConfirmedFailure => "ConfirmedFailure",
+            Self::ManuallyClosed => "ManuallyClosed",
+        }
+    }
+
+    /// Parses the stable persisted string form.
+    ///
+    /// Unknown values are corruption or invalid database contents; only this module owns the
+    /// mapping between the enum and its persistence representation.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
+impl fmt::Display for OperationReviewStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Human conclusion for an uncertain side-effect operation (spec §11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum OperationReviewOutcome {
+    /// Evidence proves that the uncertain side effect succeeded.
+    ConfirmedSuccess,
+    /// Evidence proves that the uncertain side effect failed.
+    ConfirmedFailure,
+    /// A human decided not to continue chasing the uncertain side effect.
+    ManuallyClosed,
+}
+
+impl OperationReviewOutcome {
+    /// Every outcome, for exhaustive traversal and tests.
+    pub const ALL: [Self; 3] = [
+        Self::ConfirmedSuccess,
+        Self::ConfirmedFailure,
+        Self::ManuallyClosed,
+    ];
+
+    /// Stable string form used by persistence and events.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedSuccess => "ConfirmedSuccess",
+            Self::ConfirmedFailure => "ConfirmedFailure",
+            Self::ManuallyClosed => "ManuallyClosed",
+        }
+    }
+
+    /// Parses the stable persisted string form.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|outcome| outcome.as_str() == value)
+    }
+}
+
+impl fmt::Display for OperationReviewOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Human-review evidence allowed by the Phase 8 contract (spec §11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum OperationReviewEvidenceType {
+    /// A read-only query against the external system.
+    ReadOnlyExternalQuery,
+    /// A query for the result of an explicitly idempotent side effect.
+    IdempotentResultQuery,
+    /// A human voucher bound to the operation context.
+    HumanVoucher,
+}
+
+impl OperationReviewEvidenceType {
+    /// Every evidence type, for exhaustive traversal and tests.
+    pub const ALL: [Self; 3] = [
+        Self::ReadOnlyExternalQuery,
+        Self::IdempotentResultQuery,
+        Self::HumanVoucher,
+    ];
+
+    /// Stable string form used by persistence and events.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnlyExternalQuery => "ReadOnlyExternalQuery",
+            Self::IdempotentResultQuery => "IdempotentResultQuery",
+            Self::HumanVoucher => "HumanVoucher",
+        }
+    }
+
+    /// Parses the stable persisted string form.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|evidence_type| evidence_type.as_str() == value)
+    }
+}
+
+impl fmt::Display for OperationReviewEvidenceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Kind of Engine behind an id (spec §2.2).
 ///

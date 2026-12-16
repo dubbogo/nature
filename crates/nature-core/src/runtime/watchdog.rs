@@ -102,6 +102,7 @@ fn map_storage_error(error: &StorageError) -> String {
         StorageError::NotFound { entity, id } => format!("{entity} {id} not found"),
         StorageError::Corrupt { reason } => reason.clone(),
         StorageError::PreconditionFailed { reason } => reason.clone(),
+        StorageError::OperationReviewRejected { reason } => reason.clone(),
         StorageError::TicketInvalidOrConsumed => "ticket invalid".to_string(),
     }
 }
