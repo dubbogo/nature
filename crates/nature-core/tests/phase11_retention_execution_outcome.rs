@@ -58,6 +58,13 @@ fn missing_outcome_is_never_success() {
 #[test]
 fn timestamp_must_fit_epoch_milliseconds() {
     let mut input = valid_input();
+    input.completed_at_millis = 0;
+    assert_eq!(
+        input.validate(),
+        Err(OperationRetentionError::ExecutionTimestampOutOfRange)
+    );
+
+    input = valid_input();
     input.completed_at_millis = i64::MAX as u64 + 1;
     assert_eq!(
         input.validate(),

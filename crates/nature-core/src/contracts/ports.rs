@@ -863,7 +863,7 @@ impl RetentionExecutionResultInput {
             256,
         )?;
         validate_retention_execution_field("sanitized_plan", &self.sanitized_plan, 4096)?;
-        if i64::try_from(self.completed_at_millis).is_err() {
+        if self.completed_at_millis == 0 || i64::try_from(self.completed_at_millis).is_err() {
             return Err(OperationRetentionError::ExecutionTimestampOutOfRange);
         }
         self.outcome
