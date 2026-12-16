@@ -44,13 +44,17 @@ async fn insert_task_if_missing(
     status: &str,
     now: i64,
 ) -> Result<(), StorageError> {
-    sqlx::query("INSERT OR IGNORE INTO tasks (id, status, updated_at) VALUES (?, ?, ?)")
-        .bind(task_id.as_str())
-        .bind(status)
-        .bind(now)
-        .execute(tx)
-        .await
-        .map_err(map_row)?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO tasks (id, status, updated_at, created_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(task_id.as_str())
+    .bind(status)
+    .bind(now)
+    .bind(now)
+    .execute(tx)
+    .await
+    .map_err(map_row)?;
     Ok(())
 }
 
@@ -176,13 +180,16 @@ impl TaskRepository for SqliteTaskLedger {
 
     async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        let inserted = sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, ?)")
-            .bind(task.task_id.as_str())
-            .bind(task.status.as_str())
-            .bind(task.created_at_millis as i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_row)?;
+        let inserted = sqlx::query(
+            "INSERT INTO tasks (id, status, updated_at, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(task.task_id.as_str())
+        .bind(task.status.as_str())
+        .bind(task.created_at_millis as i64)
+        .bind(task.created_at_millis as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
         if inserted.rows_affected() != 1 {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::Conflict {
@@ -200,7 +207,7 @@ impl TaskRepository for SqliteTaskLedger {
 
     async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
         let row = sqlx::query_as::<_, (String, String, i64, i64)>(
-            "SELECT id, status, updated_at, updated_at FROM tasks WHERE id = ?",
+            "SELECT id, status, created_at, updated_at FROM tasks WHERE id = ?",
         )
         .bind(task_id.as_str())
         .fetch_optional(&self.pool)
@@ -214,8 +221,8 @@ impl TaskRepository for SqliteTaskLedger {
 
     async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
         let rows = sqlx::query_as::<_, (String, String, i64, i64)>(
-            "SELECT id, status, updated_at, updated_at FROM tasks \
-             ORDER BY updated_at ASC, id ASC",
+            "SELECT id, status, created_at, updated_at FROM tasks \
+             ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await
@@ -225,7 +232,7 @@ impl TaskRepository for SqliteTaskLedger {
 }
 
 fn task_record(
-    (id, status, updated_at, created_at): (String, String, i64, i64),
+    (id, status, created_at, updated_at): (String, String, i64, i64),
 ) -> Result<TaskRecord, StorageError> {
     let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
         reason: format!("task {id} has unknown status '{status}'"),

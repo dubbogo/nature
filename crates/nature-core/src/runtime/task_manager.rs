@@ -42,11 +42,7 @@ impl TaskManager {
         created_at_millis: u64,
     ) -> Result<TaskRecord, TaskError> {
         validate_task_id(&task_id)?;
-        if created_at_millis == 0 {
-            return Err(TaskError::InvalidRequest {
-                reason: "created_at_millis must be greater than zero".to_string(),
-            });
-        }
+        validate_timestamp(created_at_millis)?;
 
         self.repository
             .create(CreateTaskRequest {
@@ -79,11 +75,7 @@ impl TaskManager {
         cancelled_at_millis: u64,
     ) -> Result<TaskRecord, TaskError> {
         validate_task_id(task_id)?;
-        if cancelled_at_millis == 0 {
-            return Err(TaskError::InvalidRequest {
-                reason: "cancelled_at_millis must be greater than zero".to_string(),
-            });
-        }
+        validate_timestamp(cancelled_at_millis)?;
         let task = self.get(task_id).await?;
         if !is_allowed(task.status, TaskStatus::Cancelled) {
             return Err(TaskError::IllegalTransition {
@@ -125,6 +117,15 @@ fn validate_task_id(task_id: &TaskId) -> Result<(), TaskError> {
     if value.len() > limit {
         return Err(TaskError::InvalidRequest {
             reason: format!("task_id must not exceed {limit} bytes"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_timestamp(timestamp_millis: u64) -> Result<(), TaskError> {
+    if timestamp_millis == 0 || timestamp_millis > i64::MAX as u64 {
+        return Err(TaskError::InvalidRequest {
+            reason: "timestamp_millis must be between 1 and i64::MAX".to_string(),
         });
     }
     Ok(())
