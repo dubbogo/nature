@@ -17,4 +17,5 @@ pub mod service_lifecycle;
 pub mod status_monitor;
 pub mod task_lane;
 pub mod task_manager;
+pub mod tool_ledger;
 pub mod watchdog;

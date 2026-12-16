@@ -179,6 +179,12 @@ pub enum ToolError {
     /// No executor is available to run calls at all.
     #[error("no tool executor is available")]
     Unavailable,
+    /// A side-effect call was refused because its ledger binding could not be proven.
+    #[error("tool {tool} denied: durable operation binding is unavailable")]
+    LedgerBindingUnavailable {
+        /// Normalized tool name.
+        tool: String,
+    },
 }
 
 /// Task state machine and lifecycle errors.

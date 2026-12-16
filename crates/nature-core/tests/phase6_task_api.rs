@@ -56,6 +56,18 @@ async fn task_api_rejects_invalid_requests_and_missing_tasks() {
         Err(TaskError::InvalidRequest { .. })
     ));
     assert!(matches!(
+        manager.create(TaskId::new("../task"), 1).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        manager.create(TaskId::new("task with space"), 1).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        manager.create(TaskId::new("task__id"), 1).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
         manager.create(TaskId::new("task"), 0).await,
         Err(TaskError::InvalidRequest { .. })
     ));

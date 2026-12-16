@@ -280,7 +280,8 @@ fn registered_engines(config: &Config) -> Vec<Arc<dyn AgentEnginePort>> {
         let llm_config = llm_config_from(settings);
         let engine_id = llm_engine_id(llm_config.provider_kind());
         let engine_id = format!("{engine_id}:{name}");
-        match ModelProviderEngine::new(engine_id, llm_config, None) {
+        let tools = Arc::new(crate::runtime::tool_ledger::LedgerBoundToolExecutor);
+        match ModelProviderEngine::new(engine_id, llm_config, Some(tools)) {
             Ok(engine) => engines.push(Arc::new(engine)),
             Err(error) => {
                 tracing::error!(error = %error, "model-provider engine rejected by validation");
