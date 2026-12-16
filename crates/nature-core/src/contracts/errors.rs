@@ -250,6 +250,9 @@ pub enum StorageError {
         /// Why the fused transaction refused to start the side effect.
         reason: String,
     },
+    /// A retention attempt reservation is already bound to different execution inputs.
+    #[error("retention attempt reservation is already bound to different execution inputs")]
+    RetentionBindingConflict,
     /// An Operation review violated the append-only, state-matching review contract.
     #[error("operation review rejected: {reason}")]
     OperationReviewRejected {

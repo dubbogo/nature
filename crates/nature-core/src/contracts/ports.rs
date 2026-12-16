@@ -908,6 +908,32 @@ pub enum RetentionOrchestrationState {
     Unknown,
 }
 
+/// Result of asking the host repository for durable execution authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionOrchestrationReservationDecision {
+    /// The caller is the sole execution authority.
+    Granted,
+    /// The attempt already exists with this binding.
+    Existing {
+        /// Current repository state.
+        state: RetentionOrchestrationState,
+    },
+}
+
+/// Phase 12 durable retention attempt repository contract.
+///
+/// The host implementation must persist the reservation atomically before any irreversible
+/// deletion. This Port is domain-only and deliberately has no transaction handles or storage
+/// driver types.
+#[async_trait]
+pub trait RetentionOrchestrationRepository: Send + Sync {
+    /// Atomically requests durable execution authority for one attempt binding.
+    async fn reserve(
+        &self,
+        request: RetentionOrchestrationRequest,
+    ) -> Result<RetentionOrchestrationReservationDecision, StorageError>;
+}
+
 impl RetentionExecutionResultInput {
     /// Validates the result before it can reach any recording or retry decision boundary.
     ///

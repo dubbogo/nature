@@ -104,5 +104,6 @@ fn map_storage_error(error: &StorageError) -> String {
         StorageError::PreconditionFailed { reason } => reason.clone(),
         StorageError::OperationReviewRejected { reason } => reason.clone(),
         StorageError::TicketInvalidOrConsumed => "ticket invalid".to_string(),
+        StorageError::RetentionBindingConflict => "retention attempt binding conflict".to_string(),
     }
 }
