@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- **Phase 0～4 已交付；Phase 5 待开工**：`crates/nature-core` 已有契约层（`contracts/`）、
+- **Phase 0～5 已交付；Phase 6 待开工**：`crates/nature-core` 已有契约层（`contracts/`）、
   Task 状态机（`domain/task_fsm.rs`）、EffortRouter（`kernel/effort_router.rs`）、引擎路由策略
   （`kernel/routing.rs`）、工具名归一化（`kernel/tool_name.rs`）、fail-closed 权限策略
   （`kernel/permission.rs`）、Engine 注册表与路由器（`adapters/engines/`）、ACP Engine
@@ -17,7 +17,9 @@
   `llm:openai:chat` 或 `llm:openai-compatible:chat`）。Phase 3 已交付 Chat / Task 双 Lane
   （`runtime/chat_pool.rs`、`runtime/chat_lane.rs`、`runtime/task_lane.rs`），Phase 3 收口报告是
   `docs/PHASE3_REPORT.md`。Phase 4 已交付 SQLite 持久化、锁与审批、Operations Ledger 和
-  启动恢复，收口报告是 `docs/PHASE4_REPORT.md`。
+  启动恢复，收口报告是 `docs/PHASE4_REPORT.md`。Phase 5 已交付 4-slot Context Budget、
+  Markdown Memory、Git 审计、DLP / Forget / Archive、SQLite FTS5 派生索引和 Git Worktree Adapter，
+  收口报告是 `docs/PHASE5_REPORT.md`。
 - 不要声称某个未落地的 Phase 1+ 模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段与交付物，§18 是 Phase 0 当时的执行任务与验收命令（规格本身贯穿 Phase 0～6，不随阶段作废）。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
 
