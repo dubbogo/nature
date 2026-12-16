@@ -113,7 +113,7 @@ mod tests {
     use super::*;
     use crate::contracts::errors::StorageError;
     use crate::contracts::models::{TaskId, TaskStatus};
-    use crate::contracts::ports::{TaskRepository, TaskTransition};
+    use crate::contracts::ports::{CreateTaskRequest, TaskRecord, TaskRepository, TaskTransition};
     use async_trait::async_trait;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -157,6 +157,18 @@ mod tests {
 
     #[async_trait]
     impl TaskRepository for SerializingRepository {
+        async fn create(&self, _task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+            unimplemented!()
+        }
+
+        async fn get(&self, _task_id: &TaskId) -> Result<TaskRecord, StorageError> {
+            unimplemented!()
+        }
+
+        async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
+            unimplemented!()
+        }
+
         async fn commit_transition(
             &self,
             transition: TaskTransition,

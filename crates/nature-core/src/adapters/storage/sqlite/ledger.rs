@@ -8,11 +8,11 @@
 use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
-use crate::contracts::models::{AttemptId, OperationId, TaskId};
+use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::ports::{
-    CommittedTaskTransition, OperationCompletion, OperationExecutionRequest, OperationRecord,
-    OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
-    StartupReconciliation, TaskRepository, TaskTransition,
+    CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
+    OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
+    StartupReconciliation, TaskRecord, TaskRepository, TaskTransition,
 };
 
 use super::{begin_immediate, busy_as_conflict};
@@ -44,13 +44,17 @@ async fn insert_task_if_missing(
     status: &str,
     now: i64,
 ) -> Result<(), StorageError> {
-    sqlx::query("INSERT OR IGNORE INTO tasks (id, status, updated_at) VALUES (?, ?, ?)")
-        .bind(task_id.as_str())
-        .bind(status)
-        .bind(now)
-        .execute(tx)
-        .await
-        .map_err(map_row)?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO tasks (id, status, updated_at, created_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(task_id.as_str())
+    .bind(status)
+    .bind(now)
+    .bind(now)
+    .execute(tx)
+    .await
+    .map_err(map_row)?;
     Ok(())
 }
 
@@ -132,11 +136,22 @@ impl TaskRepository for SqliteTaskLedger {
         transition: TaskTransition,
     ) -> Result<CommittedTaskTransition, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        insert_task_if_missing(&mut tx, &transition.task_id, transition.from.as_str(), 0).await?;
+        let timestamp_millis = i64::try_from(transition.timestamp_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "transition timestamp_millis exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        insert_task_if_missing(
+            &mut tx,
+            &transition.task_id,
+            transition.from.as_str(),
+            timestamp_millis,
+        )
+        .await?;
         let moved =
             sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
                 .bind(transition.to.as_str())
-                .bind(transition.timestamp_millis as i64)
+                .bind(timestamp_millis)
                 .bind(transition.task_id.as_str())
                 .bind(transition.from.as_str())
                 .execute(&mut *tx)
@@ -145,9 +160,9 @@ impl TaskRepository for SqliteTaskLedger {
                 .rows_affected();
         if moved != 1 {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::PreconditionFailed {
-                reason: format!(
-                    "task {} is not in status {}",
+            return Err(StorageError::Conflict {
+                resource: format!(
+                    "task {} transition from {}",
                     transition.task_id, transition.from
                 ),
             });
@@ -157,7 +172,7 @@ impl TaskRepository for SqliteTaskLedger {
             &transition.task_id,
             &transition.event_kind,
             &transition.event_payload,
-            transition.timestamp_millis as i64,
+            timestamp_millis,
         )
         .await?;
         write_outbox(
@@ -165,13 +180,96 @@ impl TaskRepository for SqliteTaskLedger {
             Some(&transition.outbox_event_id),
             Some(&transition.outbox_topic),
             &transition.event_payload,
-            transition.timestamp_millis as i64,
+            timestamp_millis,
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(CommittedTaskTransition {
             event_seq: event_seq as u64,
         })
+    }
+
+    async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let created_at_millis = i64::try_from(task.created_at_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "created_at_millis exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        let inserted = sqlx::query(
+            "INSERT INTO tasks (id, status, updated_at, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(task.task_id.as_str())
+        .bind(task.status.as_str())
+        .bind(created_at_millis)
+        .bind(created_at_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if inserted.rows_affected() != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("task {}", task.task_id),
+            });
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TaskRecord {
+            task_id: task.task_id,
+            status: task.status,
+            created_at_millis: task.created_at_millis,
+            updated_at_millis: task.created_at_millis,
+        })
+    }
+
+    async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT id, status, created_at, updated_at FROM tasks WHERE id = ?",
+        )
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        match row {
+            Some(row) => task_record(row),
+            None => Err(not_found(task_id)),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT id, status, created_at, updated_at FROM tasks \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(task_record).collect()
+    }
+}
+
+fn task_record(
+    (id, status, created_at, updated_at): (String, String, i64, i64),
+) -> Result<TaskRecord, StorageError> {
+    let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
+        reason: format!("task {id} has unknown status '{status}'"),
+    })?;
+    if updated_at < 0 || created_at < 0 {
+        return Err(StorageError::Corrupt {
+            reason: format!("task {id} has a negative timestamp"),
+        });
+    }
+    Ok(TaskRecord {
+        task_id: TaskId::new(id),
+        status,
+        created_at_millis: created_at as u64,
+        updated_at_millis: updated_at as u64,
+    })
+}
+
+fn not_found(task_id: &TaskId) -> StorageError {
+    StorageError::NotFound {
+        entity: "task".to_string(),
+        id: task_id.to_string(),
     }
 }
 

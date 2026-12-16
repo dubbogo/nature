@@ -146,6 +146,16 @@ impl TaskStatus {
     pub const fn is_suspended(self) -> bool {
         matches!(self, Self::NeedsHumanCheck)
     }
+
+    /// Parses the stable persisted string form.
+    ///
+    /// Unknown values are corruption rather than caller input: only this module owns the
+    /// mapping between the enum and its persistence representation.
+    pub fn parse(value: &str) -> Option<Self> {
+        TaskStatus::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
 }
 
 impl fmt::Display for TaskStatus {

@@ -196,6 +196,17 @@ pub enum TaskError {
         /// Status the caller wanted to enter.
         to: &'static str,
     },
+
+    /// A Task input violates a management API invariant.
+    #[error("invalid task request: {reason}")]
+    InvalidRequest {
+        /// Why the request was rejected.
+        reason: String,
+    },
+
+    /// Persistence rejected or could not complete the request.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 /// Persistence-layer errors.
