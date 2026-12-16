@@ -27,7 +27,8 @@
 6. Phase 0～4 构成第一个 MVP。
 7. Phase 0～6 构成第二版完整运行时；Phase 7 聚焦部署、观测与端到端发布准备。
 8. Phase 8 完成 Operation Ledger 人工核验与不确定副作用的 fail-closed 收口。
-9. Phase 0～8 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+9. Phase 9 为 Operation Review 定义可信宿主接入契约；认证、授权与身份脱敏由宿主拥有，运行时不新增身份存储或权限模型。
+10. Phase 0～9 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
 
 ## 2. 总体架构
 
@@ -1766,6 +1767,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | SSE Stream | futures-util + tokio-stream | Phase 6 |
 | Test Runner | cargo-nextest（待实施时核实） | Phase 7 |
 | Storage Driver | SQLite | Phase 8（仅 Operation Ledger 人工核验扩展；不引入新驱动） |
+| Trusted Host Integration | Runtime domain contracts | Phase 9（不新增身份存储、认证协议、权限模型、存储驱动或外部集成依赖） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -1974,6 +1976,25 @@ Phase 8 不新增外部副作用、Agent Engine、权限模型、HTTP API 或部
 自动重放或自动判定成败；人工核验必须给出 §11.4 允许的证据类型，并在持久化核验与收口后才能
 释放资源。
 
+### Phase 9：Operation Review 可信宿主边界
+
+交付：
+
+- 可信宿主接入契约：宿主先认证并授权操作者，再构造并校验 Phase 8 的
+  `OperationReviewRequest`。
+- 审查者身份边界：宿主把稳定用户标识、角色或有限显示名归约为非空、非空白且不泄露凭据、联系
+  信息、组织结构或敏感路径的脱敏身份；该映射不等于认证。
+- Port 前输入校验：核验 id、Operation id、Task id、核验结论、证据类型、证据引用、审查者身份
+  与 epoch 毫秒时间必须完整、类型正确、非空白，且证据引用不含证据正文、凭据、模型输出或敏感
+  路径。
+- 幂等与拒绝语义：`review_id` 是宿主生成的幂等键；失败事务不得留下持久化结果，提交后重复
+  `review_id` 和对已核验 Operation 的新核验都必须拒绝，写 Port 不返回首次结果。
+- Phase 9 收口报告。
+
+Phase 9 不新增 HTTP API、CLI、SDK、身份存储、认证协议、权限模型、外部副作用、Agent Engine、
+存储驱动或部署能力。它不改变 Phase 8 状态机、事务原子性、`Unknown` 禁止重放语义，也不允许宿主
+绕过 `OperationReviewRepository`、Task FSM 或事务护栏执行状态迁移或清理。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2133,6 +2154,22 @@ Phase 8 不新增外部副作用、Agent Engine、权限模型、HTTP API 或部
 - `ManuallyClosed` 后 Operation 保持 `Unknown`，禁止自动重放。
 - 核验事件只暴露脱敏审查者身份、证据类型和摘要/引用标识，不暴露证据正文、Prompt、模型输出、凭据或敏感路径。
 - Phase 8 不新增 HTTP API、Agent Engine、权限模型、部署能力或 Phase 7 之外的依赖。
+
+### 17.9 Phase 9
+
+- 可信宿主未认证、未授权或未生成脱敏审查者身份时，请求不得进入 Operation Review Repository。
+- 宿主校验拒绝空域标识、空白审查者身份、空白证据引用、非法核验结论、非法证据类型或不可表示
+  的 epoch 毫秒时间，且这些失败不得进入存储事务。
+- 合法请求复用 Phase 8 `BEGIN IMMEDIATE` 原子语义：核验写入、Operation 收口、Task FSM 迁移、
+  审计/可选 Outbox Event 与锁、票据、Approval 清理要么全部提交，要么全部回滚。
+- `ConfirmedSuccess` 仍只能进入 `Queued`；`ConfirmedFailure` 与 `ManuallyClosed` 仍只能进入
+  `Cancelled`；`ManuallyClosed` 后 Operation 保持 `Unknown`，禁止自动重放。
+- 同一 `review_id` 在事务失败后可安全重试，不得产生第二条持久化核验；提交后重复该 id 必须拒绝。
+- 对已核验 Operation 提交新 `review_id` 必须拒绝，且返回结果不得回放首次核验内容。
+- 宿主传给 Port 的载荷与核验事件不包含凭据、Token、Session 记录、完整 Prompt、模型输出、证据
+  正文或敏感路径。
+- Phase 9 不新增 HTTP API、CLI、SDK、身份存储、认证协议、权限模型、外部副作用、Agent Engine、
+  存储驱动或部署能力。
 
 ## 18. Phase 0 执行任务
 

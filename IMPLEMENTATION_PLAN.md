@@ -153,6 +153,17 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 未核验 `Unknown` 与 `Executing` Operation 阻止 Task 终态；人工核验后按 FSM 迁移并原子释放 Task 资源。
 - `ManuallyClosed` 保持 `Unknown`，继续禁止自动重放。
 
+## Phase 9 — Operation Review 可信宿主边界
+
+当前状态：契约已批准（APPROVED / STARTABLE），本阶段从 RFC 与规格契约开工，不在契约 PR 中实现
+产品代码。
+
+- 定义宿主认证后的审查者身份脱敏边界：宿主负责认证与授权，Port 只接受受控身份表示。
+- 定义调用 `OperationReviewRepository` 前的 fail-closed 输入校验。
+- 固定 `review_id` 幂等、提交后重复与已核验 Operation 的拒绝语义；不改写首次核验结果。
+- 复用 Phase 8 原子事务、审计事件与资源清理；`ManuallyClosed` 保持 `Unknown` 并禁止自动重放。
+- 明确本阶段不新增 HTTP API、CLI、SDK、身份存储、认证协议、权限模型、存储驱动或部署能力。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
