@@ -6,14 +6,14 @@ Phase 8 已完成实现收口，不新增 HTTP API、Agent Engine、权限模型
 本报告只声明 Operation Ledger 人工核验、fail-closed Task 收口与资源清理边界，不宣称生产
 部署或真实外部副作用已被验证。
 
-- 最终 main commit：`c100fca2b86a561be017058af9c9cc898c9b68de`
+- 最终 main commit：`4e71aa4e9600f49cbd53e1be918070ea5fdd3086`
 - post-merge CI：[run
-49785683847](https://github.com/dubbogo/nature/actions/runs/49785683847)，
+49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502)，
 `fmt`、`clippy`、`test` 与 `architecture` 全部 PASS
 - 验证基线 commit：`be76d43849ca2283af420f37d09ccda256ce2c3a`
 - Phase 8 issue：[#94](https://github.com/dubbogo/nature/issues/94)、[#95](https://github.com/dubbogo/nature/issues/95)、[#96](https://github.com/dubbogo/nature/issues/96)
-- 收口 issue：[#97](https://github.com/dubbogo/nature/issues/97)
-- 实现变更：PR [#98](https://github.com/dubbogo/nature/pull/98)、[#99](https://github.com/dubbogo/nature/pull/99)、[#100](https://github.com/dubbogo/nature/pull/100)
+- 收口 issue：[#97](https://github.com/dubbogo/nature/issues/97)、[#102](https://github.com/dubbogo/nature/issues/102)
+- 实现变更：PR [#98](https://github.com/dubbogo/nature/pull/98)、[#99](https://github.com/dubbogo/nature/pull/99)、[#100](https://github.com/dubbogo/nature/pull/100)、[#101](https://github.com/dubbogo/nature/pull/101)、[#103](https://github.com/dubbogo/nature/pull/103)
 - 本地验证环境：Windows，`rustc 1.95.0`
 
 ## 交付物
@@ -69,8 +69,8 @@ main 基线 `be76d43849ca2283af420f37d09ccda256ce2c3a` 的 run
 `architecture` 与首次 `cargo test` PASS；随后的 SQLX offline 复跑在 Phase 7 readiness 测试
 报告 SQLite `unable to open database file` 后 FAIL。该用例本地串行复测 PASS，但基线 main run
 仍如实记录为 FAIL。
-最终 main `c100fca2b86a561be017058af9c9cc898c9b68de` 的 post-merge run
-[49785683847](https://github.com/dubbogo/nature/actions/runs/49785683847) 中，
+最终 main `4e71aa4e9600f49cbd53e1be918070ea5fdd3086` 的 post-merge run
+[49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502) 中，
 `fmt`、`clippy`、`test` 与 `architecture` 全部 PASS。
 
 ## 已知验证边界
