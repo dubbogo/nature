@@ -15,7 +15,7 @@
 - Human-in-the-loop 审批与安全恢复。
 - SQLite 事件账本、Outbox 和副作用操作账本。
 - Task 生命周期管理、取消和崩溃恢复。
-- 后续扩展 Context、Memory、Worktree 和 Sandbox。
+- 后续扩展 Context、Memory 和 Worktree。
 
 设计原则：
 
@@ -92,7 +92,7 @@
                  +-------------+-------------+
                  |                           |
                  v                           v
-           Resource Manager             Sandbox Port
+          Resource Manager             Worktree Port
                  |                           |
                  +-------------+-------------+
                                |
@@ -674,6 +674,19 @@ Token 认证失败时直接拒绝，不得降级为匿名访问。
 
 工具暴露阶段和实际执行阶段都必须进行权限检查，防止只在工具列表过滤时检查一次。
 
+### 6.5 外部 MCP 凭据注入
+
+本节是启用外部 MCP Server 凭据注入的前置契约。在当前已交付能力之外引入外部 MCP 凭据注入时，
+必须先在对应阶段或 RFC 中定义 Adapter 依赖、SecretsPort 实现和验收矩阵。
+
+外部 MCP Server 的配置不得包含明文凭据。配置只允许记录密钥引用名称，例如环境变量名或
+SecretsPort 的引用键；实际 Token、API Key 或密码必须在装配 Session 时解析，并仅注入到
+对应的 HTTP Header 或子进程环境变量。
+
+当前已交付的 ModelProvider 使用 `api_key_env` 环境变量引用，属于本契约的最小实现形态；
+不得把明文密钥写入配置文件或领域模型。外部 MCP 凭据注入本身尚未交付；引入它时必须按上述
+前置契约进入对应阶段或 RFC 验收。
+
 ## 7. Chat Lane 与 Task Lane
 
 ### 7.1 Chat Lane
@@ -1202,6 +1215,8 @@ idempotency_keys
 engine_configs
 ```
 
+`sandbox_tickets` 是审批一次性执行票据表，与 Docker Sandbox 无关。
+
 所有数据库访问必须通过 `adapters/storage/`。
 
 ### 11.2 Task 状态事务不变量
@@ -1326,6 +1341,30 @@ Failed
 Unknown
 ```
 
+本节以下的人工核验状态、审计表和 Task 收口护栏是未来契约，尚未交付。引入它们时必须通过
+RFC 或对应阶段实现，并与交付报告同步；当前实现只按本节其余规则记录 Operation 执行事实。
+
+未来 `Unknown` 附带人工核验状态：
+
+```text
+Unreviewed
+ConfirmedSuccess
+ConfirmedFailure
+ManuallyClosed
+```
+
+未核验状态固定为 `Unreviewed`。人工核验必须落库到独立审计表，至少记录 `operation_id`、
+`reviewer`、`reviewed_at`、`review_outcome`、`evidence_type` 和不可猜测的证据摘要或引用；
+不把凭据或完整外部响应写入账本。可接受依据只包括：
+
+1. 只读外部状态查询。
+2. 幂等结果查询。
+3. 与 `task_id`、`attempt_id`、`tool_name` 和 `args_hash` 绑定的人工凭证。
+
+人工确认成功后 Operation 保持 `Unknown`，核验结论为 `ConfirmedSuccess`；人工确认失败后核验
+结论为 `ConfirmedFailure`；人工放弃续跑时结论为 `ManuallyClosed`。核验结论不得自动改写
+Operation 的执行事实，只作为人工决策依据。
+
 表结构：
 
 ```sql
@@ -1335,8 +1374,10 @@ CREATE TABLE operations (
     tool_name       TEXT NOT NULL,
     args_hash       TEXT NOT NULL,
     idempotency_key TEXT,
-    status          TEXT NOT NULL CHECK (status IN
-                      ('Pending','Executing','Succeeded','Failed','Unknown')),
+    status              TEXT NOT NULL CHECK (status IN
+                          ('Pending','Executing','Succeeded','Failed','Unknown')),
+    review_status       TEXT NOT NULL DEFAULT 'Unreviewed' CHECK (review_status IN
+                          ('Unreviewed','ConfirmedSuccess','ConfirmedFailure','ManuallyClosed')),
     started_at      INTEGER,
     finished_at     INTEGER,
     result_summary  TEXT,
@@ -1350,9 +1391,31 @@ CREATE INDEX idx_operations_task ON operations(task_id, status);
 CREATE UNIQUE INDEX idx_operations_idempotency
     ON operations(task_id, tool_name, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE operation_reviews (
+    review_id       TEXT PRIMARY KEY,
+    operation_id    TEXT NOT NULL REFERENCES operations(operation_id),
+    reviewer        TEXT NOT NULL,
+    reviewed_at     INTEGER NOT NULL,
+    review_outcome  TEXT NOT NULL CHECK (review_outcome IN
+                      ('ConfirmedSuccess','ConfirmedFailure','ManuallyClosed')),
+    evidence_type   TEXT NOT NULL CHECK (evidence_type IN
+                      ('ReadOnlyExternalQuery','IdempotentResultQuery','HumanVoucher')),
+    evidence_ref    TEXT NOT NULL
+);
 ```
 
 `Executing` 是恢复时的判据：启动对账发现任何仍处于 `Executing` 的行，说明进程在调用外部工具期间退出，结果不可知，必须转 `Unknown`（§12.1）。
+
+未来 Task 收口规则：
+
+1. Task 存在 `Executing` Operation 时，不得进入 `Completed`、`Failed` 或 `Cancelled`。
+2. Task 存在未人工核验的 `Unknown` Operation 时，只能进入 `NeedsHumanCheck`，不得直接进入终态。
+3. Operation 只有在取得可审计的外部结果，或人工显式核验后，才允许收口为终局状态。
+4. `Unknown` 禁止自动转换为成功；人工核验前不得触发重放。
+5. 该护栏在持久化 `commit_transition` 边界统一执行，优先于合法 FSM 边；`TaskStateMachine::transition` 只判断状态边，账本护栏必须在同一数据库事务内检查未收口 Operation。存在未收口 Operation 时，唯一允许的新状态是 `NeedsHumanCheck`，或保持当前非终态。
+6. 人工核验必须持久化核验结论、核验时间和依据，并记录审计事件；依据可以是只读外部状态查询、幂等结果查询或人工提交的凭证，不得凭推测改写结果。
+7. 人工取消 Task 前必须先持久化人工关闭决定；相关 `Unknown` Operation 不得自动改写为成功，仍保持 `Unknown` 并标记为人工关闭。
 
 ### 11.5 外部工具调用的持久化顺序
 
@@ -1611,7 +1674,7 @@ workspace/
 
 长内容应通过 Artifact Offloading 保存为外部 Artifact，并在 Context 中保留引用和摘要，避免将大段内容持续堆入 Prompt。
 
-## 14. Sandbox 与 Worktree（Phase 5～6）
+## 14. Worktree 与受限子进程（Phase 5～6）
 
 ### 14.1 分层隔离
 
@@ -1630,12 +1693,11 @@ L1 是版本与工作区隔离，不是安全沙箱。
 - 命令白名单或策略检查。
 - 超时和 Cancellation。
 
-**L3：Docker Sandbox**
+L2 是误操作防护边界，不是对抗恶意代码的安全沙箱。
 
-- 文件系统隔离。
-- 网络访问策略。
-- CPU、内存和进程数限制。
-- 容器生命周期管理。
+Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，必须先提交 RFC，明确威胁模型、
+生命周期归属、文件系统与网络隔离、CPU / 内存 / 进程数限制、挂载校验、崩溃对账、清理与
+失败语义，并重新评估与 L1 / L2 的关系。当前架构与验收不得默认装配或隐式启用 Docker。
 
 ### 14.2 Worktree 生命周期
 
@@ -1849,13 +1911,14 @@ Phase 0 禁止引入：
 - SQLite FTS5。
 - Git Worktree Adapter。
 
-### Phase 6：服务化与 Sandbox
+### Phase 6：服务化
 
 交付：
 
 - Axum HTTP/SSE。
 - Watchdog。
-- Docker Sandbox。
+- 任务管理 API。
+- 运行状态监控。
 
 ### Phase 7：部署、观测与端到端发布
 
@@ -1869,8 +1932,6 @@ Phase 0 禁止引入：
 - Phase 7 收口报告。
 
 Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模型、存储 schema 或安全语义。
-- 运行状态监控。
-- 任务管理 API。
 
 ## 17. 测试矩阵与验收标准
 
@@ -1957,33 +2018,15 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 迁移脚本在空库与已有库上均可重复执行，重复启动不报错。
 - 并发冲突方收到 `Conflict` 而不是透出的 `SQLITE_BUSY`（写事务走 `BEGIN IMMEDIATE`）。
 - 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test --locked --workspace`，验证 `.sqlx/` 已完整提交。
+- Future RFC: Task 存在 `Executing` Operation 时不得迁移到终态。
+- Future RFC: Task 存在未人工核验 `Unknown` Operation 时只能迁移到 `NeedsHumanCheck`。
+- Future RFC: 人工核验 `Unknown` 后，审计记录、终局结果与重放禁止语义一致。
+- Future RFC: 人工取消带 `Unknown` Operation 的 Task 时，先记录人工关闭决定，再释放资源。
 
 ### 17.5 Failure Injection
 
-### 17.6 Phase 6
-
-- Axum HTTP 入口只做协议转换，业务逻辑仍留在 runtime；不得在 HTTP 层直接访问存储或调度内部实现。
-- SSE 事件流建立、正常结束、客户端断开和错误传播均有测试。
-- SSE 事件顺序与强类型 `AgentEvent` 语义一致，不得重排或丢失事件类型。
-- Watchdog 周期检查运行状态，超时任务按状态机规则迁移，不得直接伪造成功或失败。
-- Watchdog 自身异常或关闭时不得阻塞进程正常退出。
-- 运行状态监控暴露 Task 状态、队列、Engine、资源与最近错误，不泄露 Prompt、模型输出、凭据或敏感路径。
-- 任务管理 API 支持创建、查询、取消和列表操作，输入校验失败返回明确错误。
-- 任务管理 API 的状态转换必须复用 Task 状态机，不得绕过 FSM 直接写字段。
-- Docker Sandbox 创建、启动、执行、停止和清理生命周期有测试。
-- Docker Sandbox 强制文件系统、网络、CPU、内存和进程数限制；测试验证限制配置实际生效。
-- Sandbox 明确不是多租户隔离边界；不得在文档或 API 声明中夸大安全边界。
-- Docker 不可用时错误分类明确，测试通过受控故障注入验证，不得静默降级为宿主执行。
-
-### 17.7 Phase 7
-
-- 服务入口从配置加载到监听地址、路由装配、依赖注入与关闭信号全链路有测试。
-- 健康检查区分进程存活、存储可用与运行时就绪；存储不可用时不得伪装就绪。
-- 优雅停机按顺序停止 HTTP 接入、Watchdog、运行任务和资源释放，并验证超时边界。
-- 指标与日志不包含凭据、Token、Prompt、模型输出或敏感路径。
-- 端到端冒烟测试覆盖任务创建、查询、取消、监控快照与 SSE 事件读取。
-- 发布工件的版本、提交号、平台与配置样例一致，并记录回滚方式。
-- 本地环境不能验证的外部部署目标必须标记为 `NOT_RUN`，不得宣称生产可用。
+本节覆盖外部副作用与启动恢复的确定性故障注入。不使用 sleep 竞争，必须通过事务边界或测试
+专用注入点触发失败，并断言恢复后的持久化事实。
 
 必须覆盖以下崩溃点：
 
@@ -1996,6 +2039,7 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 7. 票据消费和 Operation 状态转换事务提交前。
 8. 票据消费和 Operation 状态转换事务提交后、外部工具执行前。
 9. 外部工具返回后、结果状态（`Succeeded` / `Failed` / `Unknown`）落库前。
+10. Future RFC: 人工取消带 `Unknown` Operation 的 Task 前。
 
 验收原则：
 
@@ -2007,6 +2051,35 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 一次性执行票据不能重复消费。
 - 票据消费与 Operation 执行状态不能出现事务不一致。
 - 无法证明安全恢复时进入 NeedsHumanCheck。
+- Future RFC: 人工核验 `Unknown` 的审计记录、结论和关闭决定先于资源释放提交。
+
+### 17.6 Phase 6
+
+- Axum HTTP 入口只做协议转换，业务逻辑仍留在 runtime；不得在 HTTP 层直接访问存储或调度内部实现。
+- SSE 事件流建立、正常结束、客户端断开和错误传播均有测试。
+- SSE 事件顺序与强类型 `AgentEvent` 语义一致，不得重排或丢失事件类型。
+- Watchdog 周期检查运行状态，超时任务按状态机规则迁移，不得直接伪造成功或失败。
+- Watchdog 自身异常或关闭时不得阻塞进程正常退出。
+- 运行状态监控暴露 Task 状态、队列、Engine、资源与最近错误，不泄露 Prompt、模型输出、凭据或敏感路径。
+- 任务管理 API 支持创建、查询、取消和列表操作，输入校验失败返回明确错误。
+- 任务管理 API 的状态转换必须复用 Task 状态机，不得绕过 FSM 直接写字段。
+- L1 Worktree 与 L2 受限子进程不得被描述或验收为对抗恶意代码的安全沙箱。
+- 不得默认或隐式启用 Docker Sandbox；如未来引入，必须先通过 RFC 修订本规格并进入对应阶段验收。
+- Composition、配置加载和服务启动路径不得装配或自动选择现有 Docker Sandbox Adapter；保留的 Docker 实现只允许作为非装配历史模块，并必须有隔离测试说明其未被生产入口引用。
+
+### 17.7 Phase 7
+
+- 服务入口从配置加载到监听地址、路由装配、依赖注入与关闭信号全链路有测试。
+- 健康检查区分进程存活、存储可用与运行时就绪；存储不可用时不得伪装就绪。
+- 优雅停机按顺序停止 HTTP 接入、Watchdog、运行任务和资源释放，并验证超时边界。
+- 指标与日志不包含凭据、Token、Prompt、模型输出或敏感路径。
+- 端到端冒烟测试覆盖任务创建、查询、取消、监控快照与 SSE 事件读取。
+- 发布工件的版本、提交号、平台与配置样例一致，并记录回滚方式。
+- 本地环境不能验证的外部部署目标必须标记为 `NOT_RUN`，不得宣称生产可用。
+
+### 17.8 Phase 7
+
+- 发布工件必须通过 §17.7 的端到端冒烟后才能声明发布就绪。
 
 ## 18. Phase 0 执行任务
 
