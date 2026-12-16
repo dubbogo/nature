@@ -155,14 +155,15 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 9 — Operation Review 可信宿主边界
 
-当前状态：契约已批准（APPROVED / STARTABLE），本阶段从 RFC 与规格契约开工，不在契约 PR 中实现
-产品代码。
+当前状态：Phase 9 实现与测试已交付，收口见 [docs/PHASE9_REPORT.md](docs/PHASE9_REPORT.md)。
 
-- 定义宿主认证后的审查者身份脱敏边界：宿主负责认证与授权，Port 只接受受控身份表示。
-- 定义调用 `OperationReviewRepository` 前的 fail-closed 输入校验。
-- 固定 `review_id` 幂等、提交后重复与已核验 Operation 的拒绝语义；不改写首次核验结果。
-- 复用 Phase 8 原子事务、审计事件与资源清理；`ManuallyClosed` 保持 `Unknown` 并禁止自动重放。
-- 明确本阶段不新增 HTTP API、CLI、SDK、身份存储、认证协议、权限模型、存储驱动或部署能力。
+- `OperationReviewRequest::validate` 拒绝空标识、空白审查者、空白证据、超界时间戳与超界长度；
+  512 字节边界不截断。
+- `OperationReviewHostService` 只做域校验和一次 Repository 委托；认证、授权与身份脱敏归宿主。
+- `composition_root.rs` 唯一装配 SQLite Repository 与 Host Service，不新增 HTTP / CLI / SDK。
+- `review_id` 提交后重复、已核验 Operation 换新 ID、失败事务残留均有回归测试；首次结果不回放。
+- 复用 Phase 8 `BEGIN IMMEDIATE` 原子事务、审计事件与资源清理；`ManuallyClosed` 保持 `Unknown`。
+- 架构门禁 phase 升级到 9，并新增 allow / deny 语料。
 
 ## 固定门禁（每个阶段都必须绿）
 
