@@ -180,13 +180,18 @@ impl TaskRepository for SqliteTaskLedger {
 
     async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
+        let created_at_millis = i64::try_from(task.created_at_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "created_at_millis exceeds the SQLite integer range".to_string(),
+            }
+        })?;
         let inserted = sqlx::query(
             "INSERT INTO tasks (id, status, updated_at, created_at) VALUES (?, ?, ?, ?)",
         )
         .bind(task.task_id.as_str())
         .bind(task.status.as_str())
-        .bind(task.created_at_millis as i64)
-        .bind(task.created_at_millis as i64)
+        .bind(created_at_millis)
+        .bind(created_at_millis)
         .execute(&mut *tx)
         .await
         .map_err(map_row)?;

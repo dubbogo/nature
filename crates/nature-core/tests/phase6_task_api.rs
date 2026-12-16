@@ -9,7 +9,7 @@ use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::contracts::errors::TaskError;
 use nature_core::contracts::models::{TaskId, TaskStatus};
-use nature_core::contracts::ports::{TaskRepository, TaskTransition};
+use nature_core::contracts::ports::{CreateTaskRequest, TaskRepository, TaskTransition};
 use nature_core::runtime::task_manager::TaskManager;
 use tempfile::TempDir;
 
@@ -80,6 +80,28 @@ async fn task_api_rejects_out_of_range_timestamps() {
     assert!(matches!(
         manager.cancel(&TaskId::new("task"), too_large).await,
         Err(TaskError::InvalidRequest { .. })
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_task_ledger_rejects_out_of_range_timestamps() {
+    let (_manager, temp) = repository().await;
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+    let ledger = SqliteTaskLedger::new(pool);
+
+    assert!(matches!(
+        TaskRepository::create(
+            &ledger,
+            CreateTaskRequest {
+                task_id: TaskId::new("task"),
+                status: TaskStatus::Created,
+                created_at_millis: i64::MAX as u64 + 1,
+            }
+        )
+        .await,
+        Err(nature_core::contracts::errors::StorageError::PreconditionFailed { .. })
     ));
 }
 
