@@ -23,6 +23,16 @@ pub struct TaskWatchdog {
     timeout: Duration,
 }
 
+impl std::fmt::Debug for TaskWatchdog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TaskWatchdog")
+            .field("interval", &self.interval)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TaskWatchdog {
     /// Creates a Watchdog with a fixed scan interval and task timeout.
     pub fn new(repository: Arc<dyn TaskRepository>, interval: Duration, timeout: Duration) -> Self {

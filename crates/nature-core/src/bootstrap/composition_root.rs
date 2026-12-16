@@ -12,6 +12,7 @@
 //! diagnosis instead of refusing to start.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
@@ -31,8 +32,11 @@ use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::service_lifecycle::ServiceLifecycle;
+use crate::runtime::service_lifecycle::StorageReadiness;
 use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
 use crate::runtime::task_manager::TaskManager;
+use crate::runtime::watchdog::TaskWatchdog;
 
 use super::{Config, LlmSettings};
 
@@ -53,6 +57,9 @@ pub struct Composition {
     reconciliation: Option<SqliteStartupReconciliation>,
     task_manager: Option<TaskManager>,
     monitoring: Option<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>,
+    watchdog: Option<Arc<TaskWatchdog>>,
+    health: Option<Arc<StorageReadiness>>,
+    service: Option<ServiceLifecycle>,
 }
 
 impl Composition {
@@ -112,6 +119,21 @@ impl Composition {
     ) -> Option<&RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>> {
         self.monitoring.as_ref()
     }
+
+    /// Task Watchdog, when persistence was wired.
+    pub fn watchdog(&self) -> Option<&Arc<TaskWatchdog>> {
+        self.watchdog.as_ref()
+    }
+
+    /// Phase 7 storage readiness, when persistence was wired.
+    pub fn health(&self) -> Option<&Arc<StorageReadiness>> {
+        self.health.as_ref()
+    }
+
+    /// Phase 7 service lifecycle, when persistence was wired.
+    pub fn service(&self) -> Option<ServiceLifecycle> {
+        self.service.clone()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -135,6 +157,9 @@ pub fn build(config: &Config) -> Composition {
         reconciliation: None,
         task_manager: None,
         monitoring: None,
+        watchdog: None,
+        health: None,
+        service: None,
     }
 }
 
@@ -163,6 +188,12 @@ pub async fn build_persistent(
     reconciliation.reconcile_on_startup().await?;
     let task_ledger = SqliteTaskLedger::new(pool.clone());
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
+    let watchdog = Arc::new(TaskWatchdog::new(
+        Arc::new(task_ledger.clone()),
+        Duration::from_secs(5),
+        Duration::from_secs(300),
+    ));
+    let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
     let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
@@ -185,6 +216,13 @@ pub async fn build_persistent(
             .collect(),
     );
     composition.monitoring = Some(monitor);
+    composition.watchdog = Some(watchdog.clone());
+    composition.health = Some(health.clone());
+    let router =
+        crate::adapters::http::service_router(Arc::new(task_manager.clone()), health.clone());
+    let service = ServiceLifecycle::new(router, health)
+        .with_task(move |background| Box::pin(async move { watchdog.run(background).await }));
+    composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
     composition.operation_ledger = Some(operation_ledger);

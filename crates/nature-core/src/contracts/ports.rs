@@ -707,3 +707,14 @@ pub trait RuntimeMonitoring: Send + Sync {
     /// Builds a sanitized runtime status snapshot.
     async fn snapshot(&self) -> Result<RuntimeSnapshot, RuntimeSnapshotError>;
 }
+
+/// Phase 7 service health boundary.
+///
+/// A healthy process is not the same as a ready service: this Port deliberately reports
+/// storage/runtime dependencies rather than process liveness, so a degraded dependency cannot
+/// masquerade as readiness.
+#[async_trait]
+pub trait ServiceHealth: Send + Sync {
+    /// Returns readiness of the assembled runtime.
+    async fn ready(&self) -> Result<(), StorageError>;
+}

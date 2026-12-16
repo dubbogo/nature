@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use nature_core::adapters::http::router;
+use nature_core::adapters::http::task_router as router;
 use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use serde_json::{Value, json};
