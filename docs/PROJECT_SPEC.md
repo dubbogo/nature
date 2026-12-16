@@ -29,7 +29,8 @@
 8. Phase 8 完成 Operation Ledger 人工核验与不确定副作用的 fail-closed 收口。
 9. Phase 9 为 Operation Review 定义可信宿主接入契约；认证、授权与身份脱敏由宿主拥有，运行时不新增身份存储或权限模型。
 10. Phase 10 为已核验 Operation 定义宿主拥有的保留与清除契约；脱敏审查身份、脱敏证据引用、核验结论与核验时间是必须保留的最小审计记录。
-11. Phase 0～10 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+11. Phase 11 为 Phase 10 的宿主清除执行定义结果边界；宿主继续拥有目标选择、不可逆删除和失败证据，运行时不自动重试或改写人工核验事实。
+12. Phase 0～11 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
 
 ## 2. 总体架构
 
@@ -1769,6 +1770,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Storage Driver | SQLite | Phase 8（仅 Operation Ledger 人工核验扩展；不引入新驱动） |
 | Trusted Host Integration | Runtime domain contracts | Phase 9（不新增身份存储、认证协议、权限模型、存储驱动或外部集成依赖） |
 | Review Retention Boundary | Runtime domain contracts | Phase 10（不新增依赖、存储 schema、后台清理、HTTP API、CLI、SDK、外部副作用或部署能力） |
+| Retention Execution Outcome Boundary | Runtime domain contracts | Phase 11（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2018,6 +2020,27 @@ Phase 10 只定义契约与验收边界，不在契约 PR 中实现产品代码�
 脱敏边界，不新增依赖、存储 schema、迁移、外部副作用、Agent Engine、权限模型、HTTP API、CLI、
 SDK、后台任务、调度器、部署能力或默认保留策略。
 
+### Phase 11：Retention Execution Outcome Boundary
+
+交付：
+
+- 可信宿主清除执行契约：宿主先认证并授权操作者，再基于 Phase 10 的 sanitized 清除计划执行
+  目标选择和不可逆删除；具体目标、目标索引、凭据与证据正文必须留在宿主内。
+- 宿主持有的执行尝试记录契约：稳定 attempt id、关联的 sanitized plan、注入时钟时间、
+  sanitized target-selection digest 和执行结果共同构成最小可审计执行事实；该记录不替代或
+  改写 `operation_reviews` 的权威核验事实。
+- Port 前执行结果校验：attempt id 和 sanitized target-selection digest 必须非空且有明确长度
+  上限；时间必须来自注入时钟并可表示为 epoch 毫秒；结果必须是 `Succeeded`、`Failed` 或
+  `Unknown`，缺失结果不得解释为成功。
+- 确定性与失败语义：同一 attempt id 绑定同一 sanitized plan 和 target-selection digest；重复
+  提交同一 attempt 不得产生第二次外部删除；崩溃、取消、超时、部分失败或结果不确定必须归类为
+  `Unknown`，禁止自动重试、推断成败、改写核验结论或回放 `Unknown` Operation。
+- Phase 11 收口报告。
+
+Phase 11 只定义契约与验收边界，不在契约 PR 中实现产品代码。它复用 Phase 10 的 validated
+policy 与 sanitized plan，不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、
+默认保留策略、HTTP API、CLI、SDK、Agent Engine、权限模型或部署能力。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2209,6 +2232,24 @@ SDK、后台任务、调度器、部署能力或默认保留策略。
   Operation；宿主保留失败证据以便人工处理。
 - Phase 10 不新增依赖、存储 schema、迁移、后台任务、调度器、HTTP API、CLI、SDK、外部副作用、
   Agent Engine、权限模型、部署能力或默认保留策略。
+
+### 17.11 Phase 11
+
+- 清除执行只能在认证、授权宿主基于 validated policy 和 sanitized plan 后发生；未认证、未授权
+  或缺少 Phase 10 计划的请求不得进入执行结果边界。
+- 具体清除目标、目标索引、凭据、证据正文、完整 Prompt、模型输出、Session 记录、未脱敏路径和
+  未脱敏审查者身份必须留在宿主；执行契约与事件只能携带 sanitized plan、attempt id、
+  sanitized target-selection digest、注入时钟时间和有界 aggregate 结果。
+- attempt id、target-selection digest、结果和时间校验必须在记录结果或作出重试决策前完成；空
+  值、超界长度、非注入时钟时间、不可表示 epoch 毫秒或缺失结果必须明确拒绝。
+- 同一 attempt id 必须只绑定同一 sanitized plan 和 target-selection digest；重复提交不得触发
+  第二次外部删除，冲突绑定必须明确拒绝。
+- 崩溃、取消、超时、部分失败或结果不确定必须保持 `Unknown`；运行时不得自动重试、推断成败、
+  改写脱敏核验事实、修改 Task 状态、发出清除副作用或回放 `Unknown` Operation。
+- `Succeeded` 与 `Failed` 只表示宿主已实际核验的结果，宿主必须保留足够的失败证据供人工处理；
+  最小审查记录不得被清除执行结果覆盖或删除。
+- Phase 11 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
+  HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
 
 ## 18. Phase 0 执行任务
 

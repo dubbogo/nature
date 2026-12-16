@@ -55,6 +55,7 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 - [0000_example.md](0000_example.md)：RFC 模板。
 - [0012-dual-engine.md](0012-dual-engine.md)：双引擎适配器。
 - [0093-operation-review.md](0093-operation-review.md)：Operations Ledger 人工核验与 fail-closed 收口。
+- [0126-phase11-retention-execution-outcome-boundary.md](0126-phase11-retention-execution-outcome-boundary.md)：Phase 11 清除执行结果边界。
 
 ## 公开内容与引用
 
