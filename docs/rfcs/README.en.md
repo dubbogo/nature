@@ -74,6 +74,12 @@ above without an RFC, maintainers may require one before review continues.
 7. After merge the RFC stays as a long-term design record; if an implementation issue exists, it
    may be linked to the RFC as an optional `Tracking Issue`.
 
+## RFC index
+
+- [0000_example.en.md](0000_example.en.md): RFC template.
+- [0012-dual-engine.en.md](0012-dual-engine.en.md): Dual-engine adapters.
+- [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
+
 ## Public content and references
 
 An RFC is a permanently public design record, so its motivation and every reference must be

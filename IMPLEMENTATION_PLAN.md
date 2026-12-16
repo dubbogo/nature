@@ -140,6 +140,12 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 发布工件：平台二进制、配置样例、部署/回滚文档与 Phase 7 报告。
 - 验证边界：未定义或未执行的外部部署目标一律记录 `NOT_RUN`。
 
+## Phase 8 — Operation Ledger 人工核验与收口
+
+- 迁移 `operations.review_status` 与 `operation_reviews`；Operation Review Repository 复用 SQLite 与 `BEGIN IMMEDIATE`。
+- 未核验 `Unknown` 与 `Executing` Operation 阻止 Task 终态；人工核验后按 FSM 迁移并原子释放 Task 资源。
+- `ManuallyClosed` 保持 `Unknown`，继续禁止自动重放。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。

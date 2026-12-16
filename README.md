@@ -73,6 +73,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 | Phase 5 | Context、Memory、Worktree |
 | Phase 6 | 服务化与 Sandbox |
 | Phase 7 | 部署、观测与端到端发布 |
+| Phase 8 | Operation Ledger 人工核验与 fail-closed 收口 |
 
 必须按顺序实施：前一阶段验收通过才能进入下一阶段（详见规格 §16）。
 

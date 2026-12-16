@@ -75,6 +75,7 @@ Dependencies point inward only: `contracts/` depends on no infrastructure crate,
 | Phase 5 | Context, Memory, Worktree |
 | Phase 6 | Service mode and sandbox |
 | Phase 7 | Deployment, observability, and end-to-end release |
+| Phase 8 | Operation Ledger human review and fail-closed closure |
 
 Phases must be implemented in order: the next phase starts only after the previous one passes acceptance (see spec §16).
 

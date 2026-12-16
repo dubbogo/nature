@@ -13,6 +13,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Recorded on | 2026-12-13 |
 | Spec-derived cases reviewed on | 2026-12-13 (review rounds `PR #2`, `PR #7`, and the self/glob follow-up) |
 | Phase-scope cases `v28`–`v31` recorded on | 2026-12-14 (phase-aware allowlist, spec §15.2) |
+| Phase 8 scope cases `v43`–`v44` recorded on | 2026-12-16 (Operation Ledger review phase, spec §15.2/§16) |
 | Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
 
 A case's `expected/` files come from one of two sources, marked in the table below:
@@ -83,7 +84,7 @@ tests/fixtures/<case>/
 | `v27_crate_alias` | spec | `use crate as k;` then `k::adapters::storage` in `domain/`: the alias is the crate root, so the reverse dependency is reported |
 | `v28_phase1_allowlist` | spec | Root manifest declares `phase = 1`: `agent-client-protocol` and `reqwest` (Phase 1, spec §15.2) pass, summary names Phase 1 |
 | `v29_phase1_denied` | spec | `phase = 1` with `rmcp` (Phase 2): rejected as outside the Phase 1 allowlist |
-| `v30_phase_undefined` | spec | `phase = 7`, outside the phases defined by spec §16: `exit 1` lists the defined phases |
+| `v30_phase_undefined` | spec | `phase = 255`, outside the phases defined by spec §16: `exit 1` lists the defined phases |
 | `v31_phase_not_integer` | spec | `phase = "one"`: `exit 1` on the type instead of silently reading Phase 0 |
 | `v32_target_dep_denied` | spec | `[target.'cfg(unix)'.dependencies]` with `sqlx` under `phase = 1`: rejected, and the diagnostic names the target |
 | `v33_target_dev_dep_denied` | spec | `[target.'cfg(unix)'.dev-dependencies]` with `sha2` under `phase = 1`: rejected as a target-conditional dev-dependency |
@@ -94,6 +95,10 @@ tests/fixtures/<case>/
 | `v38_phase3_getrandom` | spec | Root manifest declares `phase = 3` and the crate declares `getrandom`: the Phase 2 dependency remains allowed in the cumulative Phase 3 row |
 | `v39_phase6_allowlist` | spec | Root manifest declares `phase = 6`: the Phase 6 dependency `axum` and prior cumulative dependencies pass, summary names Phase 6 |
 | `v40_phase6_denied` | spec | `phase = 6` with `tower`: rejected as outside the Phase 6 allowlist even though it is a common Axum-adjacent dependency |
+| `v41_phase7_allowlist` | spec | Root manifest declares `phase = 7`: the Phase 7 dependency `cargo-nextest` and prior cumulative dependencies pass, summary names Phase 7 |
+| `v42_phase7_denied` | spec | `phase = 7` with `tracing-subscriber`: rejected as outside the Phase 7 allowlist |
+| `v43_phase8_allowlist` | spec | Root manifest declares `phase = 8`: the cumulative Phase 7 set remains allowed and the summary names Phase 8 |
+| `v44_phase8_denied` | spec | `phase = 8` with `tracing-subscriber`: rejected as outside the Phase 8 allowlist |
 
 ## Deltas from the oracle
 
@@ -217,6 +222,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Add `tower` to the Phase 6 row without a spec dependency entry | `v40_phase6_denied` (exit 1 → 0) |
 | Drop `cargo-nextest` from the Phase 7 row | `v41_phase7_allowlist` (exit 0 → 1) |
 | Add `tracing-subscriber` to Phase 7 without a spec dependency entry | `v42_phase7_denied` (exit 1 → 0) |
+| Drop `cargo-nextest` from the Phase 8 row | `v43_phase8_allowlist` (exit 0 → 1) |
+| Add `tracing-subscriber` to Phase 8 without a spec dependency entry | `v44_phase8_denied` (exit 1 → 0) |
 | Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
