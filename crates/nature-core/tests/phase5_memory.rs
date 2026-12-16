@@ -87,6 +87,45 @@ async fn sqlite_fts_is_a_rebuildable_derived_index_for_authoritative_markdown() 
 }
 
 #[tokio::test]
+async fn search_detects_markdown_drift_and_rebuilds_the_fts_index() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path().join("memory");
+    std::fs::create_dir_all(&root).expect("create memory root");
+    let repository = SqliteFtsMemoryRepository::open(&root, &temp.path().join("nature.db"))
+        .await
+        .expect("open repository");
+    let manager = MemoryManager::new(Arc::new(repository), Vec::new());
+    manager
+        .write_confirmed(
+            "core-memory".to_string(),
+            write(
+                MemoryKind::Core,
+                "Core fact",
+                "Search index starts synchronized",
+            ),
+            1,
+        )
+        .await
+        .expect("write memory");
+    let hits = manager
+        .search("starts synchronized", 5)
+        .await
+        .expect("initial search");
+    assert_eq!(hits.len(), 1);
+
+    std::fs::write(
+        root.join("core-memory.md"),
+        "---\nid: core-memory\nkind: core\ntitle: Core fact\nsource: user:test\ncreated_at: 1\nupdated_at: 2\nstatus: confirmed\n---\n\n# Core fact\n\nDrift was repaired before search\n",
+    )
+    .expect("modify markdown without explicit reindex");
+    let hits = manager
+        .search("drift repaired", 5)
+        .await
+        .expect("search after drift");
+    assert_eq!(hits.len(), 1);
+}
+
+#[tokio::test]
 async fn archive_and_forget_remove_memory_from_the_fts_index() {
     let temp = TempDir::new().expect("temporary directory");
     let root = temp.path().join("memory");

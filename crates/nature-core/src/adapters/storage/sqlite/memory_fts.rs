@@ -159,6 +159,7 @@ impl MemoryRepository for SqliteFtsMemoryRepository {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
+        self.ensure_index_current().await?;
         let rows = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT memory_id, kind, title, snippet(memory_fts, 3, '', '', '...', 24) \
              FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?",
@@ -218,6 +219,35 @@ impl MemoryRepository for SqliteFtsMemoryRepository {
 }
 
 impl SqliteFtsMemoryRepository {
+    async fn ensure_index_current(&self) -> Result<(), MemoryError> {
+        let authoritative = self.collect_markdown_records().await?;
+        let state_rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT memory_id, markdown_sha256 FROM memory_fts_state",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| MemoryError::Unavailable {
+            reason: error.to_string(),
+        })?;
+        let mut indexed = BTreeMap::new();
+        for (memory_id, digest) in state_rows {
+            indexed.insert(memory_id, digest);
+        }
+        let current = authoritative
+            .iter()
+            .map(|(memory_id, record)| {
+                (
+                    memory_id.clone(),
+                    markdown_sha256(&record.title, &record.body),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        if indexed != current {
+            self.reindex().await?;
+        }
+        Ok(())
+    }
+
     async fn collect_markdown_records(
         &self,
     ) -> Result<BTreeMap<String, MemoryRecord>, MemoryError> {
