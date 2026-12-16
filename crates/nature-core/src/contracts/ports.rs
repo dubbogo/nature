@@ -908,6 +908,63 @@ pub enum RetentionOrchestrationState {
     Unknown,
 }
 
+/// Result of asking the host repository for durable execution authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionOrchestrationReservationDecision {
+    /// The caller is the sole execution authority.
+    Granted,
+    /// The attempt already exists with this binding.
+    Existing {
+        /// Current repository state.
+        state: RetentionOrchestrationState,
+    },
+}
+
+/// Phase 12 durable retention attempt repository contract.
+///
+/// The host implementation must persist the reservation atomically before any irreversible
+/// deletion. This Port is domain-only and deliberately has no transaction handles or storage
+/// driver types.
+#[async_trait]
+pub trait RetentionOrchestrationRepository: Send + Sync {
+    /// Atomically requests durable execution authority for one attempt binding.
+    async fn reserve(
+        &self,
+        request: RetentionOrchestrationRequest,
+    ) -> Result<RetentionOrchestrationReservationDecision, StorageError>;
+}
+
+/// Result of persisting one explicit retention execution outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionOrchestrationSubmissionDecision {
+    /// The repository recorded the outcome.
+    Recorded,
+    /// The repository already had the first outcome for this attempt.
+    AlreadyCompleted {
+        /// Previously persisted outcome.
+        outcome: RetentionExecutionOutcome,
+    },
+}
+
+/// Phase 12 host-owned outcome persistence contract.
+///
+/// The repository must record each outcome exactly once and must never interpret a missing
+/// outcome as success. `Unknown` remains permanent and must never reacquire authority.
+#[async_trait]
+pub trait RetentionOrchestrationOutcomeRepository: Send + Sync {
+    /// Persists one validated explicit outcome.
+    async fn submit(
+        &self,
+        outcome: RetentionExecutionResultInput,
+    ) -> Result<RetentionOrchestrationSubmissionDecision, StorageError>;
+
+    /// Returns the read-only status for one attempt.
+    async fn status(
+        &self,
+        attempt_id: &RetentionExecutionAttemptId,
+    ) -> Result<Option<RetentionOrchestrationStatus>, StorageError>;
+}
+
 impl RetentionExecutionResultInput {
     /// Validates the result before it can reach any recording or retry decision boundary.
     ///
