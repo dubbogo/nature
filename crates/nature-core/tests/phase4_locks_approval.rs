@@ -11,9 +11,10 @@ use nature_core::adapters::storage::sqlite::sandbox_tickets::SqliteSandboxTicket
 use nature_core::contracts::errors::{ApprovalError, LockError};
 use nature_core::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use nature_core::contracts::ports::{
-    ApprovalRecord, ApprovalRepository, ResourceLeaseRequest, ResourceLockRepository,
-    SandboxTicket, SandboxTicketRepository, TaskRepository, TaskTransition, TicketBinding,
-    WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator, WorktreeValidation,
+    ApprovalRecord, ApprovalRepository, CreateTaskRequest, ResourceLeaseRequest,
+    ResourceLockRepository, SandboxTicket, SandboxTicketRepository, TaskRecord, TaskRepository,
+    TaskTransition, TicketBinding, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
+    WorktreeValidation,
 };
 use nature_core::runtime::approval_gate::{ApprovalGate, ApprovalOutcome, SnapshotValidator};
 use nature_core::runtime::resource_lock::{ResourceLockManager, ResourceLockPolicy};
@@ -154,6 +155,24 @@ impl InMemoryTasks {
 
 #[async_trait]
 impl TaskRepository for InMemoryTasks {
+    async fn create(
+        &self,
+        _task: CreateTaskRequest,
+    ) -> Result<TaskRecord, nature_core::contracts::errors::StorageError> {
+        unimplemented!("create is not used by these lock tests")
+    }
+
+    async fn get(
+        &self,
+        _task_id: &TaskId,
+    ) -> Result<TaskRecord, nature_core::contracts::errors::StorageError> {
+        unimplemented!("get is not used by these lock tests")
+    }
+
+    async fn list(&self) -> Result<Vec<TaskRecord>, nature_core::contracts::errors::StorageError> {
+        unimplemented!("list is not used by these lock tests")
+    }
+
     async fn commit_transition(
         &self,
         transition: TaskTransition,

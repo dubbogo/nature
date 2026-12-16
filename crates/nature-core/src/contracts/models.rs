@@ -151,7 +151,7 @@ impl TaskStatus {
     ///
     /// Unknown values are corruption rather than caller input: only this module owns the
     /// mapping between the enum and its persistence representation.
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         TaskStatus::ALL
             .into_iter()
             .find(|status| status.as_str() == value)

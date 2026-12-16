@@ -199,17 +199,17 @@ impl TaskRepository for SqliteTaskLedger {
     }
 
     async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
-        sqlx::query_as::<_, (String, String, i64, i64)>(
+        let row = sqlx::query_as::<_, (String, String, i64, i64)>(
             "SELECT id, status, updated_at, updated_at FROM tasks WHERE id = ?",
         )
         .bind(task_id.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(map_row)?
-        .map(task_record)
-        .transpose()
-        .unwrap_or_else(Err)
-        .ok_or_else(|| not_found(task_id))
+        .map_err(map_row)?;
+        match row {
+            Some(row) => task_record(row),
+            None => Err(not_found(task_id)),
+        }
     }
 
     async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
@@ -227,7 +227,7 @@ impl TaskRepository for SqliteTaskLedger {
 fn task_record(
     (id, status, updated_at, created_at): (String, String, i64, i64),
 ) -> Result<TaskRecord, StorageError> {
-    let status = TaskStatus::from_str(&status).ok_or_else(|| StorageError::Corrupt {
+    let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
         reason: format!("task {id} has unknown status '{status}'"),
     })?;
     if updated_at < 0 || created_at < 0 {
