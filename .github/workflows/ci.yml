@@ -30,6 +30,46 @@ env:
 # fails the job instead of silently skipping checks.
 
 jobs:
+  pr-snapshot:
+    name: PR snapshot
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 7753a42701349ec01c2ef09fa0295200495f0acd
+
+      - name: Verify GitHub CLI
+        run: gh --version
+
+      - name: Snapshot exact PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 tools/pr-snapshot/scripts/pr_snapshot.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --number "$PR_NUMBER" \
+            --out-dir "$RUNNER_TEMP/pr-snapshot" \
+            | tee "$RUNNER_TEMP/pr-snapshot.json"
+
+      - name: Upload private PR snapshot
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr-snapshot-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/pr-snapshot.json
+            ${{ runner.temp }}/pr-snapshot/
+          retention-days: 7
+          include-hidden-files: true
+
   rust:
     name: ${{ matrix.check }}
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
