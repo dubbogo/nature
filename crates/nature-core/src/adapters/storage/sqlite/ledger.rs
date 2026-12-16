@@ -136,11 +136,22 @@ impl TaskRepository for SqliteTaskLedger {
         transition: TaskTransition,
     ) -> Result<CommittedTaskTransition, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        insert_task_if_missing(&mut tx, &transition.task_id, transition.from.as_str(), 0).await?;
+        let timestamp_millis = i64::try_from(transition.timestamp_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "transition timestamp_millis exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        insert_task_if_missing(
+            &mut tx,
+            &transition.task_id,
+            transition.from.as_str(),
+            timestamp_millis,
+        )
+        .await?;
         let moved =
             sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
                 .bind(transition.to.as_str())
-                .bind(transition.timestamp_millis as i64)
+                .bind(timestamp_millis)
                 .bind(transition.task_id.as_str())
                 .bind(transition.from.as_str())
                 .execute(&mut *tx)
@@ -161,7 +172,7 @@ impl TaskRepository for SqliteTaskLedger {
             &transition.task_id,
             &transition.event_kind,
             &transition.event_payload,
-            transition.timestamp_millis as i64,
+            timestamp_millis,
         )
         .await?;
         write_outbox(
@@ -169,7 +180,7 @@ impl TaskRepository for SqliteTaskLedger {
             Some(&transition.outbox_event_id),
             Some(&transition.outbox_topic),
             &transition.event_payload,
-            transition.timestamp_millis as i64,
+            timestamp_millis,
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;

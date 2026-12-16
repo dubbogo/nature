@@ -106,6 +106,36 @@ async fn sqlite_task_ledger_rejects_out_of_range_timestamps() {
 }
 
 #[tokio::test]
+async fn task_transition_creates_missing_task_with_transition_timestamp() {
+    let (_manager, temp) = repository().await;
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+    let ledger = SqliteTaskLedger::new(pool);
+    let task_id = TaskId::new("task");
+
+    ledger
+        .commit_transition(TaskTransition {
+            task_id: task_id.clone(),
+            from: TaskStatus::Created,
+            to: TaskStatus::Cancelled,
+            event_kind: "TaskCancelled".to_string(),
+            event_payload: "{}".to_string(),
+            outbox_event_id: "event".to_string(),
+            outbox_topic: "tasks".to_string(),
+            timestamp_millis: 42,
+        })
+        .await
+        .expect("commit transition");
+
+    let task = TaskRepository::get(&ledger, &task_id)
+        .await
+        .expect("get task");
+    assert_eq!(task.created_at_millis, 42);
+    assert_eq!(task.updated_at_millis, 42);
+}
+
+#[tokio::test]
 async fn task_api_cancels_created_tasks_through_the_fsm() {
     let (manager, _temp) = repository().await;
     let task_id = TaskId::new("task");
