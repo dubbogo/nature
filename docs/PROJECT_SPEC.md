@@ -26,7 +26,8 @@
 5. 外部副作用结果不确定时，禁止自动重放。
 6. Phase 0～4 构成第一个 MVP。
 7. Phase 0～6 构成第二版完整运行时；Phase 7 聚焦部署、观测与端到端发布准备。
-8. Phase 0～7 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+8. Phase 8 完成 Operation Ledger 人工核验与不确定副作用的 fail-closed 收口。
+9. Phase 0～8 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
 
 ## 2. 总体架构
 
@@ -1356,10 +1357,10 @@ Failed
 Unknown
 ```
 
-本节以下的人工核验状态、审计表和 Task 收口护栏是未来契约，尚未交付。引入它们时必须通过
-RFC 或对应阶段实现，并与交付报告同步；当前实现只按本节其余规则记录 Operation 执行事实。
+本节以下的人工核验状态、审计表和 Task 收口护栏是 Phase 8 契约（RFC 0093）。实施时必须与
+交付报告同步；Phase 7 及之前只按本节其余规则记录 Operation 执行事实。
 
-未来 `Unknown` 附带人工核验状态：
+Phase 8 中 `Unknown` 附带人工核验状态：
 
 ```text
 Unreviewed
@@ -1422,7 +1423,7 @@ CREATE TABLE operation_reviews (
 
 `Executing` 是恢复时的判据：启动对账发现任何仍处于 `Executing` 的行，说明进程在调用外部工具期间退出，结果不可知，必须转 `Unknown`（§12.1）。
 
-未来 Task 收口规则：
+Phase 8 Task 收口规则：
 
 1. Task 存在 `Executing` Operation 时，不得进入 `Completed`、`Failed` 或 `Cancelled`。
 2. Task 存在未人工核验的 `Unknown` Operation 时，只能进入 `NeedsHumanCheck`，不得直接进入终态。
@@ -1764,6 +1765,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Test Body Reader | http-body-util | Phase 6（仅测试） |
 | SSE Stream | futures-util + tokio-stream | Phase 6 |
 | Test Runner | cargo-nextest（待实施时核实） | Phase 7 |
+| Storage Driver | SQLite | Phase 8（仅 Operation Ledger 人工核验扩展；不引入新驱动） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -1956,6 +1958,22 @@ Phase 0 禁止引入：
 
 Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模型、存储 schema 或安全语义。
 
+### Phase 8：Operation Ledger 人工核验与收口
+
+交付：
+
+- `operations.review_status` 与 `operation_reviews` 表的迁移。
+- Operation Review Repository：在同一 `BEGIN IMMEDIATE` 事务内完成核验写入、Operation 收口与
+  Task 迁移。
+- `Executing` 与未人工核验 `Unknown` Operation 的 Task 收口护栏。
+- 确认成功、确认失败与人工关闭三类核验路径，及其对应的审计事件与安全事件。
+- 清理 `NeedsHumanCheck` Task 的资源锁、票据与审批，并保证清理动作可审计。
+- Phase 8 收口报告。
+
+Phase 8 不新增外部副作用、Agent Engine、权限模型、HTTP API 或部署能力。`Unknown` 结果仍禁止
+自动重放或自动判定成败；人工核验必须给出 §11.4 允许的证据类型，并在持久化核验与收口后才能
+释放资源。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2041,10 +2059,10 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 迁移脚本在空库与已有库上均可重复执行，重复启动不报错。
 - 并发冲突方收到 `Conflict` 而不是透出的 `SQLITE_BUSY`（写事务走 `BEGIN IMMEDIATE`）。
 - 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test --locked --workspace`，验证 `.sqlx/` 已完整提交。
-- Future RFC: Task 存在 `Executing` Operation 时不得迁移到终态。
-- Future RFC: Task 存在未人工核验 `Unknown` Operation 时只能迁移到 `NeedsHumanCheck`。
-- Future RFC: 人工核验 `Unknown` 后，审计记录、终局结果与重放禁止语义一致。
-- Future RFC: 人工取消带 `Unknown` Operation 的 Task 时，先记录人工关闭决定，再释放资源。
+- Phase 8: Task 存在 `Executing` Operation 时不得迁移到终态。
+- Phase 8: Task 存在未人工核验 `Unknown` Operation 时只能迁移到 `NeedsHumanCheck`。
+- Phase 8: 人工核验 `Unknown` 后，审计记录、终局结果与重放禁止语义一致。
+- Phase 8: 人工取消带 `Unknown` Operation 的 Task 时，先记录人工关闭决定，再释放资源。
 
 ### 17.5 Failure Injection
 
@@ -2062,7 +2080,7 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 7. 票据消费和 Operation 状态转换事务提交前。
 8. 票据消费和 Operation 状态转换事务提交后、外部工具执行前。
 9. 外部工具返回后、结果状态（`Succeeded` / `Failed` / `Unknown`）落库前。
-10. Future RFC: 人工取消带 `Unknown` Operation 的 Task 前。
+10. Phase 8: 人工取消带 `Unknown` Operation 的 Task 前。
 
 验收原则：
 
@@ -2074,7 +2092,7 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 一次性执行票据不能重复消费。
 - 票据消费与 Operation 执行状态不能出现事务不一致。
 - 无法证明安全恢复时进入 NeedsHumanCheck。
-- Future RFC: 人工核验 `Unknown` 的审计记录、结论和关闭决定先于资源释放提交。
+- Phase 8: 人工核验 `Unknown` 的审计记录、结论和关闭决定先于资源释放提交。
 
 ### 17.6 Phase 6
 
@@ -2105,9 +2123,16 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 发布工件的版本、提交号、平台与配置样例一致，并记录回滚方式。
 - 本地环境不能验证的外部部署目标必须标记为 `NOT_RUN`，不得宣称生产可用。
 
-### 17.8 Phase 7
+### 17.8 Phase 8
 
-- 发布工件必须通过 §17.7 的端到端冒烟后才能声明发布就绪。
+- `operations.review_status` 与 `operation_reviews` 迁移必须在空库和既有 Phase 7 数据库上重复执行成功。
+- `Executing` Operation 与未核验 `Unknown` Operation 阻止 Task 终态收口。
+- `Unknown` Operation 只允许一次核验；重复核验、非法证据类型、Task 状态不匹配或结果不匹配必须拒绝并回滚。
+- 核验写入、Operation 收口、Task FSM 迁移、审计/可选 Outbox Event 与资源清理必须同一 `BEGIN IMMEDIATE` 事务提交。
+- `ConfirmedSuccess` 只能经 `NeedsHumanCheck -> Queued`，随后复用 Scheduler 重新校验；`ConfirmedFailure` 与 `ManuallyClosed` 只能经 `NeedsHumanCheck -> Cancelled`。
+- `ManuallyClosed` 后 Operation 保持 `Unknown`，禁止自动重放。
+- 核验事件只暴露脱敏审查者身份、证据类型和摘要/引用标识，不暴露证据正文、Prompt、模型输出、凭据或敏感路径。
+- Phase 8 不新增 HTTP API、Agent Engine、权限模型、部署能力或 Phase 7 之外的依赖。
 
 ## 18. Phase 0 执行任务
 

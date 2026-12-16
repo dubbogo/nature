@@ -50,6 +50,12 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 6. 通过 PR 评审建立共识、吸收反馈；修订以增量 commit 形式提交，保留设计演进历史，每次修订同时更新中英文两份。
 7. 合并后，RFC 作为长期设计记录保留；如有对应的实现 issue，可作为可选的 `Tracking Issue` 链接到 RFC。
 
+## RFC 列表
+
+- [0000_example.md](0000_example.md)：RFC 模板。
+- [0012-dual-engine.md](0012-dual-engine.md)：双引擎适配器。
+- [0093-operation-review.md](0093-operation-review.md)：Operations Ledger 人工核验与 fail-closed 收口。
+
 ## 公开内容与引用
 
 RFC 是永久公开的设计记录，其动机和每一处引用都必须能被组织外的读者访问：
