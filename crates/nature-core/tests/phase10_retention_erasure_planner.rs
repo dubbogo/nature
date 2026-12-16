@@ -127,10 +127,10 @@ async fn identical_policy_and_origin_produce_identical_plans() {
 
     assert_eq!(first, second);
     assert_eq!(
-        first.target_category.as_str(),
+        first.target_category().as_str(),
         "ReviewedOperationReferencedPayloads"
     );
-    assert_eq!(first.target_shape.as_str(), "HostHeldPayloadReferences");
+    assert_eq!(first.target_shape().as_str(), "HostHeldPayloadReferences");
 }
 
 #[test]
@@ -191,5 +191,5 @@ async fn planning_performs_no_storage_mutation() {
     let plan = OperationRetentionHostService::plan(valid_input()).expect("pure plan");
 
     assert_eq!(before, facts_snapshot(&pool).await);
-    assert_eq!(plan.window_endpoint_millis, 1_042);
+    assert_eq!(plan.window_endpoint_millis(), 1_042);
 }

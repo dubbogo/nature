@@ -68,17 +68,73 @@ impl OperationRetentionTargetShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct OperationRetentionErasurePlan {
     /// Controlled payload-reference category selected by the only supported action.
-    pub target_category: OperationRetentionTargetCategory,
+    target_category: OperationRetentionTargetCategory,
     /// Validated retention-window origin.
-    pub window_origin_kind: OperationRetentionWindowOriginKind,
+    window_origin_kind: OperationRetentionWindowOriginKind,
     /// Epoch-millisecond origin timestamp copied without transformation.
-    pub window_origin_millis: u64,
+    window_origin_millis: u64,
     /// Representable epoch-millisecond endpoint computed during policy validation.
-    pub window_endpoint_millis: u64,
+    window_endpoint_millis: u64,
     /// Shape the host must use when selecting and erasing its own targets.
-    pub target_shape: OperationRetentionTargetShape,
+    target_shape: OperationRetentionTargetShape,
 }
 
+impl OperationRetentionErasurePlan {
+    /// Returns the controlled target category.
+    pub const fn target_category(&self) -> OperationRetentionTargetCategory {
+        self.target_category
+    }
+
+    /// Returns the sanitized kind of the plan's retention-window origin.
+    pub const fn window_origin_kind(&self) -> OperationRetentionWindowOriginKind {
+        self.window_origin_kind
+    }
+
+    /// Returns the validated epoch-millisecond window origin.
+    pub const fn window_origin_millis(&self) -> u64 {
+        self.window_origin_millis
+    }
+
+    /// Returns the validated epoch-millisecond window endpoint.
+    pub const fn window_endpoint_millis(&self) -> u64 {
+        self.window_endpoint_millis
+    }
+
+    /// Returns the shape the trusted host must use for its own target selection.
+    pub const fn target_shape(&self) -> OperationRetentionTargetShape {
+        self.target_shape
+    }
+}
+
+/// ```compile_fail,E0451
+/// let input = nature_core::contracts::ports::OperationRetentionPolicyInput {
+///     retention_duration_millis: 1,
+///     window_origin: nature_core::contracts::models::OperationRetentionWindowOrigin::InjectedClock {
+///         timestamp_millis: 0,
+///     },
+///     action: Some(nature_core::contracts::models::OperationRetentionAction::EraseReferencedPayloads),
+/// };
+/// let plan = nature_core::runtime::operation_retention_host::OperationRetentionHostService::plan(input).unwrap();
+/// let _direct = nature_core::runtime::operation_retention_host::OperationRetentionErasurePlan {
+///     target_category: plan.target_category(),
+///     window_origin_kind: plan.window_origin_kind(),
+///     window_origin_millis: plan.window_origin_millis(),
+///     window_endpoint_millis: plan.window_endpoint_millis(),
+///     target_shape: plan.target_shape(),
+/// };
+/// ```
+/// ```
+/// let input = nature_core::contracts::ports::OperationRetentionPolicyInput {
+///     retention_duration_millis: 1,
+///     window_origin: nature_core::contracts::models::OperationRetentionWindowOrigin::InjectedClock {
+///         timestamp_millis: 0,
+///     },
+///     action: Some(nature_core::contracts::models::OperationRetentionAction::EraseReferencedPayloads),
+/// };
+/// let plan = nature_core::runtime::operation_retention_host::OperationRetentionHostService::plan(input).unwrap();
+/// assert_eq!(plan.target_category().as_str(), "ReviewedOperationReferencedPayloads");
+/// assert_eq!(plan.target_shape().as_str(), "HostHeldPayloadReferences");
+/// ```
 /// Fail-closed trusted-host boundary for planning Operation payload retention.
 pub struct OperationRetentionHostService;
 
@@ -164,11 +220,11 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(
-            first.target_category,
+            first.target_category(),
             OperationRetentionTargetCategory::ReviewedOperationReferencedPayloads
         );
         assert_eq!(
-            first.target_shape,
+            first.target_shape(),
             OperationRetentionTargetShape::HostHeldPayloadReferences
         );
     }
