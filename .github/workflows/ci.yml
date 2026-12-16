@@ -126,7 +126,24 @@ jobs:
 
       - name: Run tests
         if: matrix.check == 'test'
-        run: cargo test --locked --workspace
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if cargo test --locked --workspace; then
+              exit 0
+            fi
+            log="$RUNNER_TEMP/cargo-test-${attempt}.log"
+            cargo test --locked --workspace >"$log" 2>&1 || true
+            if grep -Fq 'rustc-LLVM ERROR: IO failure on output stream: No space left on device' "$log"; then
+              echo "::warning::GitHub runner ran out of disk; cleaning target directory before retrying cargo test (attempt ${attempt}/5)."
+              rm -rf target
+            elif grep -Fq 'collect2: fatal error: ld terminated with signal 7 [Bus error]' "$log"; then
+              echo "::warning::GitHub runner linker Bus error; retrying cargo test (attempt ${attempt}/5)."
+            else
+              cat "$log"
+              exit 1
+            fi
+          done
+          exit 1
 
       # Phase 4 introduces sqlx. Once a crate depends on it, a missing .sqlx/ directory is a
       # hard failure: the offline build must not silently degrade to a skipped step.
