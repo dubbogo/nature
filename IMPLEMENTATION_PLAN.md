@@ -144,8 +144,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 当前状态：Phase 8 实现与测试已交付，收口见 [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)。
 
-- 最终 main `4e71aa4e9600f49cbd53e1be918070ea5fdd3086` 的 post-merge Linux CI run
-  [49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502) 四项检查全部 PASS；
+- 最终 main `f6e7f8456e157c449d1308a1cea232d62884e695` 的 post-merge Linux CI run
+  [49797599792](https://github.com/dubbogo/nature/actions/runs/49797599792) 四项检查全部 PASS；
   本地 Windows `cargo test --locked --workspace` 因既有 ACP Windows 进程回收计时断言 FAIL。
   收口边界与 main 基线失败记录见
   [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)。

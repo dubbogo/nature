@@ -6,9 +6,9 @@ Phase 8 已完成实现收口，不新增 HTTP API、Agent Engine、权限模型
 本报告只声明 Operation Ledger 人工核验、fail-closed Task 收口与资源清理边界，不宣称生产
 部署或真实外部副作用已被验证。
 
-- 最终 main commit：`4e71aa4e9600f49cbd53e1be918070ea5fdd3086`
+- 最终 main commit：`f6e7f8456e157c449d1308a1cea232d62884e695`
 - post-merge CI：[run
-49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502)，
+49797599792](https://github.com/dubbogo/nature/actions/runs/49797599792)，
 `fmt`、`clippy`、`test` 与 `architecture` 全部 PASS
 - 验证基线 commit：`be76d43849ca2283af420f37d09ccda256ce2c3a`
 - Phase 8 issue：[#94](https://github.com/dubbogo/nature/issues/94)、[#95](https://github.com/dubbogo/nature/issues/95)、[#96](https://github.com/dubbogo/nature/issues/96)
@@ -71,6 +71,9 @@ main 基线 `be76d43849ca2283af420f37d09ccda256ce2c3a` 的 run
 仍如实记录为 FAIL。
 最终 main `4e71aa4e9600f49cbd53e1be918070ea5fdd3086` 的 post-merge run
 [49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502) 中，
+`fmt`、`clippy`、`test` 与 `architecture` 全部 PASS。
+最终 main `f6e7f8456e157c449d1308a1cea232d62884e695` 的 post-merge run
+[49797599792](https://github.com/dubbogo/nature/actions/runs/49797599792) 中，
 `fmt`、`clippy`、`test` 与 `architecture` 全部 PASS。
 
 ## 已知验证边界
