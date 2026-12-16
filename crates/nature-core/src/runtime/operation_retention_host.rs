@@ -3,9 +3,6 @@
 
 //! Deterministic Operation Review retention planning (spec Phase 10).
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
 use serde::Serialize;
 
 use crate::contracts::errors::OperationRetentionError;
@@ -82,53 +79,13 @@ pub struct OperationRetentionErasurePlan {
     pub target_shape: OperationRetentionTargetShape,
 }
 
-/// Failure returned when a host executor cannot prove that erasure succeeded.
-///
-/// Failure evidence is owned and retained by the host; the Runtime intentionally exposes no
-/// reason that could become a sensitive log field or a success/failure inference signal.
-#[derive(Debug, thiserror::Error)]
-#[error("operation retention erasure failed")]
-pub struct OperationRetentionErasureError;
-
-/// Host-owned execution boundary for one validated plan.
-///
-/// The Runtime never calls this Port itself, schedules it, records it in an Outbox, or retries
-/// it. The trusted host invokes it exactly once after authorization and its own pre-execution
-/// audit record; any `Err` means the payload state is failed or uncertain.
-#[async_trait]
-pub trait OperationRetentionErasureExecutor: Send + Sync {
-    /// Executes the host-selected targets represented by the plan.
-    async fn erase(
-        &self,
-        plan: Arc<OperationRetentionErasurePlan>,
-    ) -> Result<(), OperationRetentionErasureError>;
-}
-
 /// Fail-closed trusted-host boundary for planning Operation payload retention.
 pub struct OperationRetentionHostService;
 
 impl OperationRetentionHostService {
-    /// Creates the pure planning and one-shot delegation boundary.
+    /// Creates the pure planning boundary.
     pub const fn new() -> Self {
         Self
-    }
-
-    /// Maps a validated policy to its deterministic plan and invokes the host executor once.
-    ///
-    /// Invalid input returns before an executor reference or plan exists. Successful planning
-    /// itself performs no storage, event, Task-state or external operation. An executor failure
-    /// is returned unchanged in certainty semantics and is never retried.
-    pub async fn erase(
-        self,
-        policy_input: OperationRetentionPolicyInput,
-        executor: Arc<dyn OperationRetentionErasureExecutor>,
-    ) -> Result<OperationRetentionErasurePlan, OperationRetentionHostError> {
-        let plan = Self::plan(policy_input)?;
-        executor
-            .erase(Arc::new(plan))
-            .await
-            .map_err(|OperationRetentionErasureError| OperationRetentionHostError::ErasureFailed)?;
-        Ok(plan)
     }
 
     /// Maps an already-validated policy to its deterministic plan without any side effect.
@@ -183,15 +140,10 @@ pub enum OperationRetentionHostError {
     /// Policy validation failed before planning or any boundary call.
     #[error(transparent)]
     InvalidPolicy(#[from] OperationRetentionError),
-    /// The host executor failed or reported an uncertain result.
-    #[error("operation retention erasure failed")]
-    ErasureFailed,
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
     use serde_json::json;
 
@@ -205,29 +157,8 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct TestExecutor {
-        plans: Mutex<Vec<OperationRetentionErasurePlan>>,
-        failure: bool,
-    }
-
-    #[async_trait]
-    impl OperationRetentionErasureExecutor for TestExecutor {
-        async fn erase(
-            &self,
-            plan: Arc<OperationRetentionErasurePlan>,
-        ) -> Result<(), OperationRetentionErasureError> {
-            self.plans.lock().expect("executor test lock").push(*plan);
-            if self.failure {
-                Err(OperationRetentionErasureError)
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn identical_policies_have_identical_plans_and_selections() {
+    #[test]
+    fn identical_policies_have_identical_plans_and_selections() {
         let first = OperationRetentionHostService::plan(policy_input()).unwrap();
         let second = OperationRetentionHostService::plan(policy_input()).unwrap();
 
@@ -259,37 +190,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn invalid_policy_produces_no_plan_or_executor_call() {
-        let executor = Arc::new(TestExecutor::default());
+    #[test]
+    fn invalid_policy_produces_no_plan() {
         let mut invalid = policy_input();
         invalid.action = None;
 
-        let error = OperationRetentionHostService::new()
-            .erase(invalid, executor.clone())
-            .await
-            .expect_err("invalid policy must fail");
+        let error =
+            OperationRetentionHostService::plan(invalid).expect_err("invalid policy must fail");
 
         assert!(matches!(
             error,
             OperationRetentionHostError::InvalidPolicy(OperationRetentionError::MissingAction)
         ));
-        assert!(executor.plans.lock().expect("test lock").is_empty());
-    }
-
-    #[tokio::test]
-    async fn executor_failure_is_returned_once_without_retry() {
-        let executor = Arc::new(TestExecutor {
-            plans: Mutex::new(Vec::new()),
-            failure: true,
-        });
-
-        let error = OperationRetentionHostService::new()
-            .erase(policy_input(), executor.clone())
-            .await
-            .expect_err("injected failure must propagate");
-
-        assert!(matches!(error, OperationRetentionHostError::ErasureFailed));
-        assert_eq!(executor.plans.lock().expect("test lock").len(), 1);
     }
 }

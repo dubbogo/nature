@@ -3,8 +3,6 @@
 
 //! Phase 10 retention erasure planner acceptance tests (spec §17.10).
 
-use std::sync::{Arc, Mutex};
-
 use sqlx::sqlite::SqlitePool;
 
 use nature_core::adapters::storage::sqlite::open;
@@ -18,38 +16,9 @@ use nature_core::contracts::ports::{
     OperationRetentionPolicyInput, OperationReviewRepository, OperationReviewRequest,
 };
 use nature_core::runtime::operation_retention_host::{
-    OperationRetentionErasureError, OperationRetentionErasureExecutor,
-    OperationRetentionErasurePlan, OperationRetentionHostError, OperationRetentionHostService,
+    OperationRetentionHostError, OperationRetentionHostService,
 };
 use tempfile::TempDir;
-
-#[derive(Default)]
-struct RecordingExecutor {
-    plans: Mutex<Vec<OperationRetentionErasurePlan>>,
-}
-
-#[async_trait::async_trait]
-impl OperationRetentionErasureExecutor for RecordingExecutor {
-    async fn erase(
-        &self,
-        plan: Arc<OperationRetentionErasurePlan>,
-    ) -> Result<(), OperationRetentionErasureError> {
-        self.plans.lock().expect("executor plan lock").push(*plan);
-        Ok(())
-    }
-}
-
-struct FailingExecutor;
-
-#[async_trait::async_trait]
-impl OperationRetentionErasureExecutor for FailingExecutor {
-    async fn erase(
-        &self,
-        _plan: Arc<OperationRetentionErasurePlan>,
-    ) -> Result<(), OperationRetentionErasureError> {
-        Err(OperationRetentionErasureError)
-    }
-}
 
 fn valid_input() -> OperationRetentionPolicyInput {
     OperationRetentionPolicyInput {
@@ -164,28 +133,18 @@ async fn identical_policy_and_origin_produce_identical_plans() {
     assert_eq!(first.target_shape.as_str(), "HostHeldPayloadReferences");
 }
 
-#[tokio::test]
-async fn invalid_policy_never_creates_a_plan_or_calls_the_executor() {
+#[test]
+fn invalid_policy_never_creates_a_plan() {
     let mut invalid = valid_input();
     invalid.retention_duration_millis = 0;
-    let executor = Arc::new(RecordingExecutor::default());
 
-    let error = OperationRetentionHostService::new()
-        .erase(invalid, executor.clone())
-        .await
-        .expect_err("invalid policy must fail closed");
+    let error =
+        OperationRetentionHostService::plan(invalid).expect_err("invalid policy must fail closed");
 
     assert!(matches!(
         error,
         OperationRetentionHostError::InvalidPolicy(OperationRetentionError::NonPositiveDuration)
     ));
-    assert!(
-        executor
-            .plans
-            .lock()
-            .expect("executor plan lock")
-            .is_empty()
-    );
 }
 
 #[test]
@@ -206,17 +165,20 @@ fn serialized_plan_has_only_sanitized_fields() {
 }
 
 #[tokio::test]
-async fn erasure_failure_keeps_review_and_task_facts_unchanged() {
-    let (pool, _repository, service, _temp) = reviewed_database().await;
+async fn planning_failure_keeps_review_and_task_facts_unchanged() {
+    let (pool, _repository, _service, _temp) = reviewed_database().await;
     let before = stored_state(&pool).await;
     let before_snapshot = facts_snapshot(&pool).await;
+    let mut invalid = valid_input();
+    invalid.retention_duration_millis = 0;
 
-    let error = service
-        .erase(valid_input(), Arc::new(FailingExecutor))
-        .await
-        .unwrap_err();
+    let error =
+        OperationRetentionHostService::plan(invalid).expect_err("invalid policy must fail closed");
 
-    assert!(matches!(error, OperationRetentionHostError::ErasureFailed));
+    assert!(matches!(
+        error,
+        OperationRetentionHostError::InvalidPolicy(OperationRetentionError::NonPositiveDuration)
+    ));
     assert_eq!(before, stored_state(&pool).await);
     assert_eq!(before_snapshot, facts_snapshot(&pool).await);
 }
