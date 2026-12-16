@@ -16,7 +16,7 @@ Phase 10 已完成实现收口。本阶段交付 Operation Review 保留与清�
   PR [#130](https://github.com/dubbogo/nature/pull/130)、合并 commit
   `64e1ab77b4429d1248fc79fcd8355d7e4c4e7d98`
 - 报告评审与 CI head：PR [#131](https://github.com/dubbogo/nature/pull/131)
-  commit `7467c43c090851607d9faf7af6a2e03e5d5ba6a4`
+  commit `1ae4f41d5c453704636f5f58b3a21c6970fae28a`
 - 本地验证环境：Windows，`rustc 1.95.0 (59807616e 2026-04-14)`
 
 ## 交付物
@@ -68,7 +68,8 @@ Phase 10 已完成实现收口。本阶段交付 Operation Review 保留与清�
 | `cargo test --locked -p nature-core --lib runtime::operation_retention_host` | PASS | 3 passed, 0 failed |
 | `cargo run --locked --quiet -p nature-archcheck` | PASS | 输出 `architecture check passed: 77 source files, 98 layer dependency edges` |
 | `git diff --check` | PASS | 文档修改前在基线运行，exit 0 且无输出 |
-| `review-docs` documentation self-audit | PASS | PR #131 head `7467c43…`：changed files 恰为 `IMPLEMENTATION_PLAN.md` 与 `docs/PHASE10_REPORT.md`；高影响声明对照源码、测试、issue、PR、CI 与 allowed-changes 边界复查，无 finding。这是 self-audit，不是独立评审结论。 |
+| `review-docs` self-audit | PASS | PR #131 head `7467c43…`：changed files 恰为 `IMPLEMENTATION_PLAN.md` 与 `docs/PHASE10_REPORT.md`；高影响声明对照源码、测试、issue、PR、CI 与 allowed-changes 边界复查，无 finding。这是 self-audit，不是独立评审结论。 |
+| `review-docs` independent PR review | NOT_RUN | 待本 PR 的独立文档评审完成后更新结果与 commit。 |
 
 ## CI
 
@@ -80,7 +81,7 @@ Phase 10 已完成实现收口。本阶段交付 Operation Review 保留与清�
 | [main run 49850327368](https://github.com/dubbogo/nature/actions/runs/49850327368) | merge/main `64e1ab77b4429d1248fc79fcd8355d7e4c4e7d98` | `fmt`, `clippy`, `test`, `architecture` | PASS |
 | [PR #131 run 49852325438](https://github.com/dubbogo/nature/actions/runs/49852325438) | report head `7467c43c090851607d9faf7af6a2e03e5d5ba6a4` | `fmt`, `clippy`, `test`, `architecture`; `test` 的 Run tests 与 Verify sqlx offline metadata steps | PASS |
 | [PR #131 run 49853482962](https://github.com/dubbogo/nature/actions/runs/49853482962) | report head `005a53082757cd90e73c7bae9fec8d142a4cac0b` | `fmt`, `clippy`, `architecture` PASS；`test` job 结论 FAIL | 记录为 ENV_FAIL，不作为 Phase 10 判据。Run tests 与 Verify sqlx offline metadata steps 均成功且 no failing test result；后续 Post Restore Cargo cache 因 runner `No space left on device` 的 cache upload 失败，产生 job FAIL。 |
-| [PR #131 run 49854516608](https://github.com/dubbogo/nature/actions/runs/49854516608) | final report head `3132f7378e04977ee6676a7466c281c1a8a4fafe` | `fmt`, `clippy`, `test`, `architecture`; `test` 的 Run tests、Verify sqlx offline metadata 与 Post Restore Cargo cache steps | PASS |
+| [PR #131 run 49854516608](https://github.com/dubbogo/nature/actions/runs/49854516608) | report revision `3132f7378e04977ee6676a7466c281c1a8a4fafe` | `fmt`, `clippy`, `test`, `architecture`; `test` 的 Run tests、Verify sqlx offline metadata 与 Post Restore Cargo cache steps | PASS |
 | [PR #131 run 49855761983 attempt 2](https://github.com/dubbogo/nature/actions/runs/49855761983/attempts/2) | final report head `1ae4f41d5c453704636f5f58b3a21c6970fae28a` | rerun-failed jobs only：`test`，其 Run tests、Verify sqlx offline metadata 与 Post Restore Cargo cache steps；同 SHA 同 attempt 的 `fmt`, `clippy`, `architecture` 先前 PASS | PASS |
 
 PR #129 和 #130 的 `statusCheckRollup` 另有 `CodeRabbit` NEUTRAL；本报告只以四项 required workflow
