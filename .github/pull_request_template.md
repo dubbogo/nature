@@ -32,7 +32,7 @@ later phase than the one currently accepted. Say so if it does.
 
 <!--
 Call out changes to public APIs, persisted formats, CLI flags, config, or security behavior.
-Update docs/PROJECT_SPEC.md and docs/MATE_REUSE.md when a constraint or cross-reference moves.
+Update docs/PROJECT_SPEC.md and relevant active documentation when a constraint or cross-reference moves.
 -->
 
 # Design contract check
