@@ -60,6 +60,7 @@ struct AttemptRecord {
     binding: AttemptBinding,
     state: RetentionExecutionAttemptState,
     outcome: Option<RetentionExecutionOutcome>,
+    failure_reason: Option<String>,
 }
 
 /// Pure in-memory attempt registry; it never performs deletion or persistence.
@@ -119,6 +120,7 @@ impl RetentionExecutionAttemptRegistry {
                         binding,
                         state: RetentionExecutionAttemptState::Reserved,
                         outcome: None,
+                        failure_reason: None,
                     },
                 );
                 Ok(RetentionExecutionReservationDecision::Granted)
@@ -165,6 +167,13 @@ impl RetentionExecutionAttemptRegistry {
                 outcome: existing,
             });
         }
+        let failure_reason = if outcome == RetentionExecutionOutcome::Failed {
+            input.failure_reason
+        } else {
+            input
+                .failure_reason
+                .filter(|reason| !reason.trim().is_empty())
+        };
 
         record.state = match outcome {
             RetentionExecutionOutcome::Unknown => RetentionExecutionAttemptState::Unknown,
@@ -173,7 +182,20 @@ impl RetentionExecutionAttemptRegistry {
             }
         };
         record.outcome = Some(outcome);
+        record.failure_reason = failure_reason;
         Ok(RetentionExecutionSubmissionDecision::Recorded)
+    }
+
+    /// Returns the recorded outcome and sanitized failure reason without mutation.
+    pub fn recorded_outcome(
+        &self,
+        attempt_id: &RetentionExecutionAttemptId,
+    ) -> Result<Option<(RetentionExecutionOutcome, Option<String>)>, OperationRetentionError> {
+        let attempts = lock_attempts(&self.attempts)?;
+        Ok(attempts
+            .get(attempt_id)
+            .map(|record| (record.outcome, record.failure_reason.clone()))
+            .and_then(|(outcome, failure_reason)| outcome.map(|outcome| (outcome, failure_reason))))
     }
 }
 
