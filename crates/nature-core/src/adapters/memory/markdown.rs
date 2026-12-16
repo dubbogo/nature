@@ -49,6 +49,41 @@ impl MarkdownMemoryRepository {
         create_dir(self.root.join("archive"))
     }
 
+    /// Returns active memory identifiers for one category; archive is intentionally excluded.
+    pub async fn active_ids(&self, kind: MemoryKind) -> Result<Vec<String>, MemoryError> {
+        let directory = match kind {
+            MemoryKind::Core => self.root.clone(),
+            MemoryKind::Project => self.root.join("projects"),
+            MemoryKind::Lesson => self.root.join("lessons"),
+            MemoryKind::Archive => {
+                return Err(MemoryError::Unavailable {
+                    reason: "archive memory is not active".to_string(),
+                });
+            }
+        };
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let read_dir = std::fs::read_dir(&directory).map_err(|error| MemoryError::Unavailable {
+            reason: error.to_string(),
+        })?;
+        let mut ids = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|error| MemoryError::Unavailable {
+                reason: error.to_string(),
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("md") {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|value| value.to_str()) {
+                ids.push(id.to_string());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
     fn path_for(&self, id: &str, kind: MemoryKind) -> Result<PathBuf, MemoryError> {
         validate_id(id)?;
         let file_name = format!("{id}.md");
