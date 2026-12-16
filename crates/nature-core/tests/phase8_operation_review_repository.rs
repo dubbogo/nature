@@ -8,13 +8,15 @@ use sqlx::sqlite::SqlitePool;
 use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
 use nature_core::adapters::storage::sqlite::open;
 use nature_core::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
+use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::models::{
     OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
     OperationReviewStatus, TaskId, TaskStatus,
 };
 use nature_core::contracts::ports::{
-    OperationReviewRepository, OperationReviewRequest, TaskRepository, TaskTransition,
+    OperationReviewRepository, OperationReviewRequest, ResourceLeaseRequest,
+    ResourceLockRepository, TaskRepository, TaskTransition,
 };
 use tempfile::TempDir;
 
@@ -84,6 +86,44 @@ fn request(outcome: OperationReviewOutcome) -> OperationReviewRequest {
     }
 }
 
+async fn seed_resources(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO approvals (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at) \
+                 VALUES ('approval', ?, 'attempt', 'approved', 'head', 'snapshot', 1)",
+    )
+    .bind(TASK_ID)
+    .execute(pool)
+    .await
+    .expect("seed approval");
+    sqlx::query(
+        "INSERT INTO sandbox_tickets (id, approval_id, attempt_id, expires_at) \
+                 VALUES ('ticket', 'approval', 'attempt', 40_000)",
+    )
+    .execute(pool)
+    .await
+    .expect("seed sandbox ticket");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at) \
+                 VALUES ('resource', ?, 40_000)",
+    )
+    .bind(TASK_ID)
+    .execute(pool)
+    .await
+    .expect("seed resource lock");
+}
+
+async fn resource_counts(pool: &SqlitePool) -> (i64, i64, i64) {
+    sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT \
+           (SELECT COUNT(*) FROM resource_locks), \
+           (SELECT COUNT(*) FROM approvals), \
+           (SELECT COUNT(*) FROM sandbox_tickets)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count resources")
+}
+
 async fn state(pool: &SqlitePool) -> (String, String, String) {
     sqlx::query_as::<_, (String, String, String)>(
         "SELECT t.status, o.status, o.review_status \
@@ -118,6 +158,7 @@ async fn outbox_count(pool: &SqlitePool) -> i64 {
 #[tokio::test]
 async fn b01_confirmed_success_queues_and_persists_all_records() {
     let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
     repository
         .submit(request(OperationReviewOutcome::ConfirmedSuccess))
         .await
@@ -132,6 +173,7 @@ async fn b01_confirmed_success_queues_and_persists_all_records() {
     );
     assert_eq!(counts(&pool).await, (1, 1));
     assert_eq!(outbox_count(&pool).await, 1);
+    assert_eq!(resource_counts(&pool).await, (0, 0, 0));
 
     let event = sqlx::query_as::<_, (String, String, i64)>(
         "SELECT kind, payload, created_at FROM task_events WHERE task_id = ?",
@@ -180,6 +222,7 @@ async fn b02_confirmed_failure_cancels_task_and_writes_audit() {
 #[tokio::test]
 async fn b03_manual_closure_retains_unknown_and_cancels() {
     let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
     repository
         .submit(request(OperationReviewOutcome::ManuallyClosed))
         .await
@@ -194,6 +237,115 @@ async fn b03_manual_closure_retains_unknown_and_cancels() {
     );
     assert_eq!(counts(&pool).await, (1, 1));
     assert_eq!(outbox_count(&pool).await, 1);
+    assert_eq!(resource_counts(&pool).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn c01_manual_closure_writes_audit_before_releasing_resources() {
+    let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+    let mut closure = request(OperationReviewOutcome::ManuallyClosed);
+    closure.reviewer = "sha256:reviewer-digest".to_string();
+    closure.evidence_ref = "voucher:sha256:evidence-digest".to_string();
+    closure.evidence_type = OperationReviewEvidenceType::HumanVoucher;
+
+    repository
+        .submit(closure)
+        .await
+        .expect("submit manual closure");
+
+    let event =
+        sqlx::query_scalar::<_, String>("SELECT payload FROM task_events WHERE task_id = ?")
+            .bind(TASK_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("load manual closure event");
+    assert!(!event.contains("sha256:reviewer-digest"));
+    assert!(event.contains(r#""evidence_type":"HumanVoucher""#));
+    assert!(event.contains(r#""evidence_ref":"voucher:sha256:evidence-digest""#));
+    assert_eq!(resource_counts(&pool).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn c02_confirmed_success_allows_scheduler_resource_reacquisition() {
+    let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+
+    repository
+        .submit(request(OperationReviewOutcome::ConfirmedSuccess))
+        .await
+        .expect("submit confirmed success");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
+            .bind(TASK_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("load task"),
+        "queued"
+    );
+
+    let lease = SqliteResourceLockRepository::new(pool.clone())
+        .acquire_all(ResourceLeaseRequest {
+            task_id: TaskId::new(TASK_ID),
+            keys: vec!["resource".to_string()],
+            expires_at_millis: 50_000,
+        })
+        .await
+        .expect("scheduler must reacquire the released resource");
+    assert_eq!(lease.len(), 1);
+    assert_eq!(lease[0].key, "resource");
+}
+
+#[tokio::test]
+async fn c03_confirmed_failure_and_manual_closure_clean_resources() {
+    for outcome in [
+        OperationReviewOutcome::ConfirmedFailure,
+        OperationReviewOutcome::ManuallyClosed,
+    ] {
+        let (pool, repository, _temp) = seed().await;
+        seed_resources(&pool).await;
+
+        repository
+            .submit(request(outcome))
+            .await
+            .expect("submit terminal review");
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
+                .bind(TASK_ID)
+                .fetch_one(&pool)
+                .await
+                .expect("load task"),
+            "cancelled"
+        );
+        assert_eq!(resource_counts(&pool).await, (0, 0, 0));
+    }
+}
+
+#[tokio::test]
+async fn c05_review_event_omits_sensitive_content() {
+    let (pool, repository, _temp) = seed().await;
+    let mut review = request(OperationReviewOutcome::ConfirmedFailure);
+    review.reviewer = "sha256:reviewer-digest".to_string();
+    review.evidence_type = OperationReviewEvidenceType::HumanVoucher;
+    review.evidence_ref = "voucher:sha256:evidence-digest".to_string();
+
+    repository.submit(review).await.expect("submit review");
+    let event =
+        sqlx::query_scalar::<_, String>("SELECT payload FROM task_events WHERE task_id = ?")
+            .bind(TASK_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("load review event");
+
+    assert!(!event.contains("sha256:reviewer-digest"));
+    assert!(!event.contains("credential"));
+    assert!(!event.contains("prompt"));
+    assert!(!event.contains("model output"));
+    assert!(!event.contains("C:\\secure\\path"));
+    assert_eq!(
+        event,
+        r#"{"operation_id":"operation","review_id":"review","outcome":"ConfirmedFailure","evidence_type":"HumanVoucher","evidence_ref":"voucher:sha256:evidence-digest"}"#
+    );
 }
 
 #[tokio::test]
@@ -311,6 +463,50 @@ async fn b07_commit_failure_rolls_back_review_and_closure() {
     );
     assert_eq!(counts(&pool).await, (0, 0));
     assert_eq!(outbox_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn c04_failure_before_manual_cleanup_keeps_resources() {
+    let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+    sqlx::query("INSERT INTO operation_reviews (review_id, operation_id, reviewer, reviewed_at, review_outcome, evidence_type, evidence_ref) \
+                 VALUES ('review', ?, 'other', 1, 'ConfirmedSuccess', 'HumanVoucher', 'voucher:sha256:other')")
+        .bind(OPERATION_ID)
+        .execute(&pool)
+        .await
+        .expect("seed conflicting review id");
+
+    let error = repository
+        .submit(request(OperationReviewOutcome::ManuallyClosed))
+        .await
+        .expect_err("audit failure must roll back manual closure");
+    assert!(matches!(error, StorageError::Unavailable { .. }));
+    assert_eq!(
+        state(&pool).await,
+        (
+            "needs_human_check".to_string(),
+            "Unknown".to_string(),
+            OperationReviewStatus::Unreviewed.as_str().to_string()
+        )
+    );
+    assert_eq!(counts(&pool).await, (1, 0));
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(resource_counts(&pool).await, (1, 1, 1));
+}
+
+#[tokio::test]
+async fn crash_after_unknown_operation_but_before_manual_audit_keeps_resources() {
+    let (pool, _repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+    let (before_resources, before_outbox) =
+        (resource_counts(&pool).await, outbox_count(&pool).await);
+
+    assert_eq!(
+        before_resources,
+        (1, 1, 1),
+        "the process died after the Unknown operation was recorded but before manual audit"
+    );
+    assert_eq!(before_outbox, 0);
 }
 
 #[tokio::test]
