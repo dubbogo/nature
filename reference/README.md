@@ -41,9 +41,5 @@ Apache-2.0 允许商用与修改，但**不允许去掉版权声明**，也不�
    只作用于 workspace 成员；`tools/archcheck` 只扫描 `crates/` 下每个产品 crate 的
    `src/`，天然跳过 `reference/`，不要为了让它扫描这里而放宽扫描范围。
 4. **不当作事实来源**：mate 的架构与本项目规格不同（单 crate、工单领域、`rusqlite`）。
-   能否借鉴以 [../docs/MATE_REUSE.md](../docs/MATE_REUSE.md) 的逐文件结论为准。
-
-## 移植清单
-
-逐文件的「直接移植 / 改造移植 / 仅参考 / 不适用」判定，以及各自对应的 nature 目标模块与
-阶段，见 [../docs/MATE_REUSE.md](../docs/MATE_REUSE.md)。
+   能否借鉴、落到哪个模块、属于哪个 Phase，以 `docs/PROJECT_SPEC.md` 和对应 issue / PR
+   中的说明为准；不要凭「mate 有类似代码」提前实现后续阶段。
