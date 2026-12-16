@@ -130,27 +130,31 @@ fn validate(config: &SandboxConfig) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn classify(
-    output: SandboxCommandOutput,
-    operation: &'static str,
-) -> Result<SandboxCleanupResult, SandboxError> {
+fn classify(output: SandboxCommandOutput) -> Result<SandboxCleanupResult, SandboxError> {
     if output.status == 0 {
         return Ok(SandboxCleanupResult::Completed);
     }
     let diagnostics = format!("{} {}", output.stdout, output.stderr);
-    if diagnostics.to_ascii_lowercase().contains("no such") && operation == "cleanup" {
+    if diagnostics
+        .to_ascii_lowercase()
+        .contains("no such container")
+    {
         return Ok(SandboxCleanupResult::AlreadyGone);
     }
-    let reason = if diagnostics.trim().is_empty() {
-        format!("docker {operation} failed")
-    } else {
-        diagnostics.trim().to_string()
-    };
-    Err(SandboxError::Failed { reason })
+    Err(failure_reason(&output, "stop"))
 }
 
 fn failure_reason(output: &SandboxCommandOutput, operation: &'static str) -> SandboxError {
     let diagnostics = format!("{} {}", output.stdout, output.stderr);
+    let normalized = diagnostics.to_ascii_lowercase();
+    if normalized.contains("cannot connect to the docker daemon")
+        || normalized.contains("docker daemon is not running")
+        || normalized.contains("error during connect")
+    {
+        return SandboxError::Unavailable {
+            reason: "docker daemon is unavailable".to_string(),
+        };
+    }
     let reason = if diagnostics.trim().is_empty() {
         format!("docker {operation} failed")
     } else {
@@ -192,14 +196,16 @@ impl<R: SandboxCommandRunner> Sandbox for DockerSandboxAdapter<R> {
                 &config.process_limit.to_string(),
                 "--network",
                 if config.allow_network {
-                    "default"
+                    "bridge"
                 } else {
                     "none"
                 },
+                "--entrypoint",
+                "/bin/sh",
                 &config.image,
                 "/bin/sh",
                 "-c",
-                "exec sleep infinity",
+                "sleep infinity",
             ]))
             .await?;
         if output.status != 0 {
@@ -246,7 +252,7 @@ impl<R: SandboxCommandRunner> Sandbox for DockerSandboxAdapter<R> {
         if output.status == 0 {
             return Ok(SandboxCleanupResult::Completed);
         }
-        classify(output, "stop")
+        classify(output)
     }
 
     async fn cleanup(&self, handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
@@ -257,7 +263,7 @@ impl<R: SandboxCommandRunner> Sandbox for DockerSandboxAdapter<R> {
         if output.status == 0 {
             return Ok(SandboxCleanupResult::Completed);
         }
-        classify(output, "cleanup")
+        classify(output)
     }
 }
 
@@ -273,6 +279,8 @@ mod tests {
         #[default]
         Success,
         SpawnFailure,
+        DaemonUnavailable,
+        ContainerMissing,
         Failure,
     }
 
@@ -309,6 +317,16 @@ mod tests {
                 }),
                 FixtureBehavior::SpawnFailure => Err(SandboxError::Unavailable {
                     reason: "docker binary not found".to_string(),
+                }),
+                FixtureBehavior::DaemonUnavailable => Ok(SandboxCommandOutput {
+                    status: 1,
+                    stdout: String::new(),
+                    stderr: "Cannot connect to the Docker daemon".to_string(),
+                }),
+                FixtureBehavior::ContainerMissing => Ok(SandboxCommandOutput {
+                    status: 1,
+                    stdout: String::new(),
+                    stderr: "Error response from daemon: No such container".to_string(),
                 }),
                 FixtureBehavior::Failure => Ok(SandboxCommandOutput {
                     status: 125,
@@ -398,6 +416,12 @@ mod tests {
                 "D:\\test\\workspace:/workspace".to_string()
             ]));
         assert!(command.args.contains(&"--workdir=/workspace".to_string()));
+        assert!(
+            command
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--entrypoint".to_string(), "/bin/sh".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -415,6 +439,35 @@ mod tests {
         let commands = runner.inner.lock().unwrap().commands.clone();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].program, "docker");
+    }
+
+    #[tokio::test]
+    async fn docker_daemon_unavailability_is_classified() {
+        let sandbox = adapter();
+        let runner = sandbox.runner.clone();
+        runner.inner.lock().unwrap().behavior = FixtureBehavior::DaemonUnavailable;
+        let error = sandbox.create(&config()).await.unwrap_err();
+        assert_eq!(
+            error,
+            SandboxError::Unavailable {
+                reason: "docker daemon is unavailable".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_container_is_already_gone_for_stop_and_cleanup() {
+        let sandbox = adapter();
+        let runner = sandbox.runner.clone();
+        runner.inner.lock().unwrap().behavior = FixtureBehavior::ContainerMissing;
+        assert_eq!(
+            sandbox.stop(&handle()).await.unwrap(),
+            SandboxCleanupResult::AlreadyGone
+        );
+        assert_eq!(
+            sandbox.cleanup(&handle()).await.unwrap(),
+            SandboxCleanupResult::AlreadyGone
+        );
     }
 
     #[tokio::test]
@@ -438,15 +491,24 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_resource_limits() {
         let sandbox = adapter();
-        for mut invalid in [config(), config(), config()] {
-            invalid.cpu_count = 0.0;
-            invalid.memory_bytes = 0;
-            invalid.process_limit = 0;
+        for (field, value) in [("cpu", 0.0), ("memory", 0.0), ("process", 0.0)] {
+            let mut invalid = config();
+            match field {
+                "cpu" => invalid.cpu_count = value,
+                "memory" => invalid.memory_bytes = value as u64,
+                _ => invalid.process_limit = value as u32,
+            }
             assert!(matches!(
                 sandbox.create(&invalid).await,
                 Err(SandboxError::InvalidConfig { .. })
             ));
         }
+        let mut non_finite = config();
+        non_finite.cpu_count = f64::NAN;
+        assert!(matches!(
+            sandbox.create(&non_finite).await,
+            Err(SandboxError::InvalidConfig { .. })
+        ));
         let commands = sandbox.runner.inner.lock().unwrap().commands.clone();
         assert!(commands.is_empty());
     }
