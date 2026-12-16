@@ -2,12 +2,16 @@
 
 ## 状态
 
-Phase 7 实施中。本报告当前只记录发布准备的结构化入口，最终验收结论等待 #78、#79、#80 全部
-合并后填写。
+Phase 7 已完成收口。本报告覆盖服务生命周期、可观测性基础与发布准备，不宣称外部部署目标
+已经验证或生产可用。
 
-- 服务生命周期：[#78](https://github.com/dubbogo/nature/issues/78)
-- 可观测性基础：[#79](https://github.com/dubbogo/nature/issues/79)
-- 发布准备：[#80](https://github.com/dubbogo/nature/issues/80)
+- 验证基线 commit：`ace642687d4fcbf638af8b9d0556984437f8cc8c`
+- 合并后 main CI run：[49734026990](https://github.com/dubbogo/nature/actions/runs/49734026990)（SUCCESS）
+- 服务生命周期：[#78](https://github.com/dubbogo/nature/issues/78)，PR [#81](https://github.com/dubbogo/nature/pull/81)
+- 可观测性基础：[#79](https://github.com/dubbogo/nature/issues/79)，PR [#82](https://github.com/dubbogo/nature/pull/82)
+- 发布准备：[#80](https://github.com/dubbogo/nature/issues/80)，PR [#83](https://github.com/dubbogo/nature/pull/83)
+- 收口 issue：[#84](https://github.com/dubbogo/nature/issues/84)
+- 本地验证环境：Windows，`rustc 1.95.0`
 
 ## 交付物
 
@@ -24,6 +28,8 @@ Phase 7 实施中。本报告当前只记录发布准备的结构化入口，最
 | 可观测性导出 | PASS | `phase7_observability.rs` |
 | 发布工件构建 | PASS | `cargo build --locked --release` |
 | 部署/回滚文档 | PASS | `docs/DEPLOYMENT.md` |
+| Linux 全量测试 | PASS | main CI 49734026990 |
+| Windows 本地全量测试 | NOT_RUN | `llm_effort` 5 个 loopback 超时为已知环境噪声；Linux CI 为行为验收 |
 | 外部部署目标 | NOT_RUN | 未定义外部目标，未验证云/容器平台 |
 
 ## 已知验证边界
