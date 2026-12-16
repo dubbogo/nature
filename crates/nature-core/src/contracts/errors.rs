@@ -322,6 +322,12 @@ pub enum OperationRetentionError {
     /// The in-memory execution registry lock was poisoned.
     #[error("retention execution registry state is unavailable")]
     ExecutionRegistryPoisoned,
+    /// The trusted-host orchestration plan is missing.
+    #[error("retention orchestration sanitized_plan is required")]
+    MissingOrchestrationPlan,
+    /// The orchestration attempt identifier is required.
+    #[error("retention orchestration attempt_id is required")]
+    MissingOrchestrationAttempt,
 }
 
 /// Resource lock errors.
