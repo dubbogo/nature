@@ -146,15 +146,29 @@ impl TaskManagement for TaskManager {
 
 fn validate_task_id(task_id: &TaskId) -> Result<(), TaskError> {
     let value = task_id.as_str();
-    if value.is_empty() {
+    let valid = !value.is_empty()
+        && value.len() <= 255
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+        && !value.contains("__")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid {
+        // The specified pattern cannot distinguish an empty value in its shape alone, so the
+        // message reports both the rule and the offending length without echoing the value.
+        let invalid_reason = if value.is_empty() {
+            "task_id must not be empty".to_string()
+        } else if value.len() > 255 {
+            format!("task_id must not exceed 255 bytes; got {}", value.len())
+        } else {
+            "task_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ and must not contain __"
+                .to_string()
+        };
         return Err(TaskError::InvalidRequest {
-            reason: "task_id must not be empty".to_string(),
-        });
-    }
-    let limit = 255usize;
-    if value.len() > limit {
-        return Err(TaskError::InvalidRequest {
-            reason: format!("task_id must not exceed {limit} bytes"),
+            reason: invalid_reason,
         });
     }
     Ok(())

@@ -205,6 +205,41 @@ async fn task_api_reports_one_winner_for_concurrent_cancellation() {
     );
 }
 
+#[tokio::test]
+async fn task_api_rejects_ids_that_violate_the_runtime_boundary_contract() {
+    let (manager, _temp) = repository().await;
+    let invalid_ids = [
+        "", "_task", "-task", ".task", "task/1", "task:1", "task?1", "task 1", "task__1", "task\t1",
+    ];
+    for task_id in invalid_ids {
+        let error = manager
+            .create(TaskId::new(task_id), 1)
+            .await
+            .expect_err("invalid task id");
+        assert!(
+            matches!(error, TaskError::InvalidRequest { .. }),
+            "expected invalid request for {task_id:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_api_accepts_the_specified_id_shape_up_to_255_bytes() {
+    let (manager, _temp) = repository().await;
+    let task_id = "a".repeat(255);
+    let task = manager
+        .create(TaskId::new(task_id), 1)
+        .await
+        .expect("255-byte identifier is valid");
+    assert_eq!(task.task_id.as_str().len(), 255);
+
+    let error = manager
+        .create(TaskId::new(format!("a{}", "a".repeat(255))), 1)
+        .await
+        .expect_err("256-byte identifier is invalid");
+    assert!(matches!(error, TaskError::InvalidRequest { .. }));
+}
+
 struct SynchronizedGetRepository {
     repository: Arc<SqliteTaskLedger>,
     barrier: Arc<tokio::sync::Barrier>,
