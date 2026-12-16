@@ -281,6 +281,26 @@ pub enum OperationReviewError {
     TimestampOutOfRange,
 }
 
+/// Operation Review retention-policy validation errors.
+///
+/// These failures are pre-Port domain failures. They must not enter planning, persistence,
+/// events or any external side effect.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum OperationRetentionError {
+    /// The retention duration is zero.
+    #[error("retention_duration_millis must be positive")]
+    NonPositiveDuration,
+    /// The window origin cannot be represented as an epoch millisecond value.
+    #[error("retention window origin is not representable as epoch milliseconds")]
+    OriginOutOfRange,
+    /// Checked endpoint addition overflowed or left the epoch-millisecond range.
+    #[error("retention window endpoint is not representable as epoch milliseconds")]
+    EndpointOutOfRange,
+    /// No explicit erasure action was supplied.
+    #[error("retention action must be explicit")]
+    MissingAction,
+}
+
 /// Resource lock errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockError {

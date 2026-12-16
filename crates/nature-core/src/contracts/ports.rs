@@ -18,14 +18,15 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::errors::{
-    AgentError, ApprovalError, LockError, MemoryError, OperationReviewError, PermissionError,
-    StorageError, ToolError,
+    AgentError, ApprovalError, LockError, MemoryError, OperationRetentionError,
+    OperationReviewError, PermissionError, StorageError, ToolError,
 };
 use super::events::AgentEvent;
 use super::memory::{MemoryHit, MemoryRecord, MemoryWrite};
 use super::models::{
-    ApprovalId, AttemptId, EffortTier, Lane, OperationId, OperationReviewEvidenceType,
-    OperationReviewId, OperationReviewOutcome, TaskId, TaskStatus,
+    ApprovalId, AttemptId, EffortTier, Lane, OperationId, OperationRetentionAction,
+    OperationRetentionWindowOrigin, OperationReviewEvidenceType, OperationReviewId,
+    OperationReviewOutcome, TaskId, TaskStatus,
 };
 pub use super::monitoring::{ResourceLeaseStatus, RuntimeSnapshot, RuntimeSnapshotError};
 use super::permissions::{PermissionDecision, PermissionRequest};
@@ -709,6 +710,74 @@ fn validate_boundary_value(field: &'static str, value: &str) -> Result<(), Opera
 pub trait OperationReviewRepository: Send + Sync {
     /// Persists one immutable review for an uncertain Operation.
     async fn submit(&self, review: OperationReviewRequest) -> Result<(), StorageError>;
+}
+
+/// Trusted-host request to define retention for reviewed Operation payload references.
+///
+/// The host must call [`validate`](Self::validate) before passing the request toward planning or
+/// any persistence boundary. Validation is pure and owns only domain time/action invariants;
+/// authentication, authorization, target selection and erasure execution remain host
+/// responsibilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRetentionPolicyInput {
+    /// Positive retention duration, in milliseconds.
+    pub retention_duration_millis: u64,
+    /// Explicit trusted origin source and its epoch-millisecond value.
+    pub window_origin: OperationRetentionWindowOrigin,
+    /// Explicit erasure action; `None` is always rejected.
+    pub action: Option<OperationRetentionAction>,
+}
+
+/// Deterministic, validated form of an [`OperationRetentionPolicyInput`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRetentionPolicy {
+    /// Exactly the supplied positive retention duration.
+    pub retention_duration_millis: u64,
+    /// Exactly the supplied trusted origin source and timestamp.
+    pub window_origin: OperationRetentionWindowOrigin,
+    /// Representable epoch-millisecond endpoint produced by checked addition.
+    pub window_endpoint_millis: u64,
+    /// Exactly the supplied erasure action.
+    pub action: OperationRetentionAction,
+}
+
+impl OperationRetentionPolicyInput {
+    /// Validates the policy and returns its deterministic representation.
+    ///
+    /// Origins and endpoints must fit the repository's signed epoch-millisecond range. The
+    /// endpoint is computed with checked addition, so no duration or timestamp is truncated.
+    /// Failure means no validated policy exists; callers must stop before planning, audit
+    /// events, transactions or side effects.
+    pub fn validate(&self) -> Result<OperationRetentionPolicy, OperationRetentionError> {
+        if self.retention_duration_millis == 0 {
+            return Err(OperationRetentionError::NonPositiveDuration);
+        }
+
+        let origin_millis = match self.window_origin {
+            OperationRetentionWindowOrigin::InjectedClock { timestamp_millis }
+            | OperationRetentionWindowOrigin::PersistedReviewTime { timestamp_millis } => {
+                timestamp_millis
+            }
+        };
+        if i64::try_from(origin_millis).is_err() {
+            return Err(OperationRetentionError::OriginOutOfRange);
+        }
+
+        let action = self.action.ok_or(OperationRetentionError::MissingAction)?;
+        let window_endpoint_millis = origin_millis
+            .checked_add(self.retention_duration_millis)
+            .ok_or(OperationRetentionError::EndpointOutOfRange)?;
+        if i64::try_from(window_endpoint_millis).is_err() {
+            return Err(OperationRetentionError::EndpointOutOfRange);
+        }
+
+        Ok(OperationRetentionPolicy {
+            retention_duration_millis: self.retention_duration_millis,
+            window_origin: self.window_origin,
+            window_endpoint_millis,
+            action,
+        })
+    }
 }
 
 /// Phase 4 operation-ledger persistence contract.

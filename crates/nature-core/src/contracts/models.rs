@@ -367,6 +367,28 @@ impl fmt::Display for OperationReviewEvidenceType {
     }
 }
 
+/// Trusted source of the retention-window origin (spec Phase 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationRetentionWindowOrigin {
+    /// A timestamp supplied by the Runtime's injected clock.
+    InjectedClock {
+        /// Epoch-millisecond origin timestamp.
+        timestamp_millis: u64,
+    },
+    /// An immutable timestamp already persisted with a review.
+    PersistedReviewTime {
+        /// Epoch-millisecond origin timestamp.
+        timestamp_millis: u64,
+    },
+}
+
+/// Explicit erasure action for reviewed Operation payload references (spec Phase 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationRetentionAction {
+    /// Erase host-held payload references while retaining minimum review audit fields.
+    EraseReferencedPayloads,
+}
+
 /// Kind of Engine behind an id (spec §2.2).
 ///
 /// Engine ids are `<kind>:<name>`; the kind prefix is the only part the core may interpret.
