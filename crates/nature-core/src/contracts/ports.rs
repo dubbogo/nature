@@ -851,6 +851,63 @@ pub struct RetentionExecutionResultInput {
     pub failure_reason: Option<String>,
 }
 
+/// Trusted-host request to reserve and execute one Phase 12 retention attempt (spec Phase 12).
+///
+/// The host authenticates and authorizes the operator before constructing this request. The
+/// Runtime performs only fail-closed domain validation; it never owns credentials, target
+/// selection, or irreversible deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionOrchestrationRequest {
+    /// Host-generated stable attempt identifier.
+    pub attempt_id: RetentionExecutionAttemptId,
+    /// Sanitized, deterministic Phase 10 erasure plan.
+    pub sanitized_plan: String,
+    /// Sanitized digest describing only the host-selected target set.
+    pub target_selection_digest: String,
+}
+
+impl RetentionOrchestrationRequest {
+    /// Validates the trusted-host request before any reservation or execution authority.
+    ///
+    /// Empty or oversized identifiers, plans, or digests are rejected. A rejected request must
+    /// not reach a repository or external execution boundary.
+    pub fn validate(&self) -> Result<(), OperationRetentionError> {
+        validate_retention_execution_field("attempt_id", self.attempt_id.as_str(), 128)?;
+        validate_retention_execution_field(
+            "target_selection_digest",
+            &self.target_selection_digest,
+            256,
+        )?;
+        validate_retention_execution_field("sanitized_plan", &self.sanitized_plan, 4096)?;
+        Ok(())
+    }
+}
+
+/// Read-only projection of one retention orchestration attempt (spec Phase 12).
+///
+/// A missing outcome is never interpreted as success. The status only reports domain facts and
+/// must not mutate reservation, outcome, review facts, or Task state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionOrchestrationStatus {
+    /// Stable attempt identifier.
+    pub attempt_id: RetentionExecutionAttemptId,
+    /// Current execution authority state.
+    pub state: RetentionOrchestrationState,
+    /// Explicitly recorded outcome, when one exists.
+    pub outcome: Option<RetentionExecutionOutcome>,
+}
+
+/// Execution authority state of a host integration attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetentionOrchestrationState {
+    /// The host repository granted execution authority.
+    Reserved,
+    /// The host repository reports an explicit final outcome.
+    Completed,
+    /// The attempt is uncertain and may never be automatically retried.
+    Unknown,
+}
+
 impl RetentionExecutionResultInput {
     /// Validates the result before it can reach any recording or retry decision boundary.
     ///
