@@ -35,25 +35,17 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Install GitHub CLI
-        run: |
-          set -euo pipefail
-          gh_archive="gh_${GH_VERSION}_linux_amd64.tar.gz"
-          curl --fail --silent --show-error --location \
-            "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${gh_archive}" \
-            --output "$RUNNER_TEMP/${gh_archive}"
-          echo "${GH_SHA256}  $RUNNER_TEMP/${gh_archive}" | sha256sum --check --strict -
-          tar --extract --gzip --file "$RUNNER_TEMP/${gh_archive}" --directory "$RUNNER_TEMP"
-          install --mode=0755 "$RUNNER_TEMP/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh
-        env:
-          GH_VERSION: 2.63.2
-          GH_SHA256: 912fdb1ca29cb005fb746fc5d2b787a289078923a29d0f9ec19a0b00272ded00
+      - name: Verify GitHub CLI
+        run: gh --version
 
       - name: Snapshot exact PR head
         env:
