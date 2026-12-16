@@ -125,6 +125,67 @@ async fn archive_and_forget_remove_memory_from_the_fts_index() {
     assert!(hits.is_empty());
     assert!(!root.join("archive").join("lesson-1.md").exists());
 }
+
+#[tokio::test]
+async fn pending_memory_is_not_searchable() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path().join("memory");
+    std::fs::create_dir_all(&root).expect("create memory root");
+    let repository = SqliteFtsMemoryRepository::open(&root, &temp.path().join("nature.db"))
+        .await
+        .expect("open repository");
+    let manager = MemoryManager::new(Arc::new(repository), Vec::new());
+    manager
+        .propose(
+            "project-1".to_string(),
+            write(
+                MemoryKind::Project,
+                "Proposal",
+                "Agent inferred this preference",
+            ),
+            1,
+        )
+        .await
+        .expect("write proposal");
+    let hits = manager
+        .search("agent inferred", 5)
+        .await
+        .expect("search pending proposal");
+    assert!(hits.is_empty());
+}
+
+#[tokio::test]
+async fn audit_commit_rebuilds_the_derived_index() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(&root).expect("create repository root");
+    git(&root, ["init", "--initial-branch", "main"]).expect("init git");
+    git(&root, ["config", "user.email", "test@example.com"]).expect("configure git email");
+    git(&root, ["config", "user.name", "Test"]).expect("configure git name");
+
+    let repository = SqliteFtsMemoryRepository::open(&root, &temp.path().join("nature.db"))
+        .await
+        .expect("open repository");
+    let manager = MemoryManager::new(Arc::new(repository), Vec::new());
+    manager
+        .write_confirmed(
+            "core-memory".to_string(),
+            write(MemoryKind::Core, "Core fact", "Audited and indexed fact"),
+            1,
+        )
+        .await
+        .expect("write memory");
+    let commit = manager
+        .audit_commit("memory: add audited fact")
+        .await
+        .expect("audit and reindex");
+    assert!(!commit.is_empty());
+    let hits = manager
+        .search("audited indexed", 5)
+        .await
+        .expect("search after audit");
+    assert_eq!(hits.len(), 1);
+}
 #[tokio::test]
 async fn markdown_is_authoritative_and_the_in_memory_index_is_rebuildable() {
     let temp = TempDir::new().expect("temporary directory");

@@ -6,3 +6,11 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(
     title,
     body
 );
+
+-- One row per indexed memory. Markdown remains authoritative; if these rows and FTS5 rows
+-- diverge, `MemoryRepository::reindex` rebuilds the derived state without losing authority.
+CREATE TABLE memory_fts_state (
+    memory_id TEXT PRIMARY KEY,
+    markdown_sha256 TEXT NOT NULL,
+    indexed_at INTEGER NOT NULL
+);

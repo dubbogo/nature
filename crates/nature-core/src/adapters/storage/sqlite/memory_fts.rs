@@ -5,6 +5,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::adapters::memory::markdown::MarkdownMemoryRepository;
@@ -51,6 +52,19 @@ impl SqliteFtsMemoryRepository {
             .map_err(|error| MemoryError::Unavailable {
                 reason: error.to_string(),
             })?;
+        sqlx::query(
+            "INSERT INTO memory_fts_state (memory_id, markdown_sha256, indexed_at) \
+             VALUES (?, ?, ?) ON CONFLICT(memory_id) DO UPDATE SET \
+             markdown_sha256 = excluded.markdown_sha256, indexed_at = excluded.indexed_at",
+        )
+        .bind(&record.id)
+        .bind(markdown_sha256(&record.title, &record.body))
+        .bind(record.updated_at)
+        .execute(&mut *pool)
+        .await
+        .map_err(|error| MemoryError::Unavailable {
+            reason: error.to_string(),
+        })?;
         Ok(())
     }
 
@@ -59,6 +73,13 @@ impl SqliteFtsMemoryRepository {
             .await
             .map_err(storage_error)?;
         sqlx::query("DELETE FROM memory_fts WHERE memory_id = ?")
+            .bind(memory_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| MemoryError::Unavailable {
+                reason: error.to_string(),
+            })?;
+        sqlx::query("DELETE FROM memory_fts_state WHERE memory_id = ?")
             .bind(memory_id)
             .execute(&mut *transaction)
             .await
@@ -89,7 +110,9 @@ impl SqliteFtsMemoryRepository {
             .map_err(|error| MemoryError::Unavailable {
                 reason: error.to_string(),
             })?;
-        self.index_record(&mut transaction, record).await?;
+        if record.status == MemoryStatus::Confirmed {
+            self.index_record(&mut transaction, record).await?;
+        }
         transaction
             .commit()
             .await
@@ -109,7 +132,11 @@ impl MemoryRepository for SqliteFtsMemoryRepository {
         now_millis: i64,
     ) -> Result<MemoryRecord, MemoryError> {
         let persisted = self.markdown.write(memory_id, record, now_millis).await?;
-        self.replace_index(&persisted.id, &persisted).await?;
+        if persisted.status != MemoryStatus::Confirmed {
+            self.remove_from_index(&persisted.id).await?;
+        } else {
+            self.replace_index(&persisted.id, &persisted).await?;
+        }
         Ok(persisted)
     }
 
@@ -165,6 +192,12 @@ impl MemoryRepository for SqliteFtsMemoryRepository {
             .map_err(|error| MemoryError::Unavailable {
                 reason: error.to_string(),
             })?;
+        sqlx::query("DELETE FROM memory_fts_state")
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| MemoryError::Unavailable {
+                reason: error.to_string(),
+            })?;
         for record in records.values() {
             self.index_record(&mut transaction, record).await?;
         }
@@ -178,7 +211,9 @@ impl MemoryRepository for SqliteFtsMemoryRepository {
     }
 
     async fn audit_commit(&self, message: &str) -> Result<String, MemoryError> {
-        self.markdown.audit_commit(message).await
+        let commit = self.markdown.audit_commit(message).await?;
+        self.reindex().await?;
+        Ok(commit)
     }
 }
 
@@ -214,6 +249,14 @@ fn sanitize_query(query: &str) -> String {
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+fn markdown_sha256(title: &str, body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(body.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 fn kind_string(kind: MemoryKind) -> &'static str {

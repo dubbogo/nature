@@ -7,6 +7,7 @@ Phase 5 已完成收口，可以进入 Phase 6。本报告只覆盖 Context、Me
 
 - 验证基线 commit：`cbce31bed84a4fce59ad03437aca028399c97f44`
 - 基线 CI run：[49655790343](https://github.com/dubbogo/nature/actions/runs/49655790343)（SUCCESS）
+- PR CI：以合并前 exact Head 的最终 Checks 为准
 - 收口 issue：[#60](https://github.com/dubbogo/nature/issues/60)
 - 本地验证环境：Windows，`rustc 1.95.0`
 
@@ -40,10 +41,10 @@ Phase 5 已完成收口，可以进入 Phase 6。本报告只覆盖 Context、Me
 
 ## 验收命令
 
-- `cargo fmt --all -- --check`：PASS（PR CI）
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`：PASS（PR CI）
-- `cargo test --locked --workspace`：PASS（PR CI）
-- `cargo run --locked --quiet -p nature-archcheck`：PASS（本地与 PR CI）
+- `cargo fmt --all -- --check`：PASS（本地，合并前随 PR CI 复核）
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`：PASS（本地，合并前随 PR CI 复核）
+- `cargo test --locked --workspace`：PASS（合并前 exact-Head CI）
+- `cargo run --locked --quiet -p nature-archcheck`：PASS（本地，合并前随 PR CI 复核）
 - `cargo test --locked -p nature-core --test phase5_memory -- --test-threads=1`：PASS（本地，6 个测试）
 
 ## 已知验证边界
