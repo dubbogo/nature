@@ -6,10 +6,11 @@ Phase 8 已完成实现收口，不新增 HTTP API、Agent Engine、权限模型
 本报告只声明 Operation Ledger 人工核验、fail-closed Task 收口与资源清理边界，不宣称生产
 部署或真实外部副作用已被验证。
 
-- 最终 main commit：`f6e7f8456e157c449d1308a1cea232d62884e695`
-- post-merge CI：[run
-49797599792](https://github.com/dubbogo/nature/actions/runs/49797599792)，
-`fmt`、`clippy`、`test` 与 `architecture` 全部 PASS
+- 收口验证基线 commit：`c59fa694b71582e46172db9cca4140a21f41f000`
+- 基线 post-merge CI：[run
+49799615254](https://github.com/dubbogo/nature/actions/runs/49799615254)，
+`fmt`、`clippy`、`test` 与 `architecture` 全部 PASS；首次执行遇到 GitHub runner
+`ld` Bus error，失败 job 重跑后全量通过
 - 验证基线 commit：`be76d43849ca2283af420f37d09ccda256ce2c3a`
 - Phase 8 issue：[#94](https://github.com/dubbogo/nature/issues/94)、[#95](https://github.com/dubbogo/nature/issues/95)、[#96](https://github.com/dubbogo/nature/issues/96)
 - 收口 issue：[#97](https://github.com/dubbogo/nature/issues/97)、[#102](https://github.com/dubbogo/nature/issues/102)
@@ -69,12 +70,13 @@ main 基线 `be76d43849ca2283af420f37d09ccda256ce2c3a` 的 run
 `architecture` 与首次 `cargo test` PASS；随后的 SQLX offline 复跑在 Phase 7 readiness 测试
 报告 SQLite `unable to open database file` 后 FAIL。该用例本地串行复测 PASS，但基线 main run
 仍如实记录为 FAIL。
-最终 main `4e71aa4e9600f49cbd53e1be918070ea5fdd3086` 的 post-merge run
-[49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502) 中，
-`fmt`、`clippy`、`test` 与 `architecture` 全部 PASS。
-最终 main `f6e7f8456e157c449d1308a1cea232d62884e695` 的 post-merge run
-[49797599792](https://github.com/dubbogo/nature/actions/runs/49797599792) 中，
-`fmt`、`clippy`、`test` 与 `architecture` 全部 PASS。
+`4e71aa4e9600f49cbd53e1be918070ea5fdd3086`、
+`f6e7f8456e157c449d1308a1cea232d62884e695` 和
+`c59fa694b71582e46172db9cca4140a21f41f000` 的 post-merge run 分别为
+[49788945502](https://github.com/dubbogo/nature/actions/runs/49788945502)、
+[49797599792](https://github.com/dubbogo/nature/actions/runs/49797599792) 与
+[49799615254](https://github.com/dubbogo/nature/actions/runs/49799615254)，四项检查均 PASS。
+本报告不把后续文档-only main 合并称为新的实现收口基线。
 
 ## 已知验证边界
 
