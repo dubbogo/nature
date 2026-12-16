@@ -7,8 +7,8 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 存储 schema 或外部副作用。
 
 - 契约：issue [#135](https://github.com/dubbogo/nature/issues/135)、PR [#138](https://github.com/dubbogo/nature/pull/138)、合并 commit `c9f70ef7a092bb38c992a4b619b5d6d4ade4c459`。
-- Reservation：issue [#136](https://github.com/dubbogo/nature/issues/136)、PR [#139](https://github.com/dubbogo/nature/pull/139)。
-- 行为矩阵与收口：issue [#137](https://github.com/dubbogo/nature/issues/137)。
+- Reservation：issue [#136](https://github.com/dubbogo/nature/issues/136)、PR [#139](https://github.com/dubbogo/nature/pull/139)、合并 commit `bf5c2d37df28d248d6dbcd6652894573e7a5e639`。
+- 行为矩阵与收口：issue [#137](https://github.com/dubbogo/nature/issues/137)、PR [#140](https://github.com/dubbogo/nature/pull/140)、合并 commit `3a6895c12f618d73ce2a64dfd9da2fdb69c63d35`。
 - 本地验证环境：Windows，`rustc 1.95.0 (59807616e 2026-04-14)`。
 
 ## 交付物
@@ -52,11 +52,13 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 | --- | --- | --- | --- |
 | PR #139 run `49911208086` | head `42d437e8541588e424b291d0d594bb272a28355b` | fmt / clippy / test / architecture | PASS after reruns |
 | main run `49911153780` | merge `c9f70ef7a092bb38c992a4b619b5d6d4ade4c459` | fmt / clippy / test / architecture | PASS |
+| PR #140 run `49913986094` | head `ebf922b10b3b2fe4706ec9e7c507c87f0aeaafa7` | fmt / clippy / test / architecture | PASS |
+| main run `49914976191` | merge/main `3a6895c12f618d73ce2a64dfd9da2fdb69c63d35` | fmt / clippy / test / architecture | PASS |
 
 PR #138 的 main run 首次 `Verify sqlx offline metadata` 因 `phase7_service_lifecycle` 的
 SQLite open transient failure 失败，失败 job 重跑后 run PASS。PR #139 的前两次 test 失败分别为
 SQLite open transient failure 与 GitHub runner linker `Bus error`，第三次重跑 PASS。PR #140
-与合并后 main 的最终 CI 结果在本 PR 合并前必须另行核验。
+与最终 main CI 均一次通过。
 
 ## NOT_RUN 边界
 
