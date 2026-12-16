@@ -51,12 +51,15 @@ fn main() -> anyhow::Result<()> {
         "nature starting (Phase 7 service lifecycle)"
     );
 
-    println!(
-        "nature {VERSION} — Phase 7 service; data_dir={}, engines={}, chat={}, task={}",
-        config.data_dir().display(),
-        composition.engine_ids().len(),
-        composition.routing().chat(),
-        composition.routing().task(),
+    tracing::debug!(
+        user_status = %format!(
+            "nature {VERSION} — Phase 7 service; data_dir={}, engines={}, chat={}, task={}",
+            config.data_dir().display(),
+            composition.engine_ids().len(),
+            composition.routing().chat(),
+            composition.routing().task(),
+        ),
+        "startup status is available through the protocol and health boundary"
     );
 
     runtime

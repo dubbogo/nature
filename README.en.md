@@ -8,12 +8,12 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–6 are delivered and Phase 7 is closing out**: the workspace skeleton, core contracts,
+**Phases 0–7 are delivered**: the workspace skeleton, core contracts,
 Task state machine, EffortRouter, architecture checker, dual engines, unified cancellation, tool
 registry, in-process Scoped Tokens, the local MCP Server, dual lanes with scheduling, persistence
 and safe recovery, Context / Memory / Worktree, and HTTP service with Sandbox are in place. See
 [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) for the Phase 6 close-out and
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Phase 7 release preparation. The registry holds
+[docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md) for the Phase 7 close-out. The registry holds
 `acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
 `llm:openai:chat` or `llm:openai-compatible:chat`. The permission boundary remains fail-closed:
 tool calls pass exposure and execution checks, but Phase 2 has no production ToolExecutor, so an
@@ -38,7 +38,7 @@ allowance returns an explicit "not configured" error.
 | Persistence / safe recovery | `crates/nature-core/src/adapters/storage/` | Delivered in Phase 4 |
 | Context / Memory / Worktree | `crates/nature-core/src/` | Delivered in Phase 5 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Delivered in Phase 6 |
-| Service lifecycle and release readiness | `docs/DEPLOYMENT.md` | Phase 7 in progress |
+| Service lifecycle and release readiness | `docs/DEPLOYMENT.md`, `docs/PHASE7_REPORT.md` | Phase 7 delivered |
 
 ## Design highlights
 
@@ -48,6 +48,7 @@ allowance returns an explicit "not configured" error.
 - **Human approval with safe recovery**: entering `WaitingApproval` releases locks; on grant the Task re-acquires them, verifies the Worktree `HEAD`, and atomically consumes a 30-second one-shot ticket; `HEAD` drift moves the Task to `NeedsHumanCheck`.
 - **Side-effect ledger**: `Executing` is committed before the external call; on restart any `Executing` row becomes `Unknown` and is **never replayed automatically**.
 - **Events and outbox**: Task status, `task_events` and `outbox` commit in one transaction, with at-least-once delivery and consumer-side idempotency by `event_id`.
+- **Protocol contract**: Task API requests and responses share one strongly typed protocol module, with versioned JSON Schema at `/api/schema/tasks`.
 
 ## Architecture
 

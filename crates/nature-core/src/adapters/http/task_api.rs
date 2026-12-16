@@ -5,17 +5,19 @@
 
 use std::sync::Arc;
 
+use super::protocol::{
+    API_VERSION, CancelTaskRequestDto, CreateTaskRequestDto, ErrorResponseDto, SchemaResponseDto,
+    TaskResponseDto,
+};
+use crate::contracts::errors::{StorageError, TaskError};
+use crate::contracts::models::TaskId;
+use crate::contracts::ports::TaskManagement;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
-
-use crate::contracts::errors::{StorageError, TaskError};
-use crate::contracts::models::TaskId;
-use crate::contracts::ports::TaskManagement;
 
 /// Creates Task routes over the runtime service.
 pub fn router(task_manager: Arc<dyn TaskManagement>) -> Router {
@@ -23,6 +25,7 @@ pub fn router(task_manager: Arc<dyn TaskManagement>) -> Router {
         .route("/api/tasks", get(list_tasks).post(create_task_route))
         .route("/api/tasks/{task_id}", get(get_task))
         .route("/api/tasks/{task_id}/cancel", post(cancel_task_route))
+        .route("/api/schema/tasks", get(task_schema))
         .fallback(not_found)
         .with_state(task_manager)
 }
@@ -34,23 +37,12 @@ async fn not_found() -> (StatusCode, Json<ErrorResponseDto>) {
     )
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateTaskRequestDto {
-    task_id: String,
-    created_at_millis: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskResponseDto {
-    task_id: String,
-    status: String,
-    created_at_millis: u64,
-    updated_at_millis: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct ErrorResponseDto {
-    error: &'static str,
+async fn task_schema() -> Json<SchemaResponseDto> {
+    Json(SchemaResponseDto {
+        api_version: API_VERSION,
+        schema: serde_json::from_str(super::protocol::TASK_API_SCHEMA)
+            .expect("task API schema is valid JSON"),
+    })
 }
 
 async fn create_task_route(
@@ -79,11 +71,6 @@ async fn get_task(
 ) -> Result<Json<TaskResponseDto>, TaskApiError> {
     let task = task_manager.get_task(&TaskId::new(task_id)).await?;
     Ok(Json(task_response(task)))
-}
-
-#[derive(Debug, Deserialize)]
-struct CancelTaskRequestDto {
-    cancelled_at_millis: u64,
 }
 
 async fn cancel_task_route(

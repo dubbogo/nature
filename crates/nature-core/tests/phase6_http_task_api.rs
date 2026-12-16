@@ -211,3 +211,22 @@ async fn a04_unknown_route_returns_standard_404() {
     .await;
     assert_eq!(response.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a05_task_api_schema_is_versioned_and_machine_readable() {
+    let (app, _temp) = app().await;
+    let response = send(
+        app,
+        Request::get("/api/schema/tasks")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.0, StatusCode::OK);
+    assert_eq!(response.1["api_version"], "1");
+    assert_eq!(response.1["schema"]["title"], "Nature Task API");
+    assert_eq!(
+        response.1["schema"]["properties"]["task_id"]["pattern"],
+        "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$"
+    );
+}

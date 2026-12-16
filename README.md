@@ -8,11 +8,11 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0～6 已交付，Phase 7 收尾中**：骨架、核心契约、Task 状态机、EffortRouter、架构门禁、
+**Phase 0～7 已交付**：骨架、核心契约、Task 状态机、EffortRouter、架构门禁、
 双引擎、统一取消机制、工具注册表、进程内 Scoped Token、本地 MCP Server、双 Lane / 调度、
 持久化与安全恢复、Context / Memory / Worktree、HTTP 服务与 Sandbox 已落地；Phase 6 收口报告见
-[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)，Phase 7 发布准备见
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。注册表默认登记 `acp:claude-code` 与
+[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) 与
+[docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md)。注册表默认登记 `acp:claude-code` 与
 `acp:codex`；配置模型供应商时按名称登记（例如 `llm:openai:chat` 或
 `llm:openai-compatible:chat`）。当前权限策略仍 fail-closed：工具调用会经过暴露与执行两道
 校验，但 Phase 2 尚无生产 ToolExecutor，允许后返回明确的「未配置执行」错误。
@@ -36,7 +36,7 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 持久化 / 安全恢复 | `crates/nature-core/src/adapters/storage/` | Phase 4 已交付 |
 | Context / Memory / Worktree | `crates/nature-core/src/` | Phase 5 已交付 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Phase 6 已交付 |
-| 服务生命周期与发布准备 | `docs/DEPLOYMENT.md` | Phase 7 进行中 |
+| 服务生命周期与发布准备 | `docs/DEPLOYMENT.md`、`docs/PHASE7_REPORT.md` | Phase 7 已交付 |
 
 ## 设计要点
 
@@ -46,6 +46,7 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 - **人工审批与安全恢复**：进入 `WaitingApproval` 释放锁；批准后重新抢锁、校验 Worktree `HEAD`、原子消费 30 秒一次性票据；`HEAD` 漂移转 `NeedsHumanCheck`。
 - **副作用账本**：外部调用前先提交 `Executing`；重启发现 `Executing` 一律置 `Unknown` 并**禁止自动重放**。
 - **事件与 Outbox**：Task 状态、`task_events`、`outbox` 同事务提交，至少一次投递 + 消费侧按 `event_id` 幂等。
+- **协议契约**：Task API 请求/响应集中在单一强类型协议模块，并通过 `/api/schema/tasks` 提供版本化 JSON Schema。
 
 ## 架构
 
