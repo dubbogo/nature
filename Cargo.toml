@@ -61,6 +61,9 @@ sha2 = "0.10"
 serde_json = "1"
 getrandom = "0.3"
 rmcp = { version = "3.14", default-features = false, features = ["client", "server"] }
+axum = "0.8"
+tower = "0.5"
+http-body-util = "0.1"
 
 # Test dependencies
 tempfile = "3"
