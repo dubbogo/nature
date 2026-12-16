@@ -66,6 +66,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 | Phase 4 | 持久化与安全恢复（**第一个 MVP 到此为止**） |
 | Phase 5 | Context、Memory、Worktree |
 | Phase 6 | 服务化与 Sandbox |
+| Phase 7 | 部署、观测与端到端发布 |
 
 必须按顺序实施：前一阶段验收通过才能进入下一阶段（详见规格 §16）。
 
