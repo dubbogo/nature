@@ -22,7 +22,6 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 项目规格（唯一需求事实源） | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 已定稿 |
 | 架构与强制规则 | [ARCHITECTURE.md](ARCHITECTURE.md) | 已定稿 |
 | 阶段拆解 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | 已定稿 |
-| 外部实现移植指南 | [docs/MATE_REUSE.md](docs/MATE_REUSE.md) | 已定稿 |
 | 快照迁入记录 | [docs/MIGRATION.md](docs/MIGRATION.md) | 已定稿 |
 | 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
 | 契约层与领域逻辑 | `crates/nature-core/src/` | Phase 0 已交付 |
@@ -100,7 +99,6 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)：Phase 6 交付报告——服务化与 Sandbox。
 - [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md)：Phase 7 交付报告——部署、观测与发布准备。
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：部署、验证与回滚步骤。
-- [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（可搬 / 需改造 / 仅参考 / 不适用）与落点。
 - [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
 - [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。

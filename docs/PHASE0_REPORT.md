@@ -21,7 +21,7 @@
 | 运行期目录占位 | `workspace/.gitkeep` + `.gitignore`（`/workspace/*` 只留占位文件） |
 | 许可证与归属 | `LICENSE`（Apache-2.0）、`NOTICE`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md` |
 | 变更记录 | `CHANGELOG.md` |
-| 外部快照规则 | `reference/README.md`、`docs/MIGRATION.md`、`docs/MATE_REUSE.md` |
+| 外部快照规则 | `reference/README.md`、`docs/MIGRATION.md` |
 
 新增 Rust 源文件（不含语料与快照）：
 

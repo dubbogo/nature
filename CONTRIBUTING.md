@@ -17,7 +17,7 @@
 | 事实纠错 / 文档改进 | 直接提 PR，说明依据（链接到规格章节或实测结果） |
 | 规格歧义或漏洞 | 提 issue，引用具体章节（如 `spec §9.3`），说明歧义点与建议修法 |
 | 代码贡献 | 先开 issue 对齐目标 Phase 与验收项，再提 PR |
-| 借用 `reference/mate/` 的实现 | 先在 PR 中说明落点与改造点，按 [docs/MATE_REUSE.md](docs/MATE_REUSE.md) 的结论执行 |
+| 借用 `reference/mate/` 的实现 | 先在 PR 中说明落点与改造点，快照只读，复制到 `crates/` 后修改 |
 | 安全问题 | **不要**公开 issue，按 [SECURITY.md](SECURITY.md) 私下报告 |
 
 协作规则以 [AGENTS.md](AGENTS.md) 为单一事实源（AI 宿主共用，`CLAUDE.md` 仅导入它）；评审按 [REVIEW.md](REVIEW.md) 执行；PR 按 [.github/pull_request_template.md](.github/pull_request_template.md) 填写，含 AI 使用声明。

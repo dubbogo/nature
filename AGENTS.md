@@ -28,7 +28,7 @@
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
 - 根目录分两类：**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）与**入口三件套**（`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`，与本文件一起构成「改代码前必读」的一层）。
-- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/PHASE1_REPORT.md` 是 Phase 1 收口报告；`docs/PHASE2_REPORT.md` 与 `docs/PHASE3_REPORT.md` 是后续阶段收口报告；`docs/MATE_REUSE.md` 是外部实现移植指南；`docs/MIGRATION.md` 记录快照迁入；`docs/rfcs/` 存放重大设计提案。
+- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/PHASE1_REPORT.md` 是 Phase 1 收口报告；`docs/PHASE2_REPORT.md` 与 `docs/PHASE3_REPORT.md` 是后续阶段收口报告；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
@@ -39,7 +39,7 @@
 - 不参与编译、格式化、lint 与架构检查；它不是 `nature` 的源码。
 - 快照只读。要借用某段实现，复制到 `crates/` 再改，不要就地编辑。
 - 移植时保留文件头的 OceanBase / Apache-2.0 声明，并在文件头注明 `derived from Mate pc-mate/src/<path>` 与改动摘要；同时在根 `NOTICE` 的移植清单追加该文件。
-- 能否借用、落到哪个模块、属于哪个 Phase，以 [docs/MATE_REUSE.md](docs/MATE_REUSE.md) 的逐文件结论为准；不要凭「mate 有类似代码」就提前实现后面的 Phase。
+- 借用前先在 issue 或 PR 中说明落点、改造点与所属 Phase；不要凭「mate 有类似代码」就提前实现后面的 Phase。
 
 ## 架构不变量
 
@@ -175,7 +175,7 @@ CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `cra
 
 - 不写客户、合作方或内部项目名称，改用中性表述。
 - 不链需企业 SSO 的内网文档、内部聊天或工单；引用只用公开 issue / PR / RFC / 上游文档。
-- 文档中的代码示例必须与规格一致；规格改了要同步（`docs/MATE_REUSE.md` 的交叉引用尤其容易过期）。
+- 文档中的代码示例必须与规格一致；规格改了要同步相关文档。
 
 ## 安全与日志
 

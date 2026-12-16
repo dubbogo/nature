@@ -19,7 +19,6 @@ docs/
 ├── PHASE6_REPORT.md # Phase 6 收口报告
 ├── PHASE7_REPORT.md # Phase 7 收口报告
 ├── DEPLOYMENT.md   # 部署、验证与回滚
-├── MATE_REUSE.md    # 外部实现（reference/mate）的移植结论与落点
 ├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
@@ -52,16 +51,15 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 11. [Phase 6 收口报告](PHASE6_REPORT.md) —— 服务化与 Sandbox。
 12. [Phase 7 收口报告](PHASE7_REPORT.md) —— 部署、观测与发布准备。
 13. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
-14. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
-15. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
-16. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+14. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
+15. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
 
 ## 文档规则
 
 - 权威顺序：规格是**需求**的权威来源；RFC 是**设计意图**的记录；源码是**已实现行为**的权威来源。三者不一致时按这个顺序判断。[IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) 不在这条链上——它是对规格阶段化之后的执行台账，只回答「做到哪一步、下一件事是什么」，与规格冲突一律以规格为准。
 - 规格里的安全不变量（状态机、锁、审批票据、副作用账本、恢复规则）不得被文档或 RFC 静默改写；确需变更时，规格修订与实现改动放在同一个 PR 里。
 - 本仓库是公开仓库，文档必须对外部读者可读：不写客户或合作方名称，不链需内网鉴权的文档，引用一律用公开 issue / PR / RFC / 上游文档。
-- 代码示例必须与规格一致；规格章节编号变动时，同步更新 [MATE_REUSE.md](MATE_REUSE.md) 里的交叉引用。
+- 代码示例必须与规格一致；规格改了要同步相关文档。
 - 提交文档改动时同步更新本索引。
 - 语言规则见 [AGENTS.md](../AGENTS.md)「语言规则」：代码注释、PR 标题与正文一律英文；README 与 RFC 中英文各一份并同步维护；其余文档以中文为主。
 
