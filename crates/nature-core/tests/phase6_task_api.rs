@@ -1,0 +1,201 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 6 runtime task management API acceptance tests.
+
+use std::sync::Arc;
+
+use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
+use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use nature_core::contracts::errors::TaskError;
+use nature_core::contracts::models::{TaskId, TaskStatus};
+use nature_core::contracts::ports::{TaskRepository, TaskTransition};
+use nature_core::runtime::task_manager::TaskManager;
+use tempfile::TempDir;
+
+async fn repository() -> (TaskManager, TempDir) {
+    let temp = TempDir::new().expect("temporary directory");
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+    migration_delta_after_second_run(&pool)
+        .await
+        .expect("run migrations");
+    let manager = TaskManager::new(Arc::new(SqliteTaskLedger::new(pool)));
+    (manager, temp)
+}
+
+#[tokio::test]
+async fn task_api_creates_lists_and_gets_tasks() {
+    let (manager, _temp) = repository().await;
+    let first = manager
+        .create(TaskId::new("first"), 1)
+        .await
+        .expect("create first task");
+    let second = manager
+        .create(TaskId::new("second"), 2)
+        .await
+        .expect("create second task");
+
+    let tasks = manager.list().await.expect("list tasks");
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0], first);
+    assert_eq!(tasks[1], second);
+    assert_eq!(
+        manager.get(&TaskId::new("first")).await.expect("get task"),
+        first
+    );
+    assert_eq!(second.status, TaskStatus::Created);
+}
+
+#[tokio::test]
+async fn task_api_rejects_invalid_requests_and_missing_tasks() {
+    let (manager, _temp) = repository().await;
+    assert!(matches!(
+        manager.create(TaskId::new(""), 1).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        manager.create(TaskId::new("task"), 0).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        manager.get(&TaskId::new("missing")).await,
+        Err(TaskError::Storage(storage)) if matches!(storage, nature_core::contracts::errors::StorageError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn task_api_rejects_out_of_range_timestamps() {
+    let (manager, _temp) = repository().await;
+    let too_large = i64::MAX as u64 + 1;
+    assert!(matches!(
+        manager.create(TaskId::new("task"), too_large).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+    manager
+        .create(TaskId::new("task"), 1)
+        .await
+        .expect("create task");
+    assert!(matches!(
+        manager.cancel(&TaskId::new("task"), too_large).await,
+        Err(TaskError::InvalidRequest { .. })
+    ));
+}
+
+#[tokio::test]
+async fn task_api_cancels_created_tasks_through_the_fsm() {
+    let (manager, _temp) = repository().await;
+    let task_id = TaskId::new("task");
+    manager
+        .create(task_id.clone(), 1)
+        .await
+        .expect("create task");
+    let cancelled = manager.cancel(&task_id, 2).await.expect("cancel task");
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    assert_eq!(cancelled.updated_at_millis, 2);
+    let error = manager
+        .cancel(&task_id, 3)
+        .await
+        .expect_err("second cancel");
+    assert!(matches!(error, TaskError::IllegalTransition { .. }));
+}
+
+#[tokio::test]
+async fn task_creation_time_does_not_change_after_lifecycle_updates() {
+    let (manager, _temp) = repository().await;
+    let task_id = TaskId::new("task");
+    let created = manager
+        .create(task_id.clone(), 10)
+        .await
+        .expect("create task");
+    let cancelled = manager.cancel(&task_id, 20).await.expect("cancel task");
+    let reloaded = manager.get(&task_id).await.expect("reload task");
+
+    assert_eq!(reloaded.created_at_millis, created.created_at_millis);
+    assert_eq!(cancelled.created_at_millis, 10);
+    assert_eq!(reloaded.updated_at_millis, 20);
+}
+
+#[tokio::test]
+async fn duplicate_task_creation_is_a_conflict() {
+    let (manager, _temp) = repository().await;
+    let task_id = TaskId::new("task");
+    manager
+        .create(task_id.clone(), 1)
+        .await
+        .expect("create task");
+    assert!(matches!(
+        manager.create(task_id, 1).await,
+        Err(TaskError::Storage(storage)) if matches!(storage, nature_core::contracts::errors::StorageError::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn task_api_preserves_repository_transition_errors() {
+    struct FailingRepository;
+
+    #[async_trait::async_trait]
+    impl TaskRepository for FailingRepository {
+        async fn commit_transition(
+            &self,
+            _transition: TaskTransition,
+        ) -> Result<
+            nature_core::contracts::ports::CommittedTaskTransition,
+            nature_core::contracts::errors::StorageError,
+        > {
+            Err(nature_core::contracts::errors::StorageError::Unavailable {
+                reason: "test failure".to_string(),
+            })
+        }
+
+        async fn create(
+            &self,
+            task: nature_core::contracts::ports::CreateTaskRequest,
+        ) -> Result<
+            nature_core::contracts::ports::TaskRecord,
+            nature_core::contracts::errors::StorageError,
+        > {
+            Ok(nature_core::contracts::ports::TaskRecord {
+                task_id: task.task_id,
+                status: task.status,
+                created_at_millis: task.created_at_millis,
+                updated_at_millis: task.created_at_millis,
+            })
+        }
+
+        async fn get(
+            &self,
+            task_id: &TaskId,
+        ) -> Result<
+            nature_core::contracts::ports::TaskRecord,
+            nature_core::contracts::errors::StorageError,
+        > {
+            Ok(nature_core::contracts::ports::TaskRecord {
+                task_id: task_id.clone(),
+                status: TaskStatus::Created,
+                created_at_millis: 1,
+                updated_at_millis: 1,
+            })
+        }
+
+        async fn list(
+            &self,
+        ) -> Result<
+            Vec<nature_core::contracts::ports::TaskRecord>,
+            nature_core::contracts::errors::StorageError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    let manager = TaskManager::new(Arc::new(FailingRepository));
+    manager
+        .create(TaskId::new("task"), 1)
+        .await
+        .expect("create task");
+    assert!(matches!(
+        manager.cancel(&TaskId::new("task"), 2).await,
+        Err(TaskError::Storage(storage)) if matches!(storage, nature_core::contracts::errors::StorageError::Unavailable { .. })
+    ));
+}
