@@ -454,6 +454,126 @@ async fn c03_confirmed_failure_and_manual_closure_clean_resources() {
 }
 
 #[tokio::test]
+async fn c06_failed_transaction_retries_without_duplicate_review() {
+    let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+
+    let rejected = {
+        let mut request = request(OperationReviewOutcome::ConfirmedSuccess);
+        request.task_id = TaskId::new("missing-task");
+        request
+    };
+    let error = repository
+        .submit(rejected)
+        .await
+        .expect_err("review must fail");
+    assert!(matches!(
+        error,
+        StorageError::OperationReviewRejected { .. }
+    ));
+
+    repository
+        .submit(request(OperationReviewOutcome::ConfirmedSuccess))
+        .await
+        .expect("retry after a failed transaction succeeds");
+
+    assert_eq!(counts(&pool).await, (1, 1));
+    assert_eq!(outbox_count(&pool).await, 1);
+    assert_eq!(resource_counts(&pool).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn c07_duplicate_review_id_after_commit_is_rejected() {
+    let (pool, repository, _temp) = seed().await;
+    let mut first = request(OperationReviewOutcome::ConfirmedFailure);
+    first.reviewer = "first-reviewer".to_string();
+    let mut duplicate = first.clone();
+    duplicate.reviewer = "second-reviewer".to_string();
+
+    repository
+        .submit(first)
+        .await
+        .expect("first submission succeeds");
+    let error = repository
+        .submit(duplicate)
+        .await
+        .expect_err("duplicate review id must be rejected");
+
+    assert!(matches!(
+        error,
+        StorageError::OperationReviewRejected { .. }
+    ));
+    assert_eq!(counts(&pool).await, (1, 1));
+    assert_eq!(outbox_count(&pool).await, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT reviewer FROM operation_reviews")
+            .fetch_one(&pool)
+            .await
+            .expect("load persisted reviewer"),
+        "first-reviewer"
+    );
+}
+
+#[tokio::test]
+async fn c08_new_review_id_for_reviewed_operation_is_rejected() {
+    let (pool, repository, _temp) = seed().await;
+    let mut first = request(OperationReviewOutcome::ConfirmedFailure);
+    let mut replacement = first.clone();
+    first.review_id = OperationReviewId::new("first-review");
+    replacement.review_id = OperationReviewId::new("second-review");
+
+    repository
+        .submit(first)
+        .await
+        .expect("first submission succeeds");
+    let error = repository
+        .submit(replacement)
+        .await
+        .expect_err("reviewed operation must reject replacement");
+
+    assert!(matches!(
+        error,
+        StorageError::OperationReviewRejected { .. }
+    ));
+    assert_eq!(counts(&pool).await, (1, 1));
+    assert_eq!(outbox_count(&pool).await, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM operation_reviews WHERE review_id = 'second-review'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count replacement reviews"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn c09_rejected_review_leaves_all_state_unchanged() {
+    let (pool, repository, _temp) = seed().await;
+    seed_resources(&pool).await;
+    let mut rejected = request(OperationReviewOutcome::ConfirmedSuccess);
+    rejected.task_id = TaskId::new("missing-task");
+
+    let error = repository
+        .submit(rejected)
+        .await
+        .expect_err("review must fail");
+
+    assert!(matches!(
+        error,
+        StorageError::OperationReviewRejected { .. }
+    ));
+    let (task_status, operation_status, review_status) = state(&pool).await;
+    assert_eq!(task_status, "needs_human_check");
+    assert_eq!(operation_status, "Unknown");
+    assert_eq!(review_status, OperationReviewStatus::Unreviewed.as_str());
+    assert_eq!(counts(&pool).await, (0, 0));
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(resource_counts(&pool).await, (1, 1, 1));
+}
+
+#[tokio::test]
 async fn c05_review_event_omits_sensitive_content() {
     let (pool, repository, _temp) = seed().await;
     let mut review = request(OperationReviewOutcome::ConfirmedFailure);
