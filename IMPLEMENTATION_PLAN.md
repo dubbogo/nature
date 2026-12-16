@@ -181,7 +181,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 11 — Retention Execution Outcome Boundary
 
-当前状态：契约待实现。
+当前状态：契约、原子 reservation 与行为矩阵已实现，收口见
+[docs/PHASE11_REPORT.md](docs/PHASE11_REPORT.md)。
 
 - 基于 [RFC 0126](docs/rfcs/0126-phase11-retention-execution-outcome-boundary.md) 补齐 Phase 10
   交付报告中明确的宿主执行、结果核验与失败升级边界。
@@ -190,6 +191,9 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   或改写权威核验事实。
 - 本阶段仍不实现 Runtime 执行器、调度器、目标枚举、默认保留策略、存储 schema、HTTP API、CLI
   或 SDK；目标选择、不可逆删除与失败证据继续由可信宿主持有。
+- 已交付：`RetentionExecutionAttemptId`、三态 `RetentionExecutionOutcome`、Port 前
+  validation、sanitized failure reason、纯内存原子 reservation registry 与幂等 result
+  submission；取消 / 超时 / 部分失败 / 崩溃统一归类 `Unknown` 并禁止重新授权或推断成功。
 
 ## 固定门禁（每个阶段都必须绿）
 

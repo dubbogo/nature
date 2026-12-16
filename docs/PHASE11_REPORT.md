@@ -1,0 +1,64 @@
+# Phase 11 交付报告
+
+## 状态
+
+Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实现。目标选择、不可逆删除、
+失败证据正文、认证授权与真实宿主执行继续由可信宿主持有；Runtime 不新增执行器、调度器、
+存储 schema 或外部副作用。
+
+- 契约：issue [#135](https://github.com/dubbogo/nature/issues/135)、PR [#138](https://github.com/dubbogo/nature/pull/138)、合并 commit `c9f70ef7a092bb38c992a4b619b5d6d4ade4c459`。
+- Reservation：issue [#136](https://github.com/dubbogo/nature/issues/136)、PR [#139](https://github.com/dubbogo/nature/pull/139)。
+- 行为矩阵与收口：issue [#137](https://github.com/dubbogo/nature/issues/137)。
+- 本地验证环境：Windows，`rustc 1.95.0 (59807616e 2026-04-14)`。
+
+## 交付物
+
+- `RetentionExecutionAttemptId`：宿主稳定 attempt id newtype。
+- `RetentionExecutionOutcome`：仅 `Succeeded` / `Failed` / `Unknown`。
+- `RetentionExecutionResultInput::validate`：拒绝空字段、超界长度、零值/越界时间戳、
+  缺失 outcome；`Failed` 必须携带脱敏 failure reason，非 Failed 不得携带。
+- `RetentionExecutionAttemptRegistry`：纯内存原子 reservation；并发首次提交仅一个 winner；
+  绑定冲突拒绝；`Unknown` 不重新授权；重复提交返回首个 outcome。
+- 行为矩阵：显式三态记录、取消/超时/部分失败/崩溃归 `Unknown`、重复提交无第二次授权、
+  execution outcome 不改写 review facts。
+
+## 验收矩阵
+
+| ID | 场景 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| A-01 | `Succeeded` 仅显式记录 | PASS | `phase11_retention_outcome_matrix` |
+| A-02 | `Failed` 携带 sanitized failure reason | PASS | `phase11_retention_execution_outcome` / matrix |
+| A-03 | 取消、超时、部分失败、崩溃归 `Unknown` | PASS | `phase11_retention_outcome_matrix` |
+| A-04 | 重复提交不产生第二次执行权 | PASS | reservation / matrix tests |
+| A-05 | 权威 review facts 不被覆盖 | PASS | matrix test 保持 review facts 对照不变 |
+| A-06 | 实施计划与报告同步 | PASS | `IMPLEMENTATION_PLAN.md` 与本文件 |
+| A-07 | 四项门禁 | PASS | 见「验证命令」 |
+| A-08 | 真实宿主边界 | NOT_RUN | 见「NOT_RUN 边界」 |
+
+## 验证命令
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo test --locked -p nature-core --test phase11_retention_execution_outcome` | PASS |
+| `cargo test --locked -p nature-core --test phase11_retention_attempt_reservation` | PASS |
+| `cargo test --locked -p nature-core --test phase11_retention_outcome_matrix` | PASS |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | PASS |
+| `cargo run --locked --quiet -p nature-archcheck` | PASS |
+
+## CI
+
+PR #138 main run `49911153780` 首次 `Verify sqlx offline metadata` 因
+`phase7_service_lifecycle` 的 SQLite open transient failure 失败；失败 job 已重跑并等待最终
+结论。PR #139 首次 test 失败也已重跑；最终结果以 GitHub checks 为准。
+
+## NOT_RUN 边界
+
+| 边界 | 结果 |
+| --- | --- |
+| 真实宿主认证与授权 | NOT_RUN |
+| 具体目标选择与目标索引 | NOT_RUN |
+| 不可逆删除执行 | NOT_RUN |
+| 真实宿主失败证据正文 | NOT_RUN |
+| 存储持久化 reservation/outcome | NOT_RUN |
+| Runtime executor / scheduler / API / CLI / SDK | NOT_RUN |

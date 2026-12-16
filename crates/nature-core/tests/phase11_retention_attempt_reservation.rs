@@ -26,6 +26,11 @@ fn result_input(outcome: RetentionExecutionOutcome) -> RetentionExecutionResultI
         target_selection_digest: DIGEST.to_owned(),
         completed_at_millis: 42,
         outcome: Some(outcome),
+        failure_reason: if outcome == RetentionExecutionOutcome::Failed {
+            Some("sanitized-failure-evidence".to_owned())
+        } else {
+            None
+        },
     }
 }
 

@@ -14,6 +14,7 @@ fn valid_input() -> RetentionExecutionResultInput {
         target_selection_digest: "digest".to_owned(),
         completed_at_millis: 42,
         outcome: Some(RetentionExecutionOutcome::Succeeded),
+        failure_reason: None,
     }
 }
 
@@ -82,4 +83,29 @@ fn outcome_boundary_accepts_only_the_three_defined_values() {
     }
     assert!(RetentionExecutionOutcome::parse("").is_none());
     assert!(RetentionExecutionOutcome::parse("Success").is_none());
+}
+
+#[test]
+fn failed_result_requires_sanitized_failure_reason() {
+    let mut input = valid_input();
+    input.outcome = Some(RetentionExecutionOutcome::Failed);
+    assert_eq!(
+        input.validate(),
+        Err(OperationRetentionError::MissingExecutionFailureReason)
+    );
+
+    input.failure_reason = Some("sanitized failure evidence reference".to_owned());
+    input
+        .validate()
+        .expect("failed result with evidence must pass");
+}
+
+#[test]
+fn non_failed_result_rejects_failure_reason() {
+    let mut input = valid_input();
+    input.failure_reason = Some("sanitized failure evidence reference".to_owned());
+    assert_eq!(
+        input.validate(),
+        Err(OperationRetentionError::UnexpectedExecutionFailureReason)
+    );
 }

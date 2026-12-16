@@ -313,6 +313,12 @@ pub enum OperationRetentionError {
     /// No explicit execution outcome was supplied.
     #[error("retention execution outcome must be explicit")]
     MissingExecutionOutcome,
+    /// A `Failed` execution result did not include sanitized failure evidence.
+    #[error("failed retention execution must include failure reason")]
+    MissingExecutionFailureReason,
+    /// A non-failed result unexpectedly included failure evidence.
+    #[error("retention execution failure reason requires Failed outcome")]
+    UnexpectedExecutionFailureReason,
     /// The in-memory execution registry lock was poisoned.
     #[error("retention execution registry state is unavailable")]
     ExecutionRegistryPoisoned,

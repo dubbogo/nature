@@ -847,6 +847,8 @@ pub struct RetentionExecutionResultInput {
     pub completed_at_millis: u64,
     /// Explicit host-verified outcome.
     pub outcome: Option<RetentionExecutionOutcome>,
+    /// Optional sanitized failure evidence reference for a `Failed` result.
+    pub failure_reason: Option<String>,
 }
 
 impl RetentionExecutionResultInput {
@@ -868,6 +870,33 @@ impl RetentionExecutionResultInput {
         }
         self.outcome
             .ok_or(OperationRetentionError::MissingExecutionOutcome)?;
+        if self.outcome == Some(RetentionExecutionOutcome::Failed)
+            && self
+                .failure_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .is_none()
+        {
+            return Err(OperationRetentionError::MissingExecutionFailureReason);
+        }
+        if let Some(reason) = &self.failure_reason
+            && reason.len() > 2048
+        {
+            return Err(OperationRetentionError::InvalidExecutionField {
+                field: "failure_reason",
+                reason: "must not exceed 2048 bytes".to_owned(),
+            });
+        }
+        if self.outcome != Some(RetentionExecutionOutcome::Failed)
+            && self
+                .failure_reason
+                .as_deref()
+                .map(|reason| !reason.trim().is_empty())
+                .unwrap_or(false)
+        {
+            return Err(OperationRetentionError::UnexpectedExecutionFailureReason);
+        }
         Ok(())
     }
 }
