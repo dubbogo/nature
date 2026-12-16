@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: 7753a42701349ec01c2ef09fa0295200495f0acd
 
       - name: Verify GitHub CLI
         run: gh --version
