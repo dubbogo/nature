@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 9 — Operation Review Trusted Host Boundary"
+title: "RFC 0100: Phase 9 — Operation Review Trusted Host Boundary"
 description: "RFC defines the Phase 9 trusted host integration: reviewer identity boundary, input validation, idempotent rejection semantics, and composition with Phase 8 atomic review."
 ---
 
-English | [简体中文](0000-phase9-operation-review-host-boundary.md)
+English | [简体中文](0100-phase9-operation-review-host-boundary.md)
 
 - Proposal Name: `phase9_operation_review_host_boundary`
 - Start Date: 2026-12-16
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature#0000)
+- RFC PR: [dubbogo/nature#111](https://github.com/dubbogo/nature/pull/111)
 
 # Summary
 

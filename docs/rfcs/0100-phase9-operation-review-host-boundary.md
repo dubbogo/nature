@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 9 — Operation Review 可信宿主边界"
+title: "RFC 0100: Phase 9 — Operation Review 可信宿主边界"
 description: "RFC 定义 Phase 9 的可信宿主接入：审查者身份边界、输入校验、幂等拒绝语义，以及与 Phase 8 原子核验的衔接。"
 ---
 
-简体中文 | [English](0000-phase9-operation-review-host-boundary.en.md)
+简体中文 | [English](0100-phase9-operation-review-host-boundary.en.md)
 
 - Proposal Name: `phase9_operation_review_host_boundary`
 - Start Date: 2026-12-16
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature#0000)
+- RFC PR: [dubbogo/nature#111](https://github.com/dubbogo/nature/pull/111)
 
 # Summary
 
