@@ -1,0 +1,165 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 7 service lifecycle acceptance tests.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use nature_core::adapters::http::health_router;
+use nature_core::adapters::storage::sqlite::ledger::SqliteTaskLedger;
+use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use nature_core::bootstrap::service_config_from_values;
+use nature_core::contracts::errors::StorageError;
+use nature_core::contracts::ports::ServiceHealth;
+use nature_core::runtime::service_lifecycle::{
+    ServiceLifecycle, ServiceShutdownHook, StorageReadiness,
+};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+struct AlwaysReady;
+
+#[async_trait::async_trait]
+impl ServiceHealth for AlwaysReady {
+    async fn ready(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+struct NeverReady;
+
+#[async_trait::async_trait]
+impl ServiceHealth for NeverReady {
+    async fn ready(&self) -> Result<(), StorageError> {
+        Err(StorageError::Unavailable {
+            reason: "storage unavailable".to_string(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct RecordingHook {
+    steps: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    delay: Option<Duration>,
+}
+
+#[async_trait::async_trait]
+impl ServiceShutdownHook for RecordingHook {
+    async fn shutdown(&self) {
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.steps
+            .lock()
+            .expect("record shutdown step")
+            .push("hook");
+    }
+}
+
+async fn readiness() -> Arc<StorageReadiness> {
+    let temp = tempfile::TempDir::new().expect("temporary directory");
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+    migration_delta_after_second_run(&pool)
+        .await
+        .expect("run migrations");
+    Arc::new(StorageReadiness::new(Arc::new(
+        nature_core::runtime::task_manager::TaskManager::new(Arc::new(SqliteTaskLedger::new(pool))),
+    )))
+}
+
+#[tokio::test]
+async fn a01_liveness_and_readiness_are_distinguished() {
+    let ready = health_router(Arc::new(AlwaysReady))
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .expect("readiness request");
+    assert_eq!(ready.status(), StatusCode::OK);
+
+    let not_ready = health_router(Arc::new(NeverReady))
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .expect("readiness request");
+    assert_eq!(not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a01_storage_backed_readiness_uses_the_task_boundary() {
+    let readiness = readiness().await;
+    readiness.ready().await.expect("valid storage is ready");
+}
+
+#[tokio::test]
+async fn a02_startup_and_graceful_shutdown_run_in_order() {
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let background_steps = steps.clone();
+    let hook_steps = steps.clone();
+    let hook = Arc::new(RecordingHook {
+        steps: hook_steps,
+        delay: None,
+    });
+    let shutdown = CancellationToken::new();
+    let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
+        .with_shutdown_timeout(Duration::from_secs(1))
+        .unwrap()
+        .with_task(move |token| {
+            let background_steps = background_steps.clone();
+            Box::pin(async move {
+                token.cancelled().await;
+                background_steps
+                    .lock()
+                    .expect("record background step")
+                    .push("background");
+            })
+        })
+        .with_hook(hook);
+
+    let run = tokio::spawn(service.serve(bind, shutdown.clone()));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(1), run)
+        .await
+        .expect("service stops")
+        .expect("service task")
+        .expect("clean shutdown");
+    assert_eq!(*steps.lock().unwrap(), ["background", "hook"]);
+}
+
+#[tokio::test]
+async fn a04_shutdown_timeout_is_bounded_and_classified() {
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let hook = Arc::new(RecordingHook {
+        steps: Arc::new(std::sync::Mutex::new(Vec::new())),
+        delay: Some(Duration::from_secs(2)),
+    });
+    let shutdown = CancellationToken::new();
+    let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
+        .with_shutdown_timeout(Duration::from_millis(30))
+        .unwrap()
+        .with_hook(hook);
+
+    let run = tokio::spawn(service.serve(bind, shutdown.clone()));
+    shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), run)
+        .await
+        .expect("shutdown is bounded")
+        .expect("service task");
+    assert!(matches!(
+        result,
+        Err(nature_core::runtime::service_lifecycle::ServiceLifecycleError::ShutdownTimeout)
+    ));
+}
+
+#[tokio::test]
+async fn a05_service_configuration_is_validated() {
+    assert!(service_config_from_values(Some("127.0.0.1:8080"), Some("10")).is_ok());
+    assert!(service_config_from_values(Some("not-an-address"), None).is_err());
+    assert!(service_config_from_values(None, Some("not-a-number")).is_err());
+    assert!(service_config_from_values(None, Some("0")).is_err());
+}

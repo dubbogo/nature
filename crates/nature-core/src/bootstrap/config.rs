@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -56,6 +58,10 @@ pub const ENV_LLM_TASK_API_KEY_ENV: &str = "NATURE_LLM_TASK_API_KEY_ENV";
 
 /// Environment variable selecting the Task Lane provider dialect.
 pub const ENV_LLM_TASK_PROVIDER: &str = "NATURE_LLM_TASK_PROVIDER";
+/// Environment variable holding the HTTP bind address.
+pub const ENV_SERVICE_BIND: &str = "NATURE_SERVICE_BIND";
+/// Environment variable holding the graceful shutdown timeout in milliseconds.
+pub const ENV_SERVICE_SHUTDOWN_TIMEOUT_MS: &str = "NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS";
 
 /// Runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +70,48 @@ pub struct Config {
     routing: EngineRouting,
     fallback: FallbackPolicy,
     llms: BTreeMap<String, LlmSettings>,
+    service: ServiceConfig,
+}
+
+/// Phase 7 service lifecycle configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceConfig {
+    bind: SocketAddr,
+    shutdown_timeout: Duration,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            shutdown_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl ServiceConfig {
+    /// Creates a validated service configuration.
+    pub fn new(bind: SocketAddr, shutdown_timeout: Duration) -> Result<Self, ConfigError> {
+        if shutdown_timeout.is_zero() {
+            return Err(ConfigError::InvalidServiceConfig {
+                reason: "shutdown timeout must be greater than zero".to_string(),
+            });
+        }
+        Ok(Self {
+            bind,
+            shutdown_timeout,
+        })
+    }
+
+    /// Address the HTTP service binds.
+    pub const fn bind(&self) -> SocketAddr {
+        self.bind
+    }
+
+    /// Maximum time spent on graceful resource release.
+    pub const fn shutdown_timeout(&self) -> Duration {
+        self.shutdown_timeout
+    }
 }
 
 /// Model-provider settings, as plain values.
@@ -91,6 +139,7 @@ impl Config {
             routing: EngineRouting::default(),
             fallback: FallbackPolicy::default(),
             llms: BTreeMap::new(),
+            service: ServiceConfig::default(),
         }
     }
 
@@ -172,6 +221,12 @@ impl Config {
             fallback_chat.as_deref(),
             fallback_task.as_deref(),
         )?;
+        let service = service_config_from_values(
+            std::env::var(ENV_SERVICE_BIND).ok().as_deref(),
+            std::env::var(ENV_SERVICE_SHUTDOWN_TIMEOUT_MS)
+                .ok()
+                .as_deref(),
+        )?;
         let mut llms = BTreeMap::new();
         for (name, (base_url, model, api_key_env, provider)) in [
             (
@@ -223,6 +278,7 @@ impl Config {
             routing,
             fallback,
             llms,
+            service,
         })
     }
 
@@ -250,6 +306,43 @@ impl Config {
     pub fn llms(&self) -> &BTreeMap<String, LlmSettings> {
         &self.llms
     }
+
+    /// Phase 7 service lifecycle settings.
+    pub fn service(&self) -> &ServiceConfig {
+        &self.service
+    }
+}
+
+/// Parses service settings with the environment injected for deterministic tests.
+pub fn service_config_from_values(
+    bind: Option<&str>,
+    shutdown_timeout_ms: Option<&str>,
+) -> Result<ServiceConfig, ConfigError> {
+    let bind = match bind.map(str::trim).filter(|value| !value.is_empty()) {
+        None => ServiceConfig::default().bind(),
+        Some(value) => value
+            .parse()
+            .map_err(|_| ConfigError::InvalidServiceConfig {
+                reason: format!("{ENV_SERVICE_BIND} is not a valid socket address"),
+            })?,
+    };
+    let timeout = match shutdown_timeout_ms
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => ServiceConfig::default().shutdown_timeout(),
+        Some(value) => {
+            let millis: u64 = value
+                .parse()
+                .map_err(|_| ConfigError::InvalidServiceConfig {
+                    reason: format!(
+                        "{ENV_SERVICE_SHUTDOWN_TIMEOUT_MS} is not a non-negative integer"
+                    ),
+                })?;
+            Duration::from_millis(millis)
+        }
+    };
+    ServiceConfig::new(bind, timeout)
 }
 
 /// [`Config::from_env`]'s engine section with the environment injected, so the rules above can be
@@ -430,6 +523,12 @@ pub enum ConfigError {
     InvalidLlmProvider {
         /// The rejected value.
         value: String,
+    },
+    /// Service lifecycle configuration is invalid.
+    #[error("invalid service configuration: {reason}")]
+    InvalidServiceConfig {
+        /// Why the configuration was rejected.
+        reason: String,
     },
 }
 /// LlmSettings needs an engine id without depending on the kernel type's full API.

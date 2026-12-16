@@ -10,12 +10,14 @@
 #![forbid(unsafe_code)]
 
 use anyhow::Context;
+use tokio_util::sync::CancellationToken;
 
 use nature_core::VERSION;
 use nature_core::bootstrap::{Config, build_persistent};
 
 fn main() -> anyhow::Result<()> {
     let config = Config::from_env().context("failed to load runtime configuration")?;
+    let shutdown = CancellationToken::new();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -24,6 +26,20 @@ fn main() -> anyhow::Result<()> {
         .block_on(build_persistent(&config))
         .context("startup reconciliation failed")?;
 
+    let mut service = composition
+        .service()
+        .expect("persistent composition wires the service lifecycle");
+    service = service
+        .with_shutdown_timeout(config.service().shutdown_timeout())
+        .expect("configuration validates a positive shutdown timeout");
+
+    let signal_shutdown = shutdown.clone();
+    runtime.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal_shutdown.cancel();
+        }
+    });
+
     tracing::info!(
         version = VERSION,
         data_dir = %config.data_dir().display(),
@@ -31,16 +47,19 @@ fn main() -> anyhow::Result<()> {
         engines = ?composition.engine_ids(),
         chat = %composition.routing().chat(),
         task = %composition.routing().task(),
-        "nature starting (Phase 1: registry, router and the engine adapters; no interactive lane yet)"
+        bind = %config.service().bind(),
+        "nature starting (Phase 7 service lifecycle)"
     );
 
     println!(
-        "nature {VERSION} — Phase 1 engines; data_dir={}, engines={}, chat={}, task={}",
+        "nature {VERSION} — Phase 7 service; data_dir={}, engines={}, chat={}, task={}",
         config.data_dir().display(),
         composition.engine_ids().len(),
         composition.routing().chat(),
         composition.routing().task(),
     );
 
-    Ok(())
+    runtime
+        .block_on(service.serve(config.service().bind(), shutdown))
+        .map_err(|error| anyhow::anyhow!(error))
 }

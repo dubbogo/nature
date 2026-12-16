@@ -22,7 +22,7 @@ repository = "https://github.com/dubbogo/nature"
 # introduces the new phase's dependencies, together with the allowlist table in
 # tools/archcheck/src/lib.rs.
 [workspace.metadata.nature]
-phase = 6
+phase = 7
 
 # Phase 2 dependency scope (spec §16): the Phase 1 set plus MCP and the Scoped Token CSPRNG.
 # sqlx / axum / sha2 are introduced with their own phases. `reqwest` belongs to the model-provider
@@ -32,7 +32,7 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 anyhow = "1"
-tokio = { version = "1", default-features = false, features = ["sync", "process", "io-util", "time", "rt", "macros"] }
+tokio = { version = "1", default-features = false, features = ["sync", "process", "io-util", "time", "rt", "macros", "signal"] }
 tracing = "0.1"
 tokio-util = { version = "0.7", features = ["compat"] }
 

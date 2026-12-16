@@ -20,6 +20,14 @@ pub struct TaskManager {
     repository: Arc<dyn TaskRepository>,
 }
 
+impl Clone for TaskManager {
+    fn clone(&self) -> Self {
+        Self {
+            repository: self.repository.clone(),
+        }
+    }
+}
+
 impl std::fmt::Debug for TaskManager {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
