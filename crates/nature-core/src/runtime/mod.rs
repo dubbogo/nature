@@ -10,6 +10,7 @@ pub mod context_manager;
 pub mod memory_manager;
 
 pub mod observability;
+pub mod operation_retention_host;
 pub mod operation_review_host;
 pub mod outbox_publisher;
 pub mod resource_lock;
