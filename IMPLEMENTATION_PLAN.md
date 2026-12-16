@@ -179,6 +179,20 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 认证/授权宿主执行、目标选择、存储或引用载荷删除、失败注入与外部副作用均为 `NOT_RUN` 边界，
   不属于本阶段交付。
 
+## Phase 12 — Host Integration Boundary
+
+当前状态：Phase 12 实现与测试已交付，收口见
+[docs/PHASE12_REPORT.md](docs/PHASE12_REPORT.md)。
+
+- `RetentionOrchestrationRequest` 与 `RetentionOrchestrationStatus` 定义可信宿主已认证请求、
+  plan / attempt binding 校验与只读状态投影。
+- `RetentionOrchestrationRepository` 和 `RetentionOrchestrationOutcomeRepository` 只定义
+  durable reservation 与 outcome persistence Port，不落库。
+- `RetentionOrchestrationHostService` 不改写 review facts、不改 Task 状态、不自动重试
+  `Unknown`，Repository 失败不授予执行权。
+- 认证授权、目标选择、不可逆删除、失败证据正文、持久化 Adapter 和部署路径均为 `NOT_RUN`
+  边界，不属于本阶段交付。
+
 ## Phase 11 — Retention Execution Outcome Boundary
 
 当前状态：契约、原子 reservation 与行为矩阵已实现，收口见
