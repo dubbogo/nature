@@ -6,9 +6,12 @@
 use std::sync::Arc;
 
 use crate::contracts::errors::{OperationRetentionError, StorageError};
+use crate::contracts::models::RetentionExecutionAttemptId;
 use crate::contracts::ports::{
+    RetentionExecutionResultInput, RetentionOrchestrationOutcomeRepository,
     RetentionOrchestrationRepository, RetentionOrchestrationRequest,
-    RetentionOrchestrationReservationDecision,
+    RetentionOrchestrationReservationDecision, RetentionOrchestrationStatus,
+    RetentionOrchestrationSubmissionDecision,
 };
 
 /// Maps a trusted-host request into the durable reservation boundary.
@@ -19,12 +22,19 @@ use crate::contracts::ports::{
 #[derive(Clone)]
 pub struct RetentionOrchestrationHostService {
     repository: Arc<dyn RetentionOrchestrationRepository>,
+    outcome_repository: Arc<dyn RetentionOrchestrationOutcomeRepository>,
 }
 
 impl RetentionOrchestrationHostService {
     /// Creates a service over the assembled host repository.
-    pub fn new(repository: Arc<dyn RetentionOrchestrationRepository>) -> Self {
-        Self { repository }
+    pub fn new(
+        repository: Arc<dyn RetentionOrchestrationRepository>,
+        outcome_repository: Arc<dyn RetentionOrchestrationOutcomeRepository>,
+    ) -> Self {
+        Self {
+            repository,
+            outcome_repository,
+        }
     }
 
     /// Requests durable execution authority after domain validation.
@@ -35,6 +45,29 @@ impl RetentionOrchestrationHostService {
         request.validate()?;
         self.repository
             .reserve(request)
+            .await
+            .map_err(RetentionOrchestrationHostError::Repository)
+    }
+
+    /// Persists a validated host outcome exactly once.
+    pub async fn submit(
+        &self,
+        outcome: RetentionExecutionResultInput,
+    ) -> Result<RetentionOrchestrationSubmissionDecision, RetentionOrchestrationHostError> {
+        outcome.validate()?;
+        self.outcome_repository
+            .submit(outcome)
+            .await
+            .map_err(RetentionOrchestrationHostError::Repository)
+    }
+
+    /// Returns a read-only status projection.
+    pub async fn status(
+        &self,
+        attempt_id: &RetentionExecutionAttemptId,
+    ) -> Result<Option<RetentionOrchestrationStatus>, RetentionOrchestrationHostError> {
+        self.outcome_repository
+            .status(attempt_id)
             .await
             .map_err(RetentionOrchestrationHostError::Repository)
     }
