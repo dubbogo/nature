@@ -15,3 +15,4 @@ pub mod resource_lock;
 pub mod status_monitor;
 pub mod task_lane;
 pub mod task_manager;
+pub mod watchdog;

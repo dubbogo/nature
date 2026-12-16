@@ -187,6 +187,8 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "async-trait",
             "http-body-util",
             "tower",
+            "futures-util",
+            "tokio-stream",
         ],
     },
     PhaseScope {
@@ -320,6 +322,8 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "sha2",
             // Phase 6 introduces the HTTP entry point (spec §15.2).
             "axum",
+            "futures-util",
+            "tokio-stream",
         ],
         dev_deps: &[
             "serde_json",
@@ -328,6 +332,8 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "async-trait",
             "http-body-util",
             "tower",
+            "futures-util",
+            "tokio-stream",
         ],
     },
 ];

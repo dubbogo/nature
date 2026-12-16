@@ -4,5 +4,7 @@
 //! HTTP protocol adapters.
 
 pub mod task_api;
+pub mod watchdog_api;
 
 pub use task_api::router;
+pub use watchdog_api::TaskWatchdogEvent;
