@@ -154,6 +154,45 @@ async fn task_api_cancels_created_tasks_through_the_fsm() {
 }
 
 #[tokio::test]
+async fn task_api_reports_one_winner_for_concurrent_cancellation() {
+    let (manager, temp) = repository().await;
+    let task_id = TaskId::new("task");
+    manager
+        .create(task_id.clone(), 1)
+        .await
+        .expect("create task");
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+
+    let first = manager.cancel(&task_id, 2);
+    let second = manager.cancel(&task_id, 3);
+    let (first, second) = tokio::join!(first, second);
+
+    assert!(first.is_ok() || second.is_ok());
+    assert!(first.is_err() || second.is_err());
+    let loser = first.err().or(second.err()).expect("cancellation conflict");
+    assert!(matches!(
+        loser,
+        TaskError::Storage(nature_core::contracts::errors::StorageError::Conflict { .. })
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_events")
+            .fetch_one(&pool)
+            .await
+            .expect("event count"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&pool)
+            .await
+            .expect("outbox count"),
+        1
+    );
+}
+
+#[tokio::test]
 async fn task_creation_time_does_not_change_after_lifecycle_updates() {
     let (manager, _temp) = repository().await;
     let task_id = TaskId::new("task");

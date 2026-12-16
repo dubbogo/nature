@@ -209,7 +209,7 @@ async fn a01_task_state_event_and_outbox_commit_or_rollback_together() {
         })
         .await
         .expect_err("wrong source status");
-    assert!(matches!(conflict, StorageError::PreconditionFailed { .. }));
+    assert!(matches!(conflict, StorageError::Conflict { .. }));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox")
             .fetch_one(&pool)

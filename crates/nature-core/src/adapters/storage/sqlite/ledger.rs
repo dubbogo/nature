@@ -160,9 +160,9 @@ impl TaskRepository for SqliteTaskLedger {
                 .rows_affected();
         if moved != 1 {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::PreconditionFailed {
-                reason: format!(
-                    "task {} is not in status {}",
+            return Err(StorageError::Conflict {
+                resource: format!(
+                    "task {} transition from {}",
                     transition.task_id, transition.from
                 ),
             });
