@@ -9,6 +9,7 @@ pub mod chat_pool;
 pub mod context_manager;
 pub mod memory_manager;
 
+pub mod observability;
 pub mod outbox_publisher;
 pub mod resource_lock;
 
