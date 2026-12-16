@@ -87,8 +87,7 @@ impl fmt::Display for EffortTier {
 ///
 /// `Completed` / `Failed` / `Cancelled` are terminal; `NeedsHumanCheck` is **not** terminal,
 /// it is a suspended state that stops automatic execution and waits for a human decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskStatus {
     /// Created, not yet queued.
     Created,
@@ -155,6 +154,26 @@ impl TaskStatus {
         TaskStatus::ALL
             .into_iter()
             .find(|status| status.as_str() == value)
+    }
+}
+
+impl Serialize for TaskStatus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown task status `{value}`")))
     }
 }
 

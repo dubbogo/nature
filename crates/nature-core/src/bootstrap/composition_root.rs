@@ -23,6 +23,7 @@ use crate::adapters::engines::router::RouterEngine;
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
+use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::ports::StartupReconciliation;
@@ -30,6 +31,7 @@ use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
 use crate::runtime::task_manager::TaskManager;
 
 use super::{Config, LlmSettings};
@@ -50,6 +52,7 @@ pub struct Composition {
     outbox: Option<SqliteOutbox>,
     reconciliation: Option<SqliteStartupReconciliation>,
     task_manager: Option<TaskManager>,
+    monitoring: Option<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>,
 }
 
 impl Composition {
@@ -102,6 +105,13 @@ impl Composition {
     pub fn task_manager(&self) -> Option<&TaskManager> {
         self.task_manager.as_ref()
     }
+
+    /// Runtime status monitoring API, when persistence was wired.
+    pub fn monitoring(
+        &self,
+    ) -> Option<&RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>> {
+        self.monitoring.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -124,6 +134,7 @@ pub fn build(config: &Config) -> Composition {
         outbox: None,
         reconciliation: None,
         task_manager: None,
+        monitoring: None,
     }
 }
 
@@ -153,8 +164,27 @@ pub async fn build_persistent(
     let task_ledger = SqliteTaskLedger::new(pool.clone());
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     let publisher = OutboxPublisher::new(std::sync::Arc::new(outbox.clone()));
+    let monitor = RuntimeStatusMonitor::new(
+        task_ledger.clone(),
+        resource_locks,
+        RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+        composition.engine_ids.clone(),
+        vec![
+            composition.routing.chat().to_string(),
+            composition.routing.task().to_string(),
+        ],
+        composition
+            .fallback
+            .chat()
+            .into_iter()
+            .chain(composition.fallback.task())
+            .map(str::to_string)
+            .collect(),
+    );
+    composition.monitoring = Some(monitor);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
     composition.operation_ledger = Some(operation_ledger);
@@ -249,4 +279,24 @@ fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
 /// here cannot drift apart.
 fn llm_engine_id(provider: ProviderKind) -> &'static str {
     crate::kernel::routing::llm_engine_id(provider.as_str())
+}
+#[derive(Debug)]
+struct EmptyRuntimeQueueState;
+
+impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueState {
+    fn pending_submissions(&self) -> u64 {
+        0
+    }
+
+    fn queued(&self) -> u64 {
+        0
+    }
+
+    fn running(&self) -> u64 {
+        0
+    }
+
+    fn capacity(&self) -> [u64; 3] {
+        [0, 0, 0]
+    }
 }

@@ -1,0 +1,221 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Aggregated, sanitized runtime status monitoring (spec section 17.6).
+
+use std::sync::Arc;
+
+use crate::contracts::models::TaskStatus;
+use crate::contracts::monitoring::{
+    EngineStatusSummary, ResourceLeaseStatus, RuntimeQueueSummary, RuntimeRecentError,
+    RuntimeSnapshot, RuntimeSnapshotError, TaskStatusCount, TaskStatusSummary,
+};
+use crate::contracts::ports::{ResourceLockRepository, TaskRepository};
+use async_trait::async_trait;
+
+/// Aggregates existing persistence and scheduler state into one sanitized snapshot.
+pub struct RuntimeStatusMonitor<
+    T,
+    L,
+    F = fn(TaskStatus) -> bool,
+    E = Box<dyn Fn() -> Option<RuntimeRecentError> + Send + Sync>,
+> {
+    tasks: T,
+    locks: L,
+    queue: RuntimeQueue,
+    engine_ids: Vec<String>,
+    preferred_engines: Vec<String>,
+    fallback_engines: Vec<String>,
+    recent_error_source: F,
+    injected_error: E,
+}
+
+impl<T, L, F, E> std::fmt::Debug for RuntimeStatusMonitor<T, L, F, E>
+where
+    T: std::fmt::Debug,
+    L: std::fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeStatusMonitor")
+            .field("tasks", &self.tasks)
+            .field("locks", &self.locks)
+            .field("queue", &self.queue)
+            .field("engine_ids", &self.engine_ids)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, L> RuntimeStatusMonitor<T, L> {
+    /// Creates a monitor with no recent operational error.
+    pub fn new(
+        tasks: T,
+        locks: L,
+        queue: RuntimeQueue,
+        engine_ids: Vec<String>,
+        preferred_engines: Vec<String>,
+        fallback_engines: Vec<String>,
+    ) -> Self {
+        Self {
+            tasks,
+            locks,
+            queue,
+            engine_ids,
+            preferred_engines,
+            fallback_engines,
+            recent_error_source: is_failed,
+            injected_error: Box::new(|| None as Option<RuntimeRecentError>),
+        }
+    }
+}
+
+impl<T, L, F, E> RuntimeStatusMonitor<T, L, F, E>
+where
+    F: Fn(TaskStatus) -> bool,
+    E: Fn() -> Option<RuntimeRecentError> + Send + Sync + 'static,
+{
+    /// Selects the Task status used for the recent failure summary.
+    pub fn with_error_source(mut self, source: F) -> Self {
+        self.recent_error_source = source;
+        self
+    }
+
+    /// Injects a controlled recent error for monitoring tests.
+    pub fn with_injected_error(mut self, error: E) -> Self {
+        self.injected_error = error;
+        self
+    }
+}
+
+#[async_trait]
+impl<T, L, F, E> crate::contracts::ports::RuntimeMonitoring for RuntimeStatusMonitor<T, L, F, E>
+where
+    T: TaskRepository + Send + Sync,
+    L: ResourceLockRepository + Send + Sync,
+    F: Fn(TaskStatus) -> bool + Send + Sync,
+    E: Fn() -> Option<RuntimeRecentError> + Send + Sync + 'static,
+{
+    async fn snapshot(&self) -> Result<RuntimeSnapshot, RuntimeSnapshotError> {
+        let tasks = self
+            .tasks
+            .list()
+            .await
+            .map_err(RuntimeSnapshotError::from_storage)?;
+        let mut resources: Vec<ResourceLeaseStatus> = self
+            .locks
+            .active_leases()
+            .await
+            .map_err(RuntimeSnapshotError::from_storage)?
+            .into_iter()
+            .filter(|lease| lease.key.len() <= 255 && lease.owner_task_id.len() <= 255)
+            .collect();
+
+        let mut counts = TaskStatus::ALL
+            .iter()
+            .map(|status| TaskStatusCount {
+                status: *status,
+                count: 0,
+            })
+            .collect::<Vec<_>>();
+        let mut current_task_id = None;
+        let mut recent_failed_task_id = None;
+        let mut recent_failed_at_millis = None;
+        for task in tasks {
+            let index = counts
+                .iter()
+                .position(|summary| summary.status == task.status)
+                .ok_or_else(|| RuntimeSnapshotError::Corrupt {
+                    reason: "task status outside the state machine".to_string(),
+                })?;
+            counts[index].count += 1;
+            let task_id = task.task_id.as_str();
+            if current_task_id.is_none() {
+                current_task_id = Some(task_id.to_string());
+            }
+            if task_id.len() > 255 {
+                return Err(RuntimeSnapshotError::Corrupt {
+                    reason: "task identity exceeds the monitoring safety limit".to_string(),
+                });
+            }
+            if (self.recent_error_source)(task.status)
+                && recent_failed_at_millis.is_none_or(|seen| task.updated_at_millis > seen)
+            {
+                recent_failed_task_id = Some(task_id.to_string());
+                recent_failed_at_millis = Some(task.updated_at_millis);
+            }
+        }
+
+        resources.sort_by(|left, right| {
+            (&left.key, &left.owner_task_id).cmp(&(&right.key, &right.owner_task_id))
+        });
+        let queue = RuntimeQueueSummary {
+            pending_submissions: self.queue.pending_submissions(),
+            queued: self.queue.queued(),
+            running: self.queue.running(),
+            held_resources: resources.len() as u64,
+            capacity: self.queue.capacity(),
+        };
+
+        Ok(RuntimeSnapshot {
+            tasks: TaskStatusSummary {
+                counts,
+                current_task_id,
+                recent_failed_task_id,
+                recent_failed_at_millis,
+            },
+            queue,
+            engines: EngineStatusSummary {
+                registered: self.engine_ids.clone(),
+                preferred: self.preferred_engines.clone(),
+                fallback: self.fallback_engines.clone(),
+            },
+            resources,
+            recent_error: (self.injected_error)(),
+        })
+    }
+}
+
+fn is_failed(status: TaskStatus) -> bool {
+    status == TaskStatus::Failed
+}
+
+/// Read-only view of the Task Lane's in-process queue metrics.
+#[derive(Clone, Debug)]
+pub struct RuntimeQueue {
+    state: Arc<dyn RuntimeQueueState + Send + Sync>,
+}
+
+impl RuntimeQueue {
+    /// Creates a queue view over a shared scheduler state.
+    pub fn new(state: Arc<dyn RuntimeQueueState + Send + Sync>) -> Self {
+        Self { state }
+    }
+
+    fn pending_submissions(&self) -> u64 {
+        self.state.pending_submissions()
+    }
+
+    fn queued(&self) -> u64 {
+        self.state.queued()
+    }
+
+    fn running(&self) -> u64 {
+        self.state.running()
+    }
+
+    fn capacity(&self) -> [u64; 3] {
+        self.state.capacity()
+    }
+}
+
+/// Queue metrics exposed to monitoring without Task inputs or runner payloads.
+pub trait RuntimeQueueState: std::fmt::Debug {
+    /// Number of accepted submissions not yet queued.
+    fn pending_submissions(&self) -> u64;
+    /// Number of queued Tasks.
+    fn queued(&self) -> u64;
+    /// Number of running Tasks.
+    fn running(&self) -> u64;
+    /// Worker capacity ordered as Fast, Workspace, Heavy.
+    fn capacity(&self) -> [u64; 3];
+}

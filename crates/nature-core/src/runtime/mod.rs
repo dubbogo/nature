@@ -12,5 +12,6 @@ pub mod memory_manager;
 pub mod outbox_publisher;
 pub mod resource_lock;
 
+pub mod status_monitor;
 pub mod task_lane;
 pub mod task_manager;

@@ -11,5 +11,6 @@ pub mod errors;
 pub mod events;
 pub mod memory;
 pub mod models;
+pub mod monitoring;
 pub mod permissions;
 pub mod ports;

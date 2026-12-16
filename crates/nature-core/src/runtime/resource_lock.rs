@@ -124,7 +124,7 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
 mod tests {
     use super::*;
     use crate::contracts::errors::StorageError;
-    use crate::contracts::ports::{ResourceLease, ResourceLockRepository};
+    use crate::contracts::ports::{ResourceLease, ResourceLeaseStatus, ResourceLockRepository};
     use async_trait::async_trait;
     use std::sync::Mutex;
 
@@ -165,6 +165,10 @@ mod tests {
 
         async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
             Ok(0)
+        }
+
+        async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
+            Ok(Vec::new())
         }
     }
 
