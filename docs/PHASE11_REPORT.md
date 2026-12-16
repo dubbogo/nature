@@ -10,6 +10,9 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 - Reservation：issue [#136](https://github.com/dubbogo/nature/issues/136)、PR [#139](https://github.com/dubbogo/nature/pull/139)、合并 commit `bf5c2d37df28d248d6dbcd6652894573e7a5e639`。
 - 行为矩阵与收口：issue [#137](https://github.com/dubbogo/nature/issues/137)、PR [#140](https://github.com/dubbogo/nature/pull/140)、合并 commit `3a6895c12f618d73ce2a64dfd9da2fdb69c63d35`。
 - 本地验证环境：Windows，`rustc 1.95.0 (59807616e 2026-04-14)`。
+- 最终收口基线：PR [#141](https://github.com/dubbogo/nature/pull/141) 合并 commit
+  `d447dcf94ba253f850ead5f81820b43d58c1599a`，main run
+  [49916858878](https://github.com/dubbogo/nature/actions/runs/49916858878) PASS。
 
 ## 交付物
 
@@ -45,6 +48,7 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 | `cargo test --locked -p nature-core --test phase11_retention_outcome_matrix` | PASS |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | PASS |
 | `cargo run --locked --quiet -p nature-archcheck` | PASS |
+| `cargo test --locked --workspace` | FAIL |
 
 ## CI
 
@@ -58,7 +62,14 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 PR #138 的 main run 首次 `Verify sqlx offline metadata` 因 `phase7_service_lifecycle` 的
 SQLite open transient failure 失败，失败 job 重跑后 run PASS。PR #139 的前两次 test 失败分别为
 SQLite open transient failure 与 GitHub runner linker `Bus error`，第三次重跑 PASS。PR #140
-与最终 main CI 均一次通过。
+的 PR 与 main run 均一次通过。PR #141 是 docs-only 证据补录；其 main run 首次及第二次 test 均因
+GitHub runner linker `Bus error` 失败，第三次重跑后 PASS。
+
+`cargo test --locked --workspace` 在本地 Windows 失败于既有 `llm_effort` loopback 超时：
+`a_reasoning_model_receives_the_requested_effort`、`a_non_reasoning_model_never_sees_the_field`、
+`a_declared_compatible_endpoint_receives_the_field`、`an_ignored_effort_request_is_still_accepted`、
+`an_undeclared_compatible_endpoint_never_sees_the_field` 共 5 例。该结果与 Phase 11 changed
+surface 无关；权威 workspace 测试结论采用同 commit 的 Linux main CI。
 
 ## NOT_RUN 边界
 
