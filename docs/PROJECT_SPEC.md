@@ -1341,7 +1341,10 @@ Failed
 Unknown
 ```
 
-`Unknown` 附带人工核验状态：
+本节以下的人工核验状态、审计表和 Task 收口护栏是未来契约，尚未交付。引入它们时必须通过
+RFC 或对应阶段实现，并与交付报告同步；当前实现只按本节其余规则记录 Operation 执行事实。
+
+未来 `Unknown` 附带人工核验状态：
 
 ```text
 Unreviewed
@@ -1404,7 +1407,7 @@ CREATE TABLE operation_reviews (
 
 `Executing` 是恢复时的判据：启动对账发现任何仍处于 `Executing` 的行，说明进程在调用外部工具期间退出，结果不可知，必须转 `Unknown`（§12.1）。
 
-Task 收口规则：
+未来 Task 收口规则：
 
 1. Task 存在 `Executing` Operation 时，不得进入 `Completed`、`Failed` 或 `Cancelled`。
 2. Task 存在未人工核验的 `Unknown` Operation 时，只能进入 `NeedsHumanCheck`，不得直接进入终态。
@@ -2015,10 +2018,10 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 迁移脚本在空库与已有库上均可重复执行，重复启动不报错。
 - 并发冲突方收到 `Conflict` 而不是透出的 `SQLITE_BUSY`（写事务走 `BEGIN IMMEDIATE`）。
 - 在无数据库连接的离线环境执行 `SQLX_OFFLINE=true cargo test --locked --workspace`，验证 `.sqlx/` 已完整提交。
-- Task 存在 `Executing` Operation 时不得迁移到终态。
-- Task 存在未人工核验 `Unknown` Operation 时只能迁移到 `NeedsHumanCheck`。
-- 人工核验 `Unknown` 后，审计记录、终局结果与重放禁止语义一致。
-- 人工取消带 `Unknown` Operation 的 Task 时，先记录人工关闭决定，再释放资源。
+- Future RFC: Task 存在 `Executing` Operation 时不得迁移到终态。
+- Future RFC: Task 存在未人工核验 `Unknown` Operation 时只能迁移到 `NeedsHumanCheck`。
+- Future RFC: 人工核验 `Unknown` 后，审计记录、终局结果与重放禁止语义一致。
+- Future RFC: 人工取消带 `Unknown` Operation 的 Task 时，先记录人工关闭决定，再释放资源。
 
 ### 17.5 Failure Injection
 
@@ -2036,7 +2039,7 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 7. 票据消费和 Operation 状态转换事务提交前。
 8. 票据消费和 Operation 状态转换事务提交后、外部工具执行前。
 9. 外部工具返回后、结果状态（`Succeeded` / `Failed` / `Unknown`）落库前。
-10. 人工取消带 `Unknown` Operation 的 Task 前。
+10. Future RFC: 人工取消带 `Unknown` Operation 的 Task 前。
 
 验收原则：
 
@@ -2048,7 +2051,7 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - 一次性执行票据不能重复消费。
 - 票据消费与 Operation 执行状态不能出现事务不一致。
 - 无法证明安全恢复时进入 NeedsHumanCheck。
-- 人工核验 `Unknown` 的审计记录、结论和关闭决定先于资源释放提交。
+- Future RFC: 人工核验 `Unknown` 的审计记录、结论和关闭决定先于资源释放提交。
 
 ### 17.6 Phase 6
 
