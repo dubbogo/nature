@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::models::RetentionExecutionAttemptId;
 use nature_core::contracts::ports::{
-    RetentionOrchestrationRepository, RetentionOrchestrationRequest,
-    RetentionOrchestrationReservationDecision, RetentionOrchestrationState,
+    RetentionOrchestrationOutcomeRepository, RetentionOrchestrationRepository,
+    RetentionOrchestrationRequest, RetentionOrchestrationReservationDecision,
+    RetentionOrchestrationState, RetentionOrchestrationSubmissionDecision,
 };
 use nature_core::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
 
@@ -18,6 +19,27 @@ struct RecordingRepository {
     calls: Mutex<Vec<RetentionOrchestrationRequest>>,
     rejection: Option<&'static str>,
     output: Option<RetentionOrchestrationReservationDecision>,
+}
+
+#[derive(Default)]
+struct NoopOutcomeRepository;
+
+#[async_trait::async_trait]
+impl RetentionOrchestrationOutcomeRepository for NoopOutcomeRepository {
+    async fn submit(
+        &self,
+        _outcome: nature_core::contracts::ports::RetentionExecutionResultInput,
+    ) -> Result<RetentionOrchestrationSubmissionDecision, StorageError> {
+        Ok(RetentionOrchestrationSubmissionDecision::Recorded)
+    }
+
+    async fn status(
+        &self,
+        _attempt_id: &RetentionExecutionAttemptId,
+    ) -> Result<Option<nature_core::contracts::ports::RetentionOrchestrationStatus>, StorageError>
+    {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -56,7 +78,8 @@ async fn first_reservation_is_delegated_once() {
         rejection: None,
         output: Some(RetentionOrchestrationReservationDecision::Granted),
     });
-    let service = RetentionOrchestrationHostService::new(repository.clone());
+    let service =
+        RetentionOrchestrationHostService::new(repository.clone(), Arc::new(NoopOutcomeRepository));
 
     let decision = service.reserve(request()).await.expect("reserve");
 
@@ -71,7 +94,8 @@ async fn repository_failure_does_not_grant_authority() {
         rejection: Some("durable storage unavailable"),
         output: Some(RetentionOrchestrationReservationDecision::Granted),
     });
-    let service = RetentionOrchestrationHostService::new(repository.clone());
+    let service =
+        RetentionOrchestrationHostService::new(repository.clone(), Arc::new(NoopOutcomeRepository));
 
     let error = service.reserve(request()).await.expect_err("must fail");
 
@@ -93,7 +117,8 @@ async fn existing_unknown_reservation_is_returned_without_new_authority() {
             state: RetentionOrchestrationState::Unknown,
         }),
     });
-    let service = RetentionOrchestrationHostService::new(repository.clone());
+    let service =
+        RetentionOrchestrationHostService::new(repository.clone(), Arc::new(NoopOutcomeRepository));
 
     let decision = service.reserve(request()).await.expect("reserve");
 
@@ -112,7 +137,8 @@ async fn invalid_request_never_reaches_repository() {
         rejection: None,
         output: Some(RetentionOrchestrationReservationDecision::Granted),
     });
-    let service = RetentionOrchestrationHostService::new(repository.clone());
+    let service =
+        RetentionOrchestrationHostService::new(repository.clone(), Arc::new(NoopOutcomeRepository));
     let mut invalid = request();
     invalid.attempt_id = RetentionExecutionAttemptId::new(" ");
 
