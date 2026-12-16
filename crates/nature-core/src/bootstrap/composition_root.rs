@@ -30,6 +30,7 @@ use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::task_manager::TaskManager;
 
 use super::{Config, LlmSettings};
 
@@ -48,6 +49,7 @@ pub struct Composition {
     operation_ledger: Option<SqliteOperationLedger>,
     outbox: Option<SqliteOutbox>,
     reconciliation: Option<SqliteStartupReconciliation>,
+    task_manager: Option<TaskManager>,
 }
 
 impl Composition {
@@ -95,6 +97,11 @@ impl Composition {
     pub fn reconciliation(&self) -> Option<&SqliteStartupReconciliation> {
         self.reconciliation.as_ref()
     }
+
+    /// Runtime task management API, when persistence was wired.
+    pub fn task_manager(&self) -> Option<&TaskManager> {
+        self.task_manager.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -116,6 +123,7 @@ pub fn build(config: &Config) -> Composition {
         operation_ledger: None,
         outbox: None,
         reconciliation: None,
+        task_manager: None,
     }
 }
 
@@ -143,10 +151,12 @@ pub async fn build_persistent(
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     reconciliation.reconcile_on_startup().await?;
     let task_ledger = SqliteTaskLedger::new(pool.clone());
+    let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     let publisher = OutboxPublisher::new(std::sync::Arc::new(outbox.clone()));
     composition.task_ledger = Some(task_ledger);
+    composition.task_manager = Some(task_manager);
     composition.operation_ledger = Some(operation_ledger);
     composition.outbox = Some(outbox);
     composition.reconciliation = Some(reconciliation);

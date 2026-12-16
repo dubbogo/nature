@@ -197,6 +197,30 @@ pub struct TaskTransition {
     pub timestamp_millis: u64,
 }
 
+/// A persisted Task readable by the runtime task API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRecord {
+    /// Task identity.
+    pub task_id: TaskId,
+    /// Current lifecycle status.
+    pub status: TaskStatus,
+    /// Epoch-millisecond creation time.
+    pub created_at_millis: u64,
+    /// Epoch-millisecond last update time.
+    pub updated_at_millis: u64,
+}
+
+/// Parameters for creating one managed Task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTaskRequest {
+    /// Task identity supplied by the caller.
+    pub task_id: TaskId,
+    /// Initial lifecycle status.
+    pub status: TaskStatus,
+    /// Epoch-millisecond creation time.
+    pub created_at_millis: u64,
+}
+
 /// A Task event with its database-assigned sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredTaskEvent {
@@ -227,6 +251,18 @@ pub trait TaskRepository: Send + Sync {
         &self,
         transition: TaskTransition,
     ) -> Result<CommittedTaskTransition, StorageError>;
+
+    /// Creates a Task with the requested initial status.
+    ///
+    /// A duplicate id is a storage conflict; implementations must not overwrite an existing
+    /// Task or implicitly mutate its status.
+    async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError>;
+
+    /// Loads one Task by id.
+    async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError>;
+
+    /// Lists Tasks ordered by creation time and id.
+    async fn list(&self) -> Result<Vec<TaskRecord>, StorageError>;
 }
 
 /// Parameters for a sorted, all-or-nothing resource-lock acquisition.

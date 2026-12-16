@@ -1,0 +1,131 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runtime task management use cases (Phase 6).
+
+use std::sync::Arc;
+
+use serde_json::json;
+
+use crate::contracts::errors::TaskError;
+use crate::contracts::models::{TaskId, TaskStatus};
+use crate::contracts::ports::{CreateTaskRequest, TaskRecord, TaskRepository, TaskTransition};
+use crate::domain::task_fsm::is_allowed;
+
+/// Runtime task management API shared by future HTTP and monitoring consumers.
+pub struct TaskManager {
+    repository: Arc<dyn TaskRepository>,
+}
+
+impl std::fmt::Debug for TaskManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TaskManager")
+            .finish_non_exhaustive()
+    }
+}
+
+impl TaskManager {
+    /// Creates a manager over the task persistence boundary.
+    pub fn new(repository: Arc<dyn TaskRepository>) -> Self {
+        Self { repository }
+    }
+
+    /// Creates and persists a Task.
+    ///
+    /// The initial status is restricted to `Created` until task execution wiring exists.
+    /// This is the runtime's management contract, not a storage escape hatch for arbitrary
+    /// status writes.
+    pub async fn create(
+        &self,
+        task_id: TaskId,
+        created_at_millis: u64,
+    ) -> Result<TaskRecord, TaskError> {
+        validate_task_id(&task_id)?;
+        if created_at_millis == 0 {
+            return Err(TaskError::InvalidRequest {
+                reason: "created_at_millis must be greater than zero".to_string(),
+            });
+        }
+
+        self.repository
+            .create(CreateTaskRequest {
+                task_id,
+                status: TaskStatus::Created,
+                created_at_millis,
+            })
+            .await
+            .map_err(TaskError::from)
+    }
+
+    /// Lists persisted Tasks.
+    pub async fn list(&self) -> Result<Vec<TaskRecord>, TaskError> {
+        self.repository.list().await.map_err(TaskError::from)
+    }
+
+    /// Loads one persisted Task.
+    pub async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, TaskError> {
+        validate_task_id(task_id)?;
+        self.repository.get(task_id).await.map_err(TaskError::from)
+    }
+
+    /// Cancels a Task through its authoritative state machine.
+    ///
+    /// The repository performs a conditional `from` -> `to` update, so a concurrent status
+    /// change returns an explicit conflict instead of overwriting the newer lifecycle state.
+    pub async fn cancel(
+        &self,
+        task_id: &TaskId,
+        cancelled_at_millis: u64,
+    ) -> Result<TaskRecord, TaskError> {
+        validate_task_id(task_id)?;
+        if cancelled_at_millis == 0 {
+            return Err(TaskError::InvalidRequest {
+                reason: "cancelled_at_millis must be greater than zero".to_string(),
+            });
+        }
+        let task = self.get(task_id).await?;
+        if !is_allowed(task.status, TaskStatus::Cancelled) {
+            return Err(TaskError::IllegalTransition {
+                from: task.status.as_str(),
+                to: TaskStatus::Cancelled.as_str(),
+            });
+        }
+
+        self.repository
+            .commit_transition(TaskTransition {
+                task_id: task_id.clone(),
+                from: task.status,
+                to: TaskStatus::Cancelled,
+                event_kind: "task.cancelled".to_string(),
+                event_payload: json!({ "task_id": task_id.as_str() }).to_string(),
+                outbox_event_id: format!("task-cancelled-{}", task_id.as_str()),
+                outbox_topic: "task.lifecycle".to_string(),
+                timestamp_millis: cancelled_at_millis,
+            })
+            .await
+            .map_err(TaskError::from)?;
+        Ok(TaskRecord {
+            task_id: task_id.clone(),
+            status: TaskStatus::Cancelled,
+            created_at_millis: task.created_at_millis,
+            updated_at_millis: cancelled_at_millis,
+        })
+    }
+}
+
+fn validate_task_id(task_id: &TaskId) -> Result<(), TaskError> {
+    let value = task_id.as_str();
+    if value.is_empty() {
+        return Err(TaskError::InvalidRequest {
+            reason: "task_id must not be empty".to_string(),
+        });
+    }
+    let limit = 255usize;
+    if value.len() > limit {
+        return Err(TaskError::InvalidRequest {
+            reason: format!("task_id must not exceed {limit} bytes"),
+        });
+    }
+    Ok(())
+}

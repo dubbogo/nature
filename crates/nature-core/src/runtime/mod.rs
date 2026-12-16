@@ -13,3 +13,4 @@ pub mod outbox_publisher;
 pub mod resource_lock;
 
 pub mod task_lane;
+pub mod task_manager;

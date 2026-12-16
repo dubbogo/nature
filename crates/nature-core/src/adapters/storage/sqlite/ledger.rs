@@ -8,11 +8,11 @@
 use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
-use crate::contracts::models::{AttemptId, OperationId, TaskId};
+use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::ports::{
-    CommittedTaskTransition, OperationCompletion, OperationExecutionRequest, OperationRecord,
-    OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
-    StartupReconciliation, TaskRepository, TaskTransition,
+    CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
+    OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
+    StartupReconciliation, TaskRecord, TaskRepository, TaskTransition,
 };
 
 use super::{begin_immediate, busy_as_conflict};
@@ -172,6 +172,81 @@ impl TaskRepository for SqliteTaskLedger {
         Ok(CommittedTaskTransition {
             event_seq: event_seq as u64,
         })
+    }
+
+    async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let inserted = sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, ?)")
+            .bind(task.task_id.as_str())
+            .bind(task.status.as_str())
+            .bind(task.created_at_millis as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+        if inserted.rows_affected() != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("task {}", task.task_id),
+            });
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TaskRecord {
+            task_id: task.task_id,
+            status: task.status,
+            created_at_millis: task.created_at_millis,
+            updated_at_millis: task.created_at_millis,
+        })
+    }
+
+    async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
+        sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT id, status, updated_at, updated_at FROM tasks WHERE id = ?",
+        )
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?
+        .map(task_record)
+        .transpose()
+        .unwrap_or_else(Err)
+        .ok_or_else(|| not_found(task_id))
+    }
+
+    async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT id, status, updated_at, updated_at FROM tasks \
+             ORDER BY updated_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(task_record).collect()
+    }
+}
+
+fn task_record(
+    (id, status, updated_at, created_at): (String, String, i64, i64),
+) -> Result<TaskRecord, StorageError> {
+    let status = TaskStatus::from_str(&status).ok_or_else(|| StorageError::Corrupt {
+        reason: format!("task {id} has unknown status '{status}'"),
+    })?;
+    if updated_at < 0 || created_at < 0 {
+        return Err(StorageError::Corrupt {
+            reason: format!("task {id} has a negative timestamp"),
+        });
+    }
+    Ok(TaskRecord {
+        task_id: TaskId::new(id),
+        status,
+        created_at_millis: created_at as u64,
+        updated_at_millis: updated_at as u64,
+    })
+}
+
+fn not_found(task_id: &TaskId) -> StorageError {
+    StorageError::NotFound {
+        entity: "task".to_string(),
+        id: task_id.to_string(),
     }
 }
 
