@@ -179,6 +179,18 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 认证/授权宿主执行、目标选择、存储或引用载荷删除、失败注入与外部副作用均为 `NOT_RUN` 边界，
   不属于本阶段交付。
 
+## Phase 11 — Retention Execution Outcome Boundary
+
+当前状态：契约待实现。
+
+- 基于 [RFC 0126](docs/rfcs/0126-phase11-retention-execution-outcome-boundary.md) 补齐 Phase 10
+  交付报告中明确的宿主执行、结果核验与失败升级边界。
+- 交付目标：稳定 execution attempt、sanitized target-selection digest 与 `Succeeded` /
+  `Failed` / `Unknown` 结果契约；同一 attempt 不得触发第二次外部删除，不确定结果禁止自动重试
+  或改写权威核验事实。
+- 本阶段仍不实现 Runtime 执行器、调度器、目标枚举、默认保留策略、存储 schema、HTTP API、CLI
+  或 SDK；目标选择、不可逆删除与失败证据继续由可信宿主持有。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。

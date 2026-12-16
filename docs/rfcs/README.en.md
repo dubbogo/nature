@@ -79,6 +79,7 @@ above without an RFC, maintainers may require one before review continues.
 - [0000_example.en.md](0000_example.en.md): RFC template.
 - [0012-dual-engine.en.md](0012-dual-engine.en.md): Dual-engine adapters.
 - [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
+- [0126-phase11-retention-execution-outcome-boundary.en.md](0126-phase11-retention-execution-outcome-boundary.en.md): Phase 11 erasure execution outcome boundary.
 
 ## Public content and references
 
