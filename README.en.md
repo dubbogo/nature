@@ -8,10 +8,12 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–3 are delivered**: the workspace skeleton, core contracts, Task state machine,
-EffortRouter, architecture checker, dual engines, unified cancellation, tool registry, in-process
-Scoped Tokens, the local MCP Server, and dual lanes with scheduling are in place. See
-[docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md) for the Phase 3 close-out. The registry holds
+**Phases 0–6 are delivered and Phase 7 is closing out**: the workspace skeleton, core contracts,
+Task state machine, EffortRouter, architecture checker, dual engines, unified cancellation, tool
+registry, in-process Scoped Tokens, the local MCP Server, dual lanes with scheduling, persistence
+and safe recovery, Context / Memory / Worktree, and HTTP service with Sandbox are in place. See
+[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) for the Phase 6 close-out and
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Phase 7 release preparation. The registry holds
 `acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
 `llm:openai:chat` or `llm:openai-compatible:chat`. The permission boundary remains fail-closed:
 tool calls pass exposure and execution checks, but Phase 2 has no production ToolExecutor, so an
@@ -33,7 +35,10 @@ allowance returns an explicit "not configured" error.
 | Model-provider engine | `crates/nature-core/src/adapters/engines/llm/` | Delivered in Phase 1 (needs a configured provider) |
 | MCP Server and Scoped Tokens | `crates/nature-core/src/adapters/mcp/`, `crates/nature-core/src/kernel/` | Delivered in Phase 2 |
 | Dual lanes and scheduling | `crates/nature-core/src/runtime/` | Delivered in Phase 3 |
-| Persistence / safe recovery | — | Phase 4 |
+| Persistence / safe recovery | `crates/nature-core/src/adapters/storage/` | Delivered in Phase 4 |
+| Context / Memory / Worktree | `crates/nature-core/src/` | Delivered in Phase 5 |
+| HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Delivered in Phase 6 |
+| Service lifecycle and release readiness | `docs/DEPLOYMENT.md` | Phase 7 in progress |
 
 ## Design highlights
 
@@ -91,6 +96,11 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md): Phase 1 delivery report — dual engines, cancellation propagation, the acceptance matrix, and real-engine/provider boundaries.
 - [docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md): Phase 2 delivery report — MCP authorization, Scoped Token lifecycle, and verification boundaries.
 - [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md): Phase 3 delivery report — dual lanes, scheduling, and verification boundaries.
+- [docs/PHASE4_REPORT.md](docs/PHASE4_REPORT.md): Phase 4 delivery report — persistence and safe recovery.
+- [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md): Phase 5 delivery report — Context, Memory, and Worktree.
+- [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md): Phase 6 delivery report — service mode and sandbox.
+- [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md): Phase 7 delivery report — deployment, observability, and release readiness.
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deployment, validation, and rollback steps.
 - [docs/MATE_REUSE.md](docs/MATE_REUSE.md): per-file verdicts for the implementations borrowed from `reference/mate/` (portable / needs rework / reference only / not applicable) and where each one lands.
 - [docs/MIGRATION.md](docs/MIGRATION.md): snapshot source, commit, exclusions and license handling.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.

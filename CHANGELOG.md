@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Phase 7：部署与发布准备**：新增服务生命周期配置、健康检查、优雅停机、指标/审计导出、
+  配置样例、部署/回滚文档与 Phase 7 报告入口。
+
 ### Fixed
 
 - 架构门禁的 Phase 3～6 依赖清单补齐从 Phase 2 继承的 `getrandom`，并新增 Phase 3 语料。
