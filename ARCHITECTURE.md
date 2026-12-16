@@ -161,5 +161,4 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 | Context、Memory、Worktree | Phase 5 | `kernel/context_budget`、`adapters/` |
 | 服务化与 Sandbox | Phase 6 | `adapters/sandbox`、HTTP 入口 |
 
-`reference/mate/` 提供了部分实现的可借鉴结论，逐文件映射见
-[`docs/MATE_REUSE.md`](docs/MATE_REUSE.md)。快照不参与编译，也不参与上述检查。
+`reference/mate/` 提供了部分实现的可借鉴结论。快照不参与编译，也不参与上述检查。

@@ -195,7 +195,6 @@ nature/
 │   ├── README.md
 │   ├── PROJECT_SPEC.md
 │   ├── PHASE0_REPORT.md
-│   ├── MATE_REUSE.md
 │   ├── MIGRATION.md
 │   └── rfcs/
 │

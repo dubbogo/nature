@@ -24,7 +24,6 @@ allowance returns an explicit "not configured" error.
 | Project specification (single source of requirements) | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | Final |
 | Architecture and mandatory rules | [ARCHITECTURE.md](ARCHITECTURE.md) | Final |
 | Phase breakdown | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Final |
-| Porting guide for external implementations | [docs/MATE_REUSE.md](docs/MATE_REUSE.md) | Final |
 | Snapshot import record | [docs/MIGRATION.md](docs/MIGRATION.md) | Final |
 | Collaboration and execution rules | [AGENTS.md](AGENTS.md) | Final |
 | Contracts and domain logic | `crates/nature-core/src/` | Delivered in Phase 0 |
@@ -103,7 +102,6 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md): Phase 6 delivery report — service mode and sandbox.
 - [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md): Phase 7 delivery report — deployment, observability, and release readiness.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deployment, validation, and rollback steps.
-- [docs/MATE_REUSE.md](docs/MATE_REUSE.md): per-file verdicts for the implementations borrowed from `reference/mate/` (portable / needs rework / reference only / not applicable) and where each one lands.
 - [docs/MIGRATION.md](docs/MIGRATION.md): snapshot source, commit, exclusions and license handling.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.
 - [docs/rfcs/](docs/rfcs/README.md): the process and template for substantial design proposals.
