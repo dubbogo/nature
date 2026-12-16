@@ -180,7 +180,14 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "tracing",
             "uuid",
         ],
-        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+        dev_deps: &[
+            "serde_json",
+            "tempfile",
+            "tokio",
+            "async-trait",
+            "http-body-util",
+            "tower",
+        ],
     },
     PhaseScope {
         phase: 1,
@@ -314,7 +321,14 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             // Phase 6 introduces the HTTP entry point (spec §15.2).
             "axum",
         ],
-        dev_deps: &["serde_json", "tempfile", "tokio", "async-trait"],
+        dev_deps: &[
+            "serde_json",
+            "tempfile",
+            "tokio",
+            "async-trait",
+            "http-body-util",
+            "tower",
+        ],
     },
 ];
 

@@ -266,6 +266,33 @@ pub trait TaskRepository: Send + Sync {
     async fn list(&self) -> Result<Vec<TaskRecord>, StorageError>;
 }
 
+/// Phase 6 Task management use-case boundary.
+///
+/// HTTP and other ingress adapters translate requests into this Port and receive the Task
+/// lifecycle view. State transitions stay inside the runtime implementation and Task FSM.
+#[async_trait::async_trait]
+pub trait TaskManagement: Send + Sync {
+    /// Creates and persists a managed Task.
+    async fn create_task(
+        &self,
+        task_id: TaskId,
+        created_at_millis: u64,
+    ) -> Result<TaskRecord, super::errors::TaskError>;
+
+    /// Lists persisted Tasks.
+    async fn list_tasks(&self) -> Result<Vec<TaskRecord>, super::errors::TaskError>;
+
+    /// Loads one persisted Task.
+    async fn get_task(&self, task_id: &TaskId) -> Result<TaskRecord, super::errors::TaskError>;
+
+    /// Cancels a Task through its authoritative state machine.
+    async fn cancel_task(
+        &self,
+        task_id: &TaskId,
+        cancelled_at_millis: u64,
+    ) -> Result<TaskRecord, super::errors::TaskError>;
+}
+
 /// Parameters for a sorted, all-or-nothing resource-lock acquisition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceLeaseRequest {

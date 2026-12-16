@@ -34,6 +34,7 @@ agent-client-protocol.workspace = true
 reqwest.workspace = true
 sqlx.workspace = true
 sha2.workspace = true
+axum.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
@@ -45,3 +46,5 @@ tempfile.workspace = true
 # `net` is a test-only feature: the LLM tests stand up a local endpoint on the loopback interface
 # instead of calling a real provider, and the production build does not need raw sockets.
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+http-body-util.workspace = true
+tower.workspace = true

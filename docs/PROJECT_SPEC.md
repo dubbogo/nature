@@ -1744,6 +1744,8 @@ Phase 0 禁止引入：
 - `rmcp`
 - `sqlx`
 - `axum`
+- `tower`（仅测试路由分发）
+- `http-body-util`（仅测试读取响应体）
 - `reqwest`
 - `sha2`
 

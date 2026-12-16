@@ -5,11 +5,14 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde_json::json;
 
 use crate::contracts::errors::TaskError;
 use crate::contracts::models::{TaskId, TaskStatus};
-use crate::contracts::ports::{CreateTaskRequest, TaskRecord, TaskRepository, TaskTransition};
+use crate::contracts::ports::{
+    CreateTaskRequest, TaskManagement, TaskRecord, TaskRepository, TaskTransition,
+};
 use crate::domain::task_fsm::is_allowed;
 
 /// Runtime task management API shared by future HTTP and monitoring consumers.
@@ -103,6 +106,33 @@ impl TaskManager {
             created_at_millis: task.created_at_millis,
             updated_at_millis: cancelled_at_millis,
         })
+    }
+}
+
+#[async_trait]
+impl TaskManagement for TaskManager {
+    async fn create_task(
+        &self,
+        task_id: TaskId,
+        created_at_millis: u64,
+    ) -> Result<TaskRecord, TaskError> {
+        self.create(task_id, created_at_millis).await
+    }
+
+    async fn list_tasks(&self) -> Result<Vec<TaskRecord>, TaskError> {
+        self.list().await
+    }
+
+    async fn get_task(&self, task_id: &TaskId) -> Result<TaskRecord, TaskError> {
+        self.get(task_id).await
+    }
+
+    async fn cancel_task(
+        &self,
+        task_id: &TaskId,
+        cancelled_at_millis: u64,
+    ) -> Result<TaskRecord, TaskError> {
+        self.cancel(task_id, cancelled_at_millis).await
     }
 }
 
