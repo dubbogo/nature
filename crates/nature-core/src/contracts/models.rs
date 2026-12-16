@@ -231,6 +231,82 @@ id_newtype!(OperationReviewId, "Operation review");
 id_newtype!(ApprovalId, "Approval");
 id_newtype!(MemoryId, "Memory record");
 
+/// Retention execution attempt identifier supplied by the trusted host.
+///
+/// The identifier is opaque to the Runtime. The host is responsible for uniqueness and for
+/// binding it to one sanitized plan and target-selection digest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RetentionExecutionAttemptId(String);
+
+impl RetentionExecutionAttemptId {
+    /// Builds an execution attempt identifier.
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    /// Views the inner identifier.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RetentionExecutionAttemptId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for RetentionExecutionAttemptId {
+    fn from(raw: &str) -> Self {
+        Self::new(raw)
+    }
+}
+
+/// Host-verified result of one retention execution attempt (spec Phase 11).
+///
+/// `Succeeded` and `Failed` require actual host verification. Any uncertain, partial,
+/// cancelled, timed-out or crash-recovery case must be classified as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum RetentionExecutionOutcome {
+    /// The host verified the irreversible deletion completed.
+    Succeeded,
+    /// The host verified the deletion did not complete and retained failure evidence.
+    Failed,
+    /// The result is not proven; automatic retry and success inference are forbidden.
+    Unknown,
+}
+
+impl RetentionExecutionOutcome {
+    /// Every allowed outcome.
+    pub const ALL: [Self; 3] = [Self::Succeeded, Self::Failed, Self::Unknown];
+
+    /// Stable string form used at the result boundary.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Parses the stable boundary string form.
+    ///
+    /// Missing or unknown values must be rejected by the caller; they never become success.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|outcome| outcome.as_str() == value)
+    }
+}
+
+impl fmt::Display for RetentionExecutionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Human review status of an uncertain side-effect operation (spec §11.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]

@@ -299,6 +299,20 @@ pub enum OperationRetentionError {
     /// No explicit erasure action was supplied.
     #[error("retention action must be explicit")]
     MissingAction,
+    /// An execution request field is empty, blank or longer than its fixed boundary.
+    #[error("invalid retention execution request {field}: {reason}")]
+    InvalidExecutionField {
+        /// Validated field name.
+        field: &'static str,
+        /// Why the field was rejected.
+        reason: String,
+    },
+    /// The execution timestamp cannot be represented as an epoch millisecond value.
+    #[error("execution timestamp is not representable as epoch milliseconds")]
+    ExecutionTimestampOutOfRange,
+    /// No explicit execution outcome was supplied.
+    #[error("retention execution outcome must be explicit")]
+    MissingExecutionOutcome,
 }
 
 /// Resource lock errors.
