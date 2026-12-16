@@ -8,9 +8,11 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0～3 已交付**：骨架、核心契约、Task 状态机、EffortRouter、架构门禁、双引擎、统一取消
-机制、工具注册表、进程内 Scoped Token、本地 MCP Server 与双 Lane / 调度已落地；Phase 3 收口
-报告见 [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md)。注册表默认登记 `acp:claude-code` 与
+**Phase 0～6 已交付，Phase 7 收尾中**：骨架、核心契约、Task 状态机、EffortRouter、架构门禁、
+双引擎、统一取消机制、工具注册表、进程内 Scoped Token、本地 MCP Server、双 Lane / 调度、
+持久化与安全恢复、Context / Memory / Worktree、HTTP 服务与 Sandbox 已落地；Phase 6 收口报告见
+[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)，Phase 7 发布准备见
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。注册表默认登记 `acp:claude-code` 与
 `acp:codex`；配置模型供应商时按名称登记（例如 `llm:openai:chat` 或
 `llm:openai-compatible:chat`）。当前权限策略仍 fail-closed：工具调用会经过暴露与执行两道
 校验，但 Phase 2 尚无生产 ToolExecutor，允许后返回明确的「未配置执行」错误。
@@ -31,7 +33,10 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | ModelProviderEngine | `crates/nature-core/src/adapters/engines/llm/` | Phase 1 已交付（需配置供应商） |
 | MCP Server 与 Scoped Token | `crates/nature-core/src/adapters/mcp/`、`crates/nature-core/src/kernel/` | Phase 2 已交付 |
 | 双 Lane 与调度 | `crates/nature-core/src/runtime/` | Phase 3 已交付 |
-| 持久化 / 安全恢复 | — | Phase 4 |
+| 持久化 / 安全恢复 | `crates/nature-core/src/adapters/storage/` | Phase 4 已交付 |
+| Context / Memory / Worktree | `crates/nature-core/src/` | Phase 5 已交付 |
+| HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Phase 6 已交付 |
+| 服务生命周期与发布准备 | `docs/DEPLOYMENT.md` | Phase 7 进行中 |
 
 ## 设计要点
 
@@ -88,6 +93,11 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)：Phase 1 交付报告——双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
 - [docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md)：Phase 2 交付报告——MCP 授权、Scoped Token 生命周期与验收边界。
 - [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md)：Phase 3 交付报告——双 Lane、调度与验收边界。
+- [docs/PHASE4_REPORT.md](docs/PHASE4_REPORT.md)：Phase 4 交付报告——持久化与安全恢复。
+- [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md)：Phase 5 交付报告——Context、Memory 与 Worktree。
+- [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)：Phase 6 交付报告——服务化与 Sandbox。
+- [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md)：Phase 7 交付报告——部署、观测与发布准备。
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：部署、验证与回滚步骤。
 - [docs/MATE_REUSE.md](docs/MATE_REUSE.md)：从 `reference/mate/` 借用实现的逐文件结论（可搬 / 需改造 / 仅参考 / 不适用）与落点。
 - [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。

@@ -14,6 +14,11 @@ docs/
 ├── PHASE1_REPORT.md # Phase 1 收口报告
 ├── PHASE2_REPORT.md # Phase 2 收口报告
 ├── PHASE3_REPORT.md # Phase 3 收口报告
+├── PHASE4_REPORT.md # Phase 4 收口报告
+├── PHASE5_REPORT.md # Phase 5 收口报告
+├── PHASE6_REPORT.md # Phase 6 收口报告
+├── PHASE7_REPORT.md # Phase 7 收口报告
+├── DEPLOYMENT.md   # 部署、验证与回滚
 ├── MATE_REUSE.md    # 外部实现（reference/mate）的移植结论与落点
 ├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
 └── rfcs/            # 重大设计提案（Request for Comments）
@@ -42,9 +47,14 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 6. [Phase 1 收口报告](PHASE1_REPORT.md) —— 双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
 7. [Phase 2 收口报告](PHASE2_REPORT.md) —— MCP 授权、Scoped Token 生命周期与验收边界。
 8. [Phase 3 收口报告](PHASE3_REPORT.md) —— 双 Lane、调度与验收边界。
-9. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
-10. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
-11. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+9. [Phase 4 收口报告](PHASE4_REPORT.md) —— 持久化与安全恢复。
+10. [Phase 5 收口报告](PHASE5_REPORT.md) —— Context、Memory 与 Worktree。
+11. [Phase 6 收口报告](PHASE6_REPORT.md) —— 服务化与 Sandbox。
+12. [Phase 7 收口报告](PHASE7_REPORT.md) —— 部署、观测与发布准备。
+13. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
+14. [外部实现移植指南](MATE_REUSE.md) —— 哪些 mate 代码可搬、搬到哪个模块、属于哪个 Phase。
+15. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
+16. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
 
 ## 文档规则
 
