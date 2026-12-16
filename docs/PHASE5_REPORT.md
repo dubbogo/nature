@@ -45,7 +45,7 @@ Phase 5 已完成收口，可以进入 Phase 6。本报告只覆盖 Context、Me
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`：PASS（本地，合并前随 PR CI 复核）
 - `cargo test --locked --workspace`：PASS（合并前 exact-Head CI）
 - `cargo run --locked --quiet -p nature-archcheck`：PASS（本地，合并前随 PR CI 复核）
-- `cargo test --locked -p nature-core --test phase5_memory -- --test-threads=1`：PASS（本地，6 个测试）
+- `cargo test --locked -p nature-core --test phase5_memory -- --test-threads=1`：PASS（本地，见运行输出）
 
 ## 已知验证边界
 

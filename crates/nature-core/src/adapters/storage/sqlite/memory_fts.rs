@@ -58,7 +58,7 @@ impl SqliteFtsMemoryRepository {
              markdown_sha256 = excluded.markdown_sha256, indexed_at = excluded.indexed_at",
         )
         .bind(&record.id)
-        .bind(markdown_sha256(&record.title, &record.body))
+        .bind(markdown_sha256(record))
         .bind(record.updated_at)
         .execute(&mut *pool)
         .await
@@ -221,6 +221,19 @@ impl MemoryRepository for SqliteFtsMemoryRepository {
 impl SqliteFtsMemoryRepository {
     async fn ensure_index_current(&self) -> Result<(), MemoryError> {
         let authoritative = self.collect_markdown_records().await?;
+        let indexed = self.collect_indexed_state().await?;
+        let fts_rows = self.collect_fts_rows().await?;
+        let current = authoritative
+            .iter()
+            .map(|(memory_id, record)| (memory_id.clone(), markdown_sha256(record)))
+            .collect::<BTreeMap<_, _>>();
+        if indexed != current || fts_rows != current {
+            self.reindex().await?;
+        }
+        Ok(())
+    }
+
+    async fn collect_indexed_state(&self) -> Result<BTreeMap<String, String>, MemoryError> {
         let state_rows = sqlx::query_as::<_, (String, String)>(
             "SELECT memory_id, markdown_sha256 FROM memory_fts_state",
         )
@@ -229,23 +242,34 @@ impl SqliteFtsMemoryRepository {
         .map_err(|error| MemoryError::Unavailable {
             reason: error.to_string(),
         })?;
-        let mut indexed = BTreeMap::new();
-        for (memory_id, digest) in state_rows {
-            indexed.insert(memory_id, digest);
-        }
-        let current = authoritative
-            .iter()
-            .map(|(memory_id, record)| {
-                (
-                    memory_id.clone(),
-                    markdown_sha256(&record.title, &record.body),
-                )
+        Ok(state_rows.into_iter().collect())
+    }
+
+    async fn collect_fts_rows(&self) -> Result<BTreeMap<String, String>, MemoryError> {
+        let fts_rows = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT memory_id, kind, title, body FROM memory_fts",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| MemoryError::Unavailable {
+            reason: error.to_string(),
+        })?;
+        Ok(fts_rows
+            .into_iter()
+            .map(|(memory_id, kind, title, body)| {
+                let digest = markdown_sha256(&MemoryRecord {
+                    id: memory_id.clone(),
+                    kind: kind_from_string(&kind),
+                    title,
+                    body,
+                    source: String::new(),
+                    created_at: 0,
+                    updated_at: 0,
+                    status: MemoryStatus::Confirmed,
+                });
+                (memory_id, digest)
             })
-            .collect::<BTreeMap<_, _>>();
-        if indexed != current {
-            self.reindex().await?;
-        }
-        Ok(())
+            .collect())
     }
 
     async fn collect_markdown_records(
@@ -281,11 +305,13 @@ fn sanitize_query(query: &str) -> String {
         .join(" AND ")
 }
 
-fn markdown_sha256(title: &str, body: &str) -> String {
+fn markdown_sha256(record: &MemoryRecord) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(title.as_bytes());
+    hasher.update(kind_string(record.kind).as_bytes());
     hasher.update([0_u8]);
-    hasher.update(body.as_bytes());
+    hasher.update(record.title.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(record.body.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
