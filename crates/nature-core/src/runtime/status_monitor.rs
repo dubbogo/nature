@@ -26,6 +26,7 @@ pub struct RuntimeStatusMonitor<
     engine_ids: Vec<String>,
     preferred_engines: Vec<String>,
     fallback_engines: Vec<String>,
+    now_millis: u64,
     recent_error_source: F,
     injected_error: E,
 }
@@ -63,6 +64,7 @@ impl<T, L> RuntimeStatusMonitor<T, L> {
             engine_ids,
             preferred_engines,
             fallback_engines,
+            now_millis: 0,
             recent_error_source: is_failed,
             injected_error: Box::new(|| None as Option<RuntimeRecentError>),
         }
@@ -83,6 +85,12 @@ where
     /// Injects a controlled recent error for monitoring tests.
     pub fn with_injected_error(mut self, error: E) -> Self {
         self.injected_error = error;
+        self
+    }
+
+    /// Sets the clock used to identify currently valid resource leases.
+    pub fn with_now_millis(mut self, now_millis: u64) -> Self {
+        self.now_millis = now_millis;
         self
     }
 }
@@ -107,7 +115,16 @@ where
             .await
             .map_err(RuntimeSnapshotError::from_storage)?
             .into_iter()
-            .filter(|lease| lease.key.len() <= 255 && lease.owner_task_id.len() <= 255)
+            .filter(|lease| {
+                lease.expires_at_millis > self.now_millis
+                    && lease.key.len() <= 255
+                    && lease.owner_task_id.len() <= 255
+            })
+            .map(|lease| ResourceLeaseStatus {
+                key: sanitize_resource_key(&lease.key),
+                owner_task_id: lease.owner_task_id,
+                expires_at_millis: lease.expires_at_millis,
+            })
             .collect();
 
         let mut counts = TaskStatus::ALL
@@ -129,7 +146,7 @@ where
                 })?;
             counts[index].count += 1;
             let task_id = task.task_id.as_str();
-            if current_task_id.is_none() {
+            if task.status == TaskStatus::Running {
                 current_task_id = Some(task_id.to_string());
             }
             if task_id.len() > 255 {
@@ -177,6 +194,14 @@ where
 
 fn is_failed(status: TaskStatus) -> bool {
     status == TaskStatus::Failed
+}
+
+fn sanitize_resource_key(key: &str) -> String {
+    if key.contains('/') || key.contains('\\') {
+        "resource:path".to_string()
+    } else {
+        key.to_string()
+    }
 }
 
 /// Read-only view of the Task Lane's in-process queue metrics.

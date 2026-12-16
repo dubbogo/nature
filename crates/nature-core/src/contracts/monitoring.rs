@@ -117,14 +117,13 @@ pub enum RuntimeSnapshotError {
 impl RuntimeSnapshotError {
     /// Maps a storage failure without copying lower-level diagnostics.
     pub fn from_storage(error: StorageError) -> Self {
-        let reason = match error {
-            StorageError::Unavailable { .. } => "repository unavailable".to_string(),
-            StorageError::Conflict { .. } => "repository write conflict".to_string(),
-            StorageError::NotFound { .. } => "monitoring record not found".to_string(),
-            StorageError::Corrupt { .. } => "monitoring record corrupt".to_string(),
-            StorageError::PreconditionFailed { .. } => "monitoring precondition failed".to_string(),
-            StorageError::TicketInvalidOrConsumed => "monitoring ticket invalid".to_string(),
-        };
-        Self::Unavailable { reason }
+        match error {
+            StorageError::Corrupt { .. } => Self::Corrupt {
+                reason: "monitoring record corrupt".to_string(),
+            },
+            _ => Self::Unavailable {
+                reason: "monitoring source unavailable".to_string(),
+            },
+        }
     }
 }

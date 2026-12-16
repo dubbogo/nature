@@ -297,6 +297,6 @@ impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueStat
     }
 
     fn capacity(&self) -> [u64; 3] {
-        [0, 0, 0]
+        [4, 2, 1]
     }
 }

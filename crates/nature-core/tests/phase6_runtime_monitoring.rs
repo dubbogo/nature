@@ -12,9 +12,10 @@ use nature_core::adapters::storage::sqlite::{
     migration_delta_after_second_run, resource_locks::SqliteResourceLockRepository,
 };
 use nature_core::contracts::errors::LockError;
+use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::models::{TaskId, TaskStatus};
 use nature_core::contracts::monitoring::{
-    ResourceLeaseStatus, RuntimeQueueSummary, RuntimeRecentError,
+    ResourceLeaseStatus, RuntimeQueueSummary, RuntimeRecentError, RuntimeSnapshotError,
 };
 use nature_core::contracts::ports::{
     CreateTaskRequest, ResourceLease, ResourceLeaseRequest, ResourceLockRepository,
@@ -238,7 +239,14 @@ async fn a03_snapshot_excludes_sensitive_fields() {
     );
     let snapshot = monitor.snapshot().await.expect("runtime snapshot");
     let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
-    assert!(serialized.contains(r#""key":"D:/private/worktree""#));
+    assert!(
+        snapshot
+            .resources
+            .iter()
+            .any(|lease| lease.key == "resource:path")
+    );
+    assert!(!serialized.contains("D:/private/worktree"));
+    assert!(!serialized.contains(r#""key":"D:\private\worktree""#));
     assert!(!serialized.contains("api_key"));
     assert!(!serialized.contains("authorization"));
     assert!(!serialized.contains("prompt"));
@@ -247,6 +255,91 @@ async fn a03_snapshot_excludes_sensitive_fields() {
     assert!(!serialized.contains("args_hash"));
     assert!(!serialized.contains("C:/Users"));
     assert!(snapshot.tasks.counts.iter().all(|count| count.count <= 1));
+}
+
+#[tokio::test]
+async fn a05_snapshot_excludes_expired_leases() {
+    let (tasks, _locks, _temp) = repository().await;
+    tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new("expired-task"),
+            status: TaskStatus::Created,
+            created_at_millis: 1,
+        })
+        .await
+        .expect("create expired task");
+
+    let monitor = monitor(
+        Arc::new(tasks),
+        MemoryLocks {
+            leases: vec![
+                ResourceLeaseStatus {
+                    key: "expired".to_string(),
+                    owner_task_id: "expired-task".to_string(),
+                    expires_at_millis: 9,
+                },
+                ResourceLeaseStatus {
+                    key: "active".to_string(),
+                    owner_task_id: "expired-task".to_string(),
+                    expires_at_millis: 11,
+                },
+            ],
+        },
+        Box::new(|| None),
+    )
+    .with_now_millis(10);
+    let snapshot = monitor.snapshot().await.expect("runtime snapshot");
+    assert_eq!(snapshot.queue.held_resources, 1);
+    assert_eq!(
+        snapshot
+            .resources
+            .iter()
+            .map(|lease| lease.key.as_str())
+            .collect::<Vec<_>>(),
+        ["active"]
+    );
+}
+
+#[tokio::test]
+async fn a06_snapshot_selects_only_running_task() {
+    let (tasks, _locks, _temp) = repository().await;
+    for (task_id, status) in [
+        ("created", TaskStatus::Created),
+        ("running", TaskStatus::Running),
+    ] {
+        tasks
+            .create(CreateTaskRequest {
+                task_id: TaskId::new(task_id),
+                status,
+                created_at_millis: 1,
+            })
+            .await
+            .expect("create task");
+    }
+
+    let monitor = monitor(Arc::new(tasks), MemoryLocks::default(), Box::new(|| None));
+    let snapshot = monitor.snapshot().await.expect("runtime snapshot");
+    assert_eq!(snapshot.tasks.current_task_id.as_deref(), Some("running"));
+}
+
+#[test]
+fn a07_storage_corruption_is_not_unavailable() {
+    assert_eq!(
+        RuntimeSnapshotError::from_storage(StorageError::Corrupt {
+            reason: "unexpected row shape".to_string(),
+        }),
+        RuntimeSnapshotError::Corrupt {
+            reason: "monitoring record corrupt".to_string(),
+        }
+    );
+    assert_eq!(
+        RuntimeSnapshotError::from_storage(StorageError::Unavailable {
+            reason: "database locked".to_string(),
+        }),
+        RuntimeSnapshotError::Unavailable {
+            reason: "monitoring source unavailable".to_string(),
+        }
+    );
 }
 
 #[tokio::test]
