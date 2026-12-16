@@ -128,7 +128,7 @@ fn repeat_submission_does_not_invoke_second_deletion() {
 }
 
 #[test]
-fn execution_outcome_does_not_change_authoritative_review_facts() {
+fn execution_outcome_boundary_does_not_write_authoritative_review_facts() {
     let registry = RetentionExecutionAttemptRegistry::new();
     registry
         .reserve(attempt_id(), PLAN, DIGEST)
