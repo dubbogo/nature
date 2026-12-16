@@ -203,7 +203,6 @@ impl<R: SandboxCommandRunner> Sandbox for DockerSandboxAdapter<R> {
                 "--entrypoint",
                 "/bin/sh",
                 &config.image,
-                "/bin/sh",
                 "-c",
                 "sleep infinity",
             ]))
@@ -238,6 +237,20 @@ impl<R: SandboxCommandRunner> Sandbox for DockerSandboxAdapter<R> {
         let mut args = vec!["exec".to_string(), handle.container_id.clone()];
         args.extend(handle.command.iter().cloned());
         let output = self.runner.run(self.docker_command(args)).await?;
+        let diagnostics = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
+        if diagnostics.contains("cannot connect to the docker daemon")
+            || diagnostics.contains("docker daemon is not running")
+            || diagnostics.contains("error during connect")
+        {
+            return Err(SandboxError::Unavailable {
+                reason: "docker daemon is unavailable".to_string(),
+            });
+        }
+        if diagnostics.contains("no such container") {
+            return Err(SandboxError::NotFound {
+                container_id: handle.container_id.clone(),
+            });
+        }
         Ok(SandboxExecution {
             exit_code: output.status,
             output: format!("{}{}", output.stdout, output.stderr),
@@ -422,6 +435,23 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--entrypoint".to_string(), "/bin/sh".to_string()])
         );
+        assert_eq!(command.args.last(), Some(&"sleep infinity".to_string()));
+    }
+
+    #[tokio::test]
+    async fn allowed_network_uses_the_docker_bridge() {
+        let sandbox = adapter();
+        let runner = sandbox.runner.clone();
+        let mut networked = config();
+        networked.allow_network = true;
+        sandbox.create(&networked).await.unwrap();
+        let command = runner.command();
+        assert!(
+            command
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--network".to_string(), "bridge".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -451,6 +481,26 @@ mod tests {
             error,
             SandboxError::Unavailable {
                 reason: "docker daemon is unavailable".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_classifies_docker_failures() {
+        let sandbox = adapter();
+        let runner = sandbox.runner.clone();
+        runner.inner.lock().unwrap().behavior = FixtureBehavior::DaemonUnavailable;
+        assert_eq!(
+            sandbox.execute(&handle()).await.unwrap_err(),
+            SandboxError::Unavailable {
+                reason: "docker daemon is unavailable".to_string()
+            }
+        );
+        runner.inner.lock().unwrap().behavior = FixtureBehavior::ContainerMissing;
+        assert_eq!(
+            sandbox.execute(&handle()).await.unwrap_err(),
+            SandboxError::NotFound {
+                container_id: CONTAINER_ID.to_string()
             }
         );
     }
