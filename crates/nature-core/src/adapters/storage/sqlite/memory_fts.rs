@@ -3,7 +3,10 @@
 
 //! SQLite FTS5 derived memory search index.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -254,6 +257,13 @@ impl SqliteFtsMemoryRepository {
         .map_err(|error| MemoryError::Unavailable {
             reason: error.to_string(),
         })?;
+        let unique_ids = fts_rows
+            .iter()
+            .map(|row| row.0.as_str())
+            .collect::<BTreeSet<_>>();
+        if fts_rows.len() != unique_ids.len() {
+            return Ok(BTreeMap::from([(String::new(), String::new())]));
+        }
         Ok(fts_rows
             .into_iter()
             .map(|(memory_id, kind, title, body)| {

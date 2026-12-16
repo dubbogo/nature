@@ -162,6 +162,49 @@ async fn search_detects_fts_row_drift_and_rebuilds_the_index() {
 }
 
 #[tokio::test]
+async fn search_detects_duplicate_fts_rows_and_rebuilds_the_index() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path().join("memory");
+    std::fs::create_dir_all(&root).expect("create memory root");
+    let repository = SqliteFtsMemoryRepository::open(&root, &temp.path().join("nature.db"))
+        .await
+        .expect("open repository");
+    let manager = MemoryManager::new(Arc::new(repository), Vec::new());
+    manager
+        .write_confirmed(
+            "core-memory".to_string(),
+            write(
+                MemoryKind::Core,
+                "Core fact",
+                "Deduplicate corrupted FTS rows",
+            ),
+            1,
+        )
+        .await
+        .expect("write memory");
+
+    let database_path = temp.path().join("nature.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect(&database_path.to_string_lossy())
+        .await
+        .expect("open database");
+    sqlx::query(
+        "INSERT INTO memory_fts (memory_id, kind, title, body) \
+         SELECT memory_id, kind, title, body FROM memory_fts WHERE memory_id = 'core-memory'",
+    )
+    .execute(&pool)
+    .await
+    .expect("duplicate fts row");
+    pool.close().await;
+
+    let hits = manager
+        .search("deduplicate corrupted", 5)
+        .await
+        .expect("search after duplicate fts rows");
+    assert_eq!(hits.len(), 1);
+}
+
+#[tokio::test]
 async fn archive_and_forget_remove_memory_from_the_fts_index() {
     let temp = TempDir::new().expect("temporary directory");
     let root = temp.path().join("memory");
