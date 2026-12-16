@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 10 — Operation Review Retention and Erasure Boundary"
+title: "RFC 0125: Phase 10 — Operation Review Retention and Erasure Boundary"
 description: "RFC defines the Phase 10 trusted-host retention input, deterministic erasure plan, minimum audit retention, and failure semantics without adding storage schema, background work, or product implementation."
 ---
 
-English | [简体中文](0000-phase10-review-retention-boundary.md)
+English | [简体中文](0125-phase10-review-retention-boundary.md)
 
 - Proposal Name: `phase10_review_retention_boundary`
 - Start Date: 2026-12-16
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#125](https://github.com/dubbogo/nature/pull/125)
 
 # Summary
 

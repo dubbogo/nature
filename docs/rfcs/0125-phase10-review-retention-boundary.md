@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 10 — Operation Review 保留与清除边界"
+title: "RFC 0125: Phase 10 — Operation Review 保留与清除边界"
 description: "RFC 定义 Phase 10 的可信宿主保留策略输入、确定性清除计划、最小审计保留与失败语义；不引入存储 schema、后台任务或产品实现。"
 ---
 
-简体中文 | [English](0000-phase10-review-retention-boundary.en.md)
+简体中文 | [English](0125-phase10-review-retention-boundary.en.md)
 
 - Proposal Name: `phase10_review_retention_boundary`
 - Start Date: 2026-12-16
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#125](https://github.com/dubbogo/nature/pull/125)
 
 # Summary
 
