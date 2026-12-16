@@ -31,9 +31,9 @@ Phase 11 已完成 Runtime 契约、原子 reservation 语义与行为矩阵实�
 | --- | --- | --- | --- |
 | A-01 | `Succeeded` 仅显式记录 | PASS | `phase11_retention_outcome_matrix` |
 | A-02 | `Failed` 携带 sanitized failure reason | PASS | `phase11_retention_execution_outcome` / matrix |
-| A-03 | 取消、超时、部分失败、崩溃归 `Unknown` | PASS | `phase11_retention_outcome_matrix` |
+| A-03 | 取消、超时、部分失败、崩溃由可信宿主归类为 `Unknown` 后进入 Runtime | PASS | `phase11_retention_outcome_matrix` |
 | A-04 | 重复提交不产生第二次执行权 | PASS | reservation / matrix tests |
-| A-05 | 权威 review facts 不被覆盖 | PASS | matrix test 保持 review facts 对照不变 |
+| A-05 | 权威 review facts 不被覆盖 | PASS | matrix test 使用 review-facts 快照对照，Runtime 输出不写入该 fixture |
 | A-06 | 实施计划与报告同步 | PASS | `IMPLEMENTATION_PLAN.md` 与本文件 |
 | A-07 | 四项门禁 | PASS | 见「验证命令」 |
 | A-08 | 真实宿主边界 | NOT_RUN | 见「NOT_RUN 边界」 |
