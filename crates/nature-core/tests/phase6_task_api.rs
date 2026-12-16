@@ -155,15 +155,28 @@ async fn task_api_cancels_created_tasks_through_the_fsm() {
 
 #[tokio::test]
 async fn task_api_reports_one_winner_for_concurrent_cancellation() {
-    let (manager, temp) = repository().await;
+    let (_manager, temp) = repository().await;
     let task_id = TaskId::new("task");
-    manager
-        .create(task_id.clone(), 1)
-        .await
-        .expect("create task");
     let pool = open(&temp.path().join("nature.db"))
         .await
         .expect("open SQLite");
+    let ledger = Arc::new(SqliteTaskLedger::new(pool.clone()));
+    TaskRepository::create(
+        ledger.as_ref(),
+        CreateTaskRequest {
+            task_id: task_id.clone(),
+            status: TaskStatus::Created,
+            created_at_millis: 1,
+        },
+    )
+    .await
+    .expect("create task");
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let manager = TaskManager::new(Arc::new(SynchronizedGetRepository {
+        repository: ledger.clone(),
+        barrier: barrier.clone(),
+    }));
 
     let first = manager.cancel(&task_id, 2);
     let second = manager.cancel(&task_id, 3);
@@ -190,6 +203,55 @@ async fn task_api_reports_one_winner_for_concurrent_cancellation() {
             .expect("outbox count"),
         1
     );
+}
+
+struct SynchronizedGetRepository {
+    repository: Arc<SqliteTaskLedger>,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait::async_trait]
+impl TaskRepository for SynchronizedGetRepository {
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<
+        nature_core::contracts::ports::CommittedTaskTransition,
+        nature_core::contracts::errors::StorageError,
+    > {
+        self.repository.commit_transition(transition).await
+    }
+
+    async fn create(
+        &self,
+        task: CreateTaskRequest,
+    ) -> Result<
+        nature_core::contracts::ports::TaskRecord,
+        nature_core::contracts::errors::StorageError,
+    > {
+        self.repository.create(task).await
+    }
+
+    async fn get(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<
+        nature_core::contracts::ports::TaskRecord,
+        nature_core::contracts::errors::StorageError,
+    > {
+        let task = self.repository.get(task_id).await?;
+        self.barrier.wait().await;
+        Ok(task)
+    }
+
+    async fn list(
+        &self,
+    ) -> Result<
+        Vec<nature_core::contracts::ports::TaskRecord>,
+        nature_core::contracts::errors::StorageError,
+    > {
+        self.repository.list().await
+    }
 }
 
 #[tokio::test]
