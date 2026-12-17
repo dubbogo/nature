@@ -254,13 +254,14 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 17 — Trusted Host Audit HTTP Transport
 
-当前状态：规格与 RFC 定义中；本阶段未实现。
+当前状态：Phase 17 实现与测试已交付，收口见
+[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md)。
 
 - 目标是把 Phase 16 审计投影暴露为最小可信宿主 HTTP 边界。
 - 宿主先完成认证与授权，HTTP 层只在获得 `TrustedHostAuthorization` 后访问 Phase 16 投影。
 - 只提供 audit page 一个端点，不新增执行权、调度、重试或副作用。
-- 入口前置：合并本阶段规格与 RFC 0205 后，才能创建实现 issue。
-- 交付顺序：先 HTTP 契约与行为测试，再实现路由、DTO 与错误映射，最后收口报告。
+- 入口前置已完成：规格与 RFC 0205 已合并，HTTP 契约、路由、DTO 与错误映射已实现。
+- 交付顺序已完成：行为测试、传输实现与收口报告均已交付。
 
 ## 固定门禁（每个阶段都必须绿）
 
