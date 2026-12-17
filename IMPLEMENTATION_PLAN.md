@@ -220,6 +220,15 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 不新增依赖、执行器、调度器、外部副作用、HTTP API、CLI、SDK 或 `Unknown` 自动重试。
 - 实现前先按 storage schema、原子行为矩阵、重启恢复三个可并行调研方向拆分任务。
 
+## Phase 14 — Trusted Host API Boundary
+
+当前状态：规格与 RFC 推进中，实现未开始。
+
+- 目标是在 Phase 13 持久化之上定义可信宿主可调用的最小 API 边界。
+- 认证、授权、目标选择、不可逆删除与失败证据继续由可信宿主持有。
+- API 只提供授权后的只读 status 与显式 outcome 提交，不新增执行权、调度、重试或副作用。
+- 先落地规格与 RFC，再并行推进 API 契约、实现与收口报告。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
