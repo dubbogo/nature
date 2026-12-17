@@ -12,7 +12,7 @@ use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
     OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
-    StartupReconciliation, TaskRecord, TaskRepository, TaskTransition,
+    StartupReconciliation, TICKET_TTL_MILLIS, TaskRecord, TaskRepository, TaskTransition,
 };
 use crate::domain::task_fsm::is_allowed;
 
@@ -515,41 +515,140 @@ impl OperationRepository for SqliteOperationLedger {
                 reason: format!("task {} is not Running", request.operation.task_id),
             });
         }
-        let consumed = sqlx::query(
-            "UPDATE sandbox_tickets
-             SET consumed_at = ?
-             WHERE id = ?
-               AND consumed_at IS NULL
-               AND expires_at > ?
-               AND task_id = ?
-               AND attempt_id = ?
-               AND approval_id = ?
-               AND operation_id = ?
-               AND session_id = ?
-               AND tool_name = ?
-               AND args_hash = ?
-               AND workdir = ?
-               AND snapshot_hash = ?",
+        let operation = &request.operation;
+        let ticket_id = request.ticket_id.as_str();
+        let approval_id = request.approval_id.as_str();
+        let network = i64::from(request.allow_network);
+        // An empty binding field can never name an exact call.
+        if ticket_id.is_empty()
+            || operation.task_id.as_str().is_empty()
+            || operation.attempt_id.as_str().is_empty()
+            || approval_id.is_empty()
+            || operation.operation_id.as_str().is_empty()
+            || request.session_id.is_empty()
+            || operation.tool_name.is_empty()
+            || operation.args_hash.is_empty()
+            || request.workdir.is_empty()
+            || request.snapshot_hash.is_empty()
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "execution request for ticket {ticket_id} has an empty binding field"
+                ),
+            });
+        }
+        // The persisted approval is the source of truth for what was approved.
+        let approval = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT task_id, attempt_id, status, snapshot_hash FROM approvals WHERE id = ?",
         )
-        .bind(now)
-        .bind(&request.ticket_id)
-        .bind(now)
-        .bind(request.operation.task_id.as_str())
-        .bind(request.operation.attempt_id.as_str())
-        .bind(request.approval_id.as_str())
-        .bind(request.operation.operation_id.as_str())
+        .bind(approval_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some((approval_task, approval_attempt, approval_status, approval_snapshot)) = approval
+        else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::NotFound {
+                entity: "approval".to_string(),
+                id: approval_id.to_string(),
+            });
+        };
+        let approval_problem = if approval_status != "approved" {
+            Some(format!(
+                "approval {approval_id} is {approval_status}, not approved"
+            ))
+        } else if approval_task != operation.task_id.as_str()
+            || approval_attempt != operation.attempt_id.as_str()
+        {
+            Some(format!(
+                "approval {approval_id} does not belong to task {} attempt {}",
+                operation.task_id, operation.attempt_id
+            ))
+        } else if approval_snapshot != request.snapshot_hash {
+            Some(format!(
+                "approval {approval_id} snapshot does not match the request"
+            ))
+        } else {
+            None
+        };
+        if approval_status == "consumed" {
+            // Already spent by an earlier execution; the conditional update below stays as the
+            // in-transaction guard for races this read cannot see.
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("approval {approval_id} already consumed"),
+            });
+        }
+        if let Some(reason) = approval_problem {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed { reason });
+        }
+        let attempt_session = sqlx::query_scalar::<_, String>(
+            "SELECT session_id FROM attempts WHERE id = ? AND task_id = ?",
+        )
+        .bind(operation.attempt_id.as_str())
+        .bind(operation.task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if attempt_session.as_deref() != Some(request.session_id.as_str()) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "session does not match attempt {} of task {}",
+                    operation.attempt_id, operation.task_id
+                ),
+            });
+        }
+        // Issue and consume the ticket here. A row with this id may never pre-exist: a replay
+        // or a legacy row is rejected, never overwritten.
+        let issued = sqlx::query(
+            "INSERT INTO sandbox_tickets
+             (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name,
+              args_hash, workdir, snapshot_hash, allow_network, binding_version,
+              expires_at, consumed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        )
+        .bind(ticket_id)
+        .bind(approval_id)
+        .bind(operation.attempt_id.as_str())
+        .bind(operation.task_id.as_str())
+        .bind(operation.operation_id.as_str())
         .bind(&request.session_id)
-        .bind(request.operation.tool_name.as_str())
-        .bind(request.operation.args_hash.as_str())
+        .bind(&operation.tool_name)
+        .bind(&operation.args_hash)
         .bind(&request.workdir)
         .bind(&request.snapshot_hash)
+        .bind(network)
+        .bind(now.saturating_add(TICKET_TTL_MILLIS as i64))
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = issued {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(match map_row(error) {
+                StorageError::Conflict { .. } => StorageError::Conflict {
+                    resource: format!("sandbox ticket {ticket_id} already issued"),
+                },
+                other => other,
+            });
+        }
+        // An approval authorizes exactly one execution (spec section 10.3 step 2): advance it
+        // in the same transaction so a different ticket/operation cannot reuse it.
+        let consumed = sqlx::query(
+            "UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'",
+        )
+        .bind(approval_id)
         .execute(&mut *tx)
         .await
         .map_err(map_row)?
         .rows_affected();
         if consumed != 1 {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::TicketInvalidOrConsumed);
+            return Err(StorageError::Conflict {
+                resource: format!("approval {approval_id} already consumed"),
+            });
         }
         let inserted = sqlx::query(
             "INSERT INTO operations

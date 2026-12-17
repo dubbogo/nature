@@ -259,9 +259,6 @@ pub enum StorageError {
         /// Why the review request was not accepted.
         reason: String,
     },
-    /// The one-shot ticket is missing, expired, already consumed or not bound to this call.
-    #[error("ticket is invalid, expired or already consumed")]
-    TicketInvalidOrConsumed,
 }
 
 /// Operation Review request validation errors.
@@ -336,6 +333,12 @@ pub enum OperationRetentionError {
 /// Resource lock errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockError {
+    /// The caller cancelled the acquisition; no lock is retained.
+    #[error("lock acquisition for task {task_id} was cancelled")]
+    Cancelled {
+        /// Calling Task.
+        task_id: String,
+    },
     /// The resource is held by another Task.
     #[error("resource {key} is held by task {owner}")]
     Conflict {
@@ -377,12 +380,6 @@ pub enum ApprovalError {
         /// Approval identifier.
         approval_id: String,
     },
-    /// The one-shot ticket has already been consumed.
-    #[error("ticket for approval {approval_id} already consumed")]
-    AlreadyConsumed {
-        /// Approval identifier.
-        approval_id: String,
-    },
     /// The approved object changed (version mismatch), so the old approval no longer applies.
     #[error("approval {approval_id} is stale (expected version {expected}, found {found})")]
     StaleVersion {
@@ -409,6 +406,15 @@ pub enum ApprovalError {
         /// Approval identifier.
         approval_id: String,
     },
+    /// Persistence rejected or could not complete the request.
+    ///
+    /// Carried transparently so conflict, unavailability and corruption are never reported
+    /// as a missing approval.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Resource-lock acquisition failed on the resume path.
+    #[error(transparent)]
+    Lock(#[from] LockError),
 }
 
 /// Memory and Context errors.

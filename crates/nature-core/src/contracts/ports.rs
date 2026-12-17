@@ -420,6 +420,15 @@ pub trait ResourceLockRepository: Send + Sync {
     async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError>;
 }
 
+/// Outcome of recording a human decision on an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// The approval moved `requested -> approved|denied` in this call.
+    Applied,
+    /// The approval already carried exactly this decision; nothing changed.
+    AlreadyDecided,
+}
+
 /// Durable approval record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRecord {
@@ -459,58 +468,26 @@ pub trait ApprovalRepository: Send + Sync {
 
     /// Loads an approval by id.
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError>;
-}
 
-/// Durable one-shot ticket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxTicket {
-    /// Ticket identifier.
-    pub id: String,
-    /// Approval it authorizes.
-    pub approval_id: ApprovalId,
-    /// Attempt whose call this ticket authorizes.
-    pub attempt_id: AttemptId,
-    /// Epoch-millisecond expiry.
-    pub expires_at_millis: u64,
-}
-
-/// Binding context required before a one-shot ticket may be consumed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketBinding {
-    /// Exact ticket identifier.
-    pub ticket_id: String,
-    /// Task making the sensitive call.
-    pub task_id: TaskId,
-    /// Attempt making the sensitive call.
-    pub attempt_id: AttemptId,
-    /// Approval authorizing the call.
-    pub approval_id: ApprovalId,
-    /// Normalized tool name.
-    pub tool_name: String,
-    /// Canonical SHA-256 digest of operation arguments.
-    pub args_hash: String,
-    /// Working directory.
-    pub workdir: String,
-    /// Approved snapshot digest.
-    pub snapshot_hash: String,
-    /// Network permission approved for the call.
-    pub allow_network: bool,
-    /// Epoch-millisecond consume time supplied by the caller's injected clock.
-    pub now_millis: u64,
-}
-
-/// Phase 4 approval-ticket persistence contract.
-#[async_trait::async_trait]
-pub trait SandboxTicketRepository: Send + Sync {
-    /// Issues exactly one unconsumed ticket.
-    async fn issue(&self, ticket: SandboxTicket) -> Result<(), ApprovalError>;
-
-    /// Atomically consumes an unexpired ticket.
+    /// Records a human decision on a `requested` approval.
     ///
-    /// A second call with the same id must return `AlreadyConsumed`; no external side effect
-    /// may occur before this method succeeds.
-    async fn consume(&self, binding: &TicketBinding) -> Result<ApprovalId, ApprovalError>;
+    /// Idempotent for the same decision: `requested -> target` is applied once, and a retry
+    /// that finds the approval already carrying the target decision returns `Ok(())` so a
+    /// failed Task transition can be retried. A missing, foreign or differently decided
+    /// approval returns `StorageError::Conflict` and changes nothing.
+    async fn mark_decided(
+        &self,
+        approval_id: &ApprovalId,
+        task_id: &TaskId,
+        granted: bool,
+    ) -> Result<ApprovalDecision, StorageError>;
 }
+
+/// Lifetime of a one-shot execution ticket (spec section 10.5).
+///
+/// A ticket is issued and consumed in the same transaction, so this only bounds the recorded
+/// validity window of the consumed ticket; it never starts before the call is about to happen.
+pub const TICKET_TTL_MILLIS: u64 = 30_000;
 
 /// Durable side-effect operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,7 +543,11 @@ pub struct OperationExecutionRequest {
     pub operation: OperationRecord,
     /// External idempotency key, when the tool supports one.
     pub idempotency_key: Option<String>,
-    /// One-shot ticket authorizing this call.
+    /// Identifier of the one-shot ticket this transaction issues and consumes.
+    ///
+    /// The binding is taken from this request: Task, Attempt, Operation, Session, Tool,
+    /// `args_hash`, `workdir`, `snapshot_hash` and `allow_network`. A row with the same id may
+    /// not pre-exist; replays and legacy rows are rejected, never overwritten.
     pub ticket_id: String,
     /// Approval the ticket belongs to.
     pub approval_id: ApprovalId,
@@ -576,6 +557,8 @@ pub struct OperationExecutionRequest {
     pub workdir: String,
     /// Snapshot digest the ticket must be bound to.
     pub snapshot_hash: String,
+    /// Network permission the ticket must be bound to.
+    pub allow_network: bool,
     /// Task event emitted when the operation enters `Executing`.
     pub event_kind: String,
     /// Canonical JSON payload of the event.
@@ -1147,9 +1130,14 @@ pub trait OperationRepository: Send + Sync {
         idempotency_key: &str,
     ) -> Result<Option<OperationRecord>, StorageError>;
 
-    /// Runs the fused pre-call transaction: validates the Task is `Running`, consumes the bound
-    /// ticket, creates the `Pending` operation and claims it to `Executing`, and writes the
-    /// event/outbox records. Nothing may call the tool before this commits.
+    /// Runs the fused pre-call transaction (spec section 10.3 step 13, section 10.5).
+    ///
+    /// In one `BEGIN IMMEDIATE`: validates the Task is `Running`, validates the approval is
+    /// `approved` for this Task/Attempt and snapshot, issues the one-shot ticket with its complete
+    /// binding and consumes it, advances the approval to `consumed` so it authorizes exactly one
+    /// execution, creates the `Pending` operation and claims it to `Executing`, and
+    /// writes the event/outbox records. This is the only place a ticket is created or consumed.
+    /// Nothing may call the tool before this commits.
     async fn begin_execution(&self, request: OperationExecutionRequest)
     -> Result<(), StorageError>;
 

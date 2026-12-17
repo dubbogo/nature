@@ -72,7 +72,13 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
             .map(|_| ())
     }
 
-    /// Acquires locks after a bounded, cancellable wait. No partial locks survive cancellation.
+    /// Acquires locks after a bounded, cancellable wait.
+    ///
+    /// Each attempt is all-or-nothing, so a cancelled or timed-out wait never holds partial
+    /// locks and never releases anything: leases the Task already held are left untouched.
+    /// The wait budget is measured on the real clock; `now_millis` only feeds the lease TTL.
+    /// Cancellation is reported as [`LockError::Cancelled`] and an elapsed budget as
+    /// [`LockError::Timeout`].
     pub async fn acquire_with_wait(
         &self,
         task_id: TaskId,
@@ -82,31 +88,54 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
         cancellation: CancellationToken,
     ) -> Result<(), LockError> {
         if cancellation.is_cancelled() {
-            self.repository.release_all(&task_id).await?;
-            return Err(LockError::Conflict {
-                key: "cancelled".to_string(),
-                owner: task_id.to_string(),
+            return Err(LockError::Cancelled {
+                task_id: task_id.to_string(),
             });
         }
-        let deadline = now_millis + wait_timeout_millis;
+        let started = tokio::time::Instant::now();
+        let budget = std::time::Duration::from_millis(wait_timeout_millis);
+        let deadline = started + budget;
         loop {
+            // A retry that would start after the budget must not be attempted.
+            if wait_timeout_millis != 0 && tokio::time::Instant::now() >= deadline {
+                return Err(LockError::Timeout {
+                    count: keys.len(),
+                    millis: wait_timeout_millis,
+                });
+            }
             match self
                 .acquire(task_id.clone(), keys.clone(), now_millis)
                 .await
             {
                 Ok(()) => return Ok(()),
-                Err(LockError::Conflict { .. }) if now_millis < deadline => {
+                Err(conflict @ LockError::Conflict { .. }) => {
+                    if cancellation.is_cancelled() {
+                        return Err(LockError::Cancelled {
+                            task_id: task_id.to_string(),
+                        });
+                    }
+                    // A zero budget never waits, so the holder is the answer, not a timeout.
+                    if wait_timeout_millis == 0 {
+                        return Err(conflict);
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(LockError::Timeout {
+                            count: keys.len(),
+                            millis: wait_timeout_millis,
+                        });
+                    }
+                    let remaining = deadline - now;
                     tokio::select! {
                         _ = cancellation.cancelled() => {
-                            self.repository.release_all(&task_id).await?;
-                            return Err(LockError::Conflict {
-                                key: "cancelled".to_string(),
-                                owner: task_id.to_string(),
+                            return Err(LockError::Cancelled {
+                                task_id: task_id.to_string(),
                             });
                         }
                         _ = tokio::time::sleep(std::time::Duration::from_millis(
                             self.policy.renewal_interval_millis.clamp(1, 1_000),
-                        )) => {}
+                        )
+                        .min(remaining)) => {}
                     }
                 }
                 Err(error) => return Err(error),
@@ -117,6 +146,30 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
     /// Releases every lock owned by the Task.
     pub async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError> {
         self.repository.release_all(task_id).await
+    }
+
+    /// Returns the resource keys the Task currently holds and that have not expired at
+    /// `now_millis`, in stable key order.
+    ///
+    /// Read-only: nothing is acquired or released. The Port leaves expiry to the caller, so
+    /// this is where `expires_at_millis` is compared; an expired lease is not "held".
+    pub async fn held_keys(
+        &self,
+        task_id: &TaskId,
+        now_millis: u64,
+    ) -> Result<Vec<String>, crate::contracts::errors::StorageError> {
+        let mut keys: Vec<String> = self
+            .repository
+            .active_leases()
+            .await?
+            .into_iter()
+            .filter(|lease| {
+                lease.owner_task_id == task_id.as_str() && lease.expires_at_millis > now_millis
+            })
+            .map(|lease| lease.key)
+            .collect();
+        keys.sort();
+        Ok(keys)
     }
 }
 
@@ -172,6 +225,75 @@ mod tests {
         }
     }
 
+    /// Every acquisition conflicts, but only after outlasting the caller's wait budget.
+    #[derive(Default)]
+    struct SlowConflictLocks {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ResourceLockRepository for SlowConflictLocks {
+        async fn acquire_all(
+            &self,
+            _request: ResourceLeaseRequest,
+        ) -> Result<Vec<ResourceLease>, LockError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            Err(LockError::Conflict {
+                key: "resource".to_string(),
+                owner: "other".to_string(),
+            })
+        }
+
+        async fn renew_all(
+            &self,
+            _task_id: &TaskId,
+            _expires_at_millis: u64,
+        ) -> Result<Vec<ResourceLease>, LockError> {
+            Ok(Vec::new())
+        }
+
+        async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
+            Ok(0)
+        }
+
+        async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_never_retries_once_the_budget_has_elapsed() {
+        let locks = SlowConflictLocks::default();
+        let manager = ResourceLockManager::new(locks, ResourceLockPolicy::default());
+        // The 30 ms attempt outlasts the 10 ms budget, so the retry must not start.
+        let result = manager
+            .acquire_with_wait(
+                TaskId::new("task"),
+                vec!["locked".to_string()],
+                0,
+                10,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(LockError::Timeout {
+                count: 1,
+                millis: 10
+            })
+        ));
+        assert_eq!(
+            manager
+                .repository
+                .attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a retry that would start after the deadline must not be attempted"
+        );
+    }
+
     #[tokio::test]
     async fn wait_returns_when_cancelled_without_retaining_partial_locks() {
         let manager =
@@ -187,7 +309,53 @@ mod tests {
                 cancellation,
             )
             .await;
-        assert!(matches!(result, Err(LockError::Conflict { .. })));
+        assert!(matches!(result, Err(LockError::Cancelled { .. })));
+    }
+
+    #[tokio::test]
+    async fn wait_times_out_on_the_real_clock_while_the_resource_stays_held() {
+        let manager = ResourceLockManager::new(
+            MemoryLocks::default(),
+            ResourceLockPolicy {
+                ttl_millis: 120_000,
+                renewal_interval_millis: 10,
+            },
+        );
+        manager
+            .acquire(TaskId::new("holder"), vec!["locked".to_string()], 0)
+            .await
+            .expect("holder acquires");
+        let started = std::time::Instant::now();
+        let result = manager
+            .acquire_with_wait(
+                TaskId::new("task"),
+                vec!["locked".to_string()],
+                0,
+                50,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(LockError::Timeout {
+                    count: 1,
+                    millis: 50
+                })
+            ),
+            "a held resource must time out, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the wait budget must be honoured on the real clock"
+        );
+        assert!(
+            manager
+                .acquire(TaskId::new("holder"), vec!["locked".to_string()], 0)
+                .await
+                .is_ok(),
+            "the holder keeps its lock"
+        );
     }
 
     #[tokio::test]

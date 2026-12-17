@@ -9,7 +9,7 @@ use sqlx::SqlitePool;
 use crate::adapters::storage::sqlite::{begin_immediate, busy_as_conflict};
 use crate::contracts::errors::{ApprovalError, StorageError};
 use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
-use crate::contracts::ports::{ApprovalRecord, ApprovalRepository};
+use crate::contracts::ports::{ApprovalDecision, ApprovalRecord, ApprovalRepository};
 
 /// Creates and loads durable approval records.
 #[derive(Debug)]
@@ -31,7 +31,7 @@ fn storage_to_approval(error: StorageError, approval_id: &ApprovalId) -> Approva
             from: "created",
             to: "created",
         },
-        other => panic!("unexpected storage failure: {other}"),
+        other => ApprovalError::Storage(other),
     }
 }
 
@@ -65,21 +65,45 @@ impl ApprovalRepository for SqliteApprovalRepository {
         timestamp_millis: u64,
     ) -> Result<(), StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
-            .bind(TaskStatus::WaitingApproval.as_str())
-            .bind(timestamp_millis as i64)
-            .bind(approval.task_id.as_str())
-            .bind(TaskStatus::Running.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(busy_as_conflict)?;
+        let task_id = approval.task_id.as_str();
+        let exists =
+            sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?)")
+                .bind(task_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?;
+        if exists == 0 {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(StorageError::NotFound {
+                entity: "task".to_string(),
+                id: task_id.to_string(),
+            });
+        }
+        let moved =
+            sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
+                .bind(TaskStatus::WaitingApproval.as_str())
+                .bind(timestamp_millis as i64)
+                .bind(task_id)
+                .bind(TaskStatus::Running.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?
+                .rows_affected();
+        // Exactly one Task row must move; otherwise nothing below (approval, revocation, lock
+        // release, event, outbox) may be written and the whole transaction rolls back.
+        if moved != 1 {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(StorageError::Conflict {
+                resource: format!("task {task_id} transition from running"),
+            });
+        }
         sqlx::query(
             "INSERT INTO approvals
              (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(approval.approval_id.as_str())
-        .bind(approval.task_id.as_str())
+        .bind(task_id)
         .bind(approval.attempt_id.as_str())
         .bind(&approval.status)
         .bind(&approval.worktree_head)
@@ -97,14 +121,14 @@ impl ApprovalRepository for SqliteApprovalRepository {
                 .map_err(busy_as_conflict)?;
         }
         sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
-            .bind(approval.task_id.as_str())
+            .bind(task_id)
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;
         let event_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
         )
-        .bind(approval.task_id.as_str())
+        .bind(task_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;
@@ -136,6 +160,47 @@ impl ApprovalRepository for SqliteApprovalRepository {
         .map_err(busy_as_conflict)?;
         tx.commit().await.map_err(busy_as_conflict)?;
         Ok(())
+    }
+
+    async fn mark_decided(
+        &self,
+        approval_id: &ApprovalId,
+        task_id: &TaskId,
+        granted: bool,
+    ) -> Result<ApprovalDecision, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let decision = if granted { "approved" } else { "denied" };
+        let updated = sqlx::query(
+            "UPDATE approvals SET status = ? WHERE id = ? AND task_id = ? AND status = 'requested'",
+        )
+        .bind(decision)
+        .bind(approval_id.as_str())
+        .bind(task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if updated != 1 {
+            // Retry of the same decision is a no-op; anything else is a real conflict.
+            let stored = sqlx::query_scalar::<_, String>(
+                "SELECT status FROM approvals WHERE id = ? AND task_id = ?",
+            )
+            .bind(approval_id.as_str())
+            .bind(task_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            if stored.as_deref() != Some(decision) {
+                tx.rollback().await.map_err(busy_as_conflict)?;
+                return Err(StorageError::Conflict {
+                    resource: format!("approval {} decision", approval_id.as_str()),
+                });
+            }
+            tx.commit().await.map_err(busy_as_conflict)?;
+            return Ok(ApprovalDecision::AlreadyDecided);
+        }
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(ApprovalDecision::Applied)
     }
 
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {

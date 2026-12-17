@@ -5,15 +5,15 @@
 
 use async_trait::async_trait;
 use nature_core::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
+use nature_core::adapters::storage::sqlite::ledger::SqliteOperationLedger;
 use nature_core::adapters::storage::sqlite::open;
 use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
-use nature_core::adapters::storage::sqlite::sandbox_tickets::SqliteSandboxTicketRepository;
-use nature_core::contracts::errors::{ApprovalError, LockError};
-use nature_core::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
+use nature_core::contracts::errors::{LockError, StorageError};
+use nature_core::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId, TaskStatus};
 use nature_core::contracts::ports::{
-    ApprovalRecord, ApprovalRepository, CreateTaskRequest, ResourceLeaseRequest,
-    ResourceLockRepository, SandboxTicket, SandboxTicketRepository, TaskRecord, TaskRepository,
-    TaskTransition, TicketBinding, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
+    ApprovalRecord, ApprovalRepository, CreateTaskRequest, OperationExecutionRequest,
+    OperationRecord, OperationRepository, ResourceLeaseRequest, ResourceLockRepository, TaskRecord,
+    TaskRepository, TaskTransition, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
     WorktreeValidation,
 };
 use nature_core::runtime::approval_gate::{ApprovalGate, ApprovalOutcome, SnapshotValidator};
@@ -203,18 +203,32 @@ impl WorktreeStatePort for StaticWorktree {
     }
 }
 
-fn binding(ticket_id: &str) -> TicketBinding {
-    TicketBinding {
+fn execution_request(ticket_id: &str, now_millis: u64) -> OperationExecutionRequest {
+    OperationExecutionRequest {
+        operation: OperationRecord {
+            operation_id: OperationId::new("operation"),
+            task_id: TaskId::new("task"),
+            attempt_id: AttemptId::new("attempt"),
+            tool_name: "write_file".to_string(),
+            args_hash: "args-hash".to_string(),
+            status: "Pending".to_string(),
+            result_json: None,
+            created_at_millis: now_millis,
+            claimed_at_millis: None,
+            completed_at_millis: None,
+        },
+        idempotency_key: None,
         ticket_id: ticket_id.to_string(),
-        task_id: TaskId::new("task"),
-        attempt_id: AttemptId::new("attempt"),
         approval_id: ApprovalId::new("approval"),
-        tool_name: "write_file".to_string(),
-        args_hash: "args-hash".to_string(),
+        session_id: "session".to_string(),
         workdir: ".".to_string(),
         snapshot_hash: "snapshot-hash".to_string(),
         allow_network: false,
-        now_millis: 10_000,
+        event_kind: "OperationExecuting".to_string(),
+        event_payload: "{}".to_string(),
+        outbox_event_id: None,
+        outbox_topic: None,
+        timestamp_millis: now_millis,
     }
 }
 
@@ -243,7 +257,13 @@ async fn a09_approved_tasks_return_to_the_scheduler_queue() {
         )),
     );
     let outcome = gate
-        .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 2)
+        .decide(
+            &TaskId::new("task"),
+            &ApprovalId::new("approval"),
+            true,
+            2,
+            CancellationToken::new(),
+        )
         .await
         .expect("approve");
     assert_eq!(outcome, ApprovalOutcome::Granted);
@@ -394,7 +414,7 @@ async fn a08_duplicate_approval_rolls_back_the_whole_ask_human_transaction() {
 }
 
 #[tokio::test]
-async fn a11_cancelled_wait_releases_nothing_and_returns_a_conflict_marker() {
+async fn a11_cancelled_wait_releases_nothing_and_returns_a_cancellation_marker() {
     let (pool, _temp) = pool().await;
     let locks = SqliteResourceLockRepository::new(pool);
     let manager = ResourceLockManager::new(locks, ResourceLockPolicy::default());
@@ -409,7 +429,7 @@ async fn a11_cancelled_wait_releases_nothing_and_returns_a_conflict_marker() {
             cancellation,
         )
         .await;
-    assert!(matches!(result, Err(LockError::Conflict { .. })));
+    assert!(matches!(result, Err(LockError::Cancelled { .. })));
 }
 
 #[tokio::test]
@@ -445,16 +465,9 @@ async fn a12_head_and_snapshot_drift_require_human_check() {
 }
 
 #[tokio::test]
-async fn a14_rejects_mismatched_expired_and_replayed_tickets() {
+async fn a14_issues_consumes_and_rejects_replayed_tickets_through_the_fused_transaction() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", TaskStatus::Running).await;
-    sqlx::query(
-        "INSERT OR IGNORE INTO attempts (id, task_id, session_id, reason, started_at) \
-         VALUES ('attempt', 'task', 'session', 'initial', 1)",
-    )
-    .execute(&pool)
-    .await
-    .expect("seed attempt");
     sqlx::query(
         "INSERT INTO approvals
          (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
@@ -463,44 +476,27 @@ async fn a14_rejects_mismatched_expired_and_replayed_tickets() {
     .execute(&pool)
     .await
     .expect("seed approval");
-    let tickets = SqliteSandboxTicketRepository::new(pool.clone());
-    tickets
-        .issue(SandboxTicket {
-            id: "expired".to_string(),
-            approval_id: ApprovalId::new("approval"),
-            attempt_id: AttemptId::new("attempt"),
-            expires_at_millis: 30_000,
-        })
+    let operations = SqliteOperationLedger::new(pool.clone());
+    operations
+        .begin_execution(execution_request("valid", 10_000))
         .await
-        .expect("issue expired ticket");
-    let mut expired = binding("expired");
-    expired.now_millis = 30_000;
-    assert!(matches!(
-        tickets.consume(&expired).await,
-        Err(ApprovalError::Expired { .. })
-    ));
-    tickets
-        .issue(SandboxTicket {
-            id: "valid".to_string(),
-            approval_id: ApprovalId::new("approval"),
-            attempt_id: AttemptId::new("attempt"),
-            expires_at_millis: 60_000,
-        })
-        .await
-        .expect("issue valid ticket");
-    let mut wrong = binding("valid");
-    wrong.task_id = TaskId::new("other");
-    assert!(matches!(
-        tickets.consume(&wrong).await,
-        Err(ApprovalError::HashMismatch { .. })
-    ));
+        .expect("consume through the fused transaction");
+    let issued = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sandbox_tickets WHERE id = 'valid' AND consumed_at = 10000 \
+         AND binding_version = 1 AND tool_name = 'write_file'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("issued ticket");
     assert_eq!(
-        tickets.consume(&binding("valid")).await.expect("consume"),
-        ApprovalId::new("approval")
+        issued, 1,
+        "the ticket is issued and consumed in the same transaction"
     );
     assert!(matches!(
-        tickets.consume(&binding("valid")).await,
-        Err(ApprovalError::AlreadyConsumed { .. })
+        operations
+            .begin_execution(execution_request("valid", 10_001))
+            .await,
+        Err(StorageError::Conflict { .. })
     ));
 }
 

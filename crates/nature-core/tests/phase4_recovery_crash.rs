@@ -44,12 +44,8 @@ async fn seed_task(pool: &sqlx::SqlitePool, id: &str, status: &str) {
         .expect("seed task");
 }
 
-async fn seed_ticket(
-    pool: &sqlx::SqlitePool,
-    task: &str,
-    operation: &str,
-    expires_at: i64,
-) -> String {
+/// Seeds the granted approval a fused transaction validates; it issues no ticket row.
+async fn seed_granted_approval(pool: &sqlx::SqlitePool, task: &str) {
     sqlx::query(
         "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
          VALUES ('attempt', ?, 'session', 'initial', 1)",
@@ -63,18 +59,6 @@ async fn seed_ticket(
         .execute(pool)
         .await
         .expect("seed approval");
-    sqlx::query(
-        "INSERT INTO sandbox_tickets
-         (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name, args_hash, workdir, snapshot_hash, expires_at)
-         VALUES ('ticket', 'approval', 'attempt', ?, ?, 'session', 'tool', 'args', 'workdir', 'snapshot', ?)",
-    )
-    .bind(task)
-    .bind(operation)
-    .bind(expires_at)
-    .execute(pool)
-    .await
-    .expect("seed ticket");
-    "ticket".to_string()
 }
 
 fn operation(task: &str) -> OperationRecord {
@@ -96,7 +80,7 @@ fn operation(task: &str) -> OperationRecord {
 async fn attempt_bindings_are_persisted_and_enforced_for_operations() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", "running").await;
-    seed_ticket(&pool, "task", "operation", 10).await;
+    seed_granted_approval(&pool, "task").await;
     let operations = SqliteOperationLedger::new(pool.clone());
     operations
         .begin_execution(execution_request("task", "ticket"))
@@ -118,8 +102,11 @@ async fn attempt_bindings_are_persisted_and_enforced_for_operations() {
     let rejected = operations
         .begin_execution(mismatched)
         .await
-        .expect_err("ticket and operation attempts must match");
-    assert!(matches!(rejected, StorageError::TicketInvalidOrConsumed));
+        .expect_err("the approval was already consumed by the first execution");
+    assert!(matches!(
+        rejected,
+        StorageError::Conflict { ref resource } if resource.contains("already consumed")
+    ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations WHERE id = 'other'")
             .fetch_one(&pool)
@@ -138,6 +125,7 @@ fn execution_request(task: &str, ticket_id: &str) -> OperationExecutionRequest {
         session_id: "session".to_string(),
         workdir: "workdir".to_string(),
         snapshot_hash: "snapshot".to_string(),
+        allow_network: false,
         event_kind: "OperationExecuting".to_string(),
         event_payload: "{}".to_string(),
         outbox_event_id: Some("operation-outbox".to_string()),
@@ -292,7 +280,7 @@ async fn a05_duplicate_idempotency_and_outbox_delivery_are_safe() {
 async fn a07_executing_operations_reconcile_to_unknown_and_suspend_the_task() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", "running").await;
-    seed_ticket(&pool, "task", "operation", 10).await;
+    seed_granted_approval(&pool, "task").await;
     let operations = SqliteOperationLedger::new(pool.clone());
     operations
         .begin_execution(execution_request("task", "ticket"))
@@ -465,7 +453,7 @@ async fn complete_execution_records_unknown_without_replaying() {
     let (pool, _temp) = pool().await;
     let operations = SqliteOperationLedger::new(pool.clone());
     seed_task(&pool, "task", "running").await;
-    seed_ticket(&pool, "task", "operation", 10).await;
+    seed_granted_approval(&pool, "task").await;
     operations
         .begin_execution(execution_request("task", "ticket"))
         .await
