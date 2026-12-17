@@ -197,9 +197,12 @@ async fn a02_failed_delivery_stays_pending_and_retries_with_bounded_backoff() {
         "retry delay must grow: {gaps:?}"
     );
     assert!(
-        gaps[2] >= Duration::from_millis(70) && gaps[2] <= Duration::from_millis(300),
-        "retry delay must be capped at max_backoff: {gaps:?}"
+        gaps[2] >= Duration::from_millis(70) && gaps[2] <= Duration::from_secs(2),
+        "third retry must wait at least the capped delay and never stall: {gaps:?}"
     );
+    // The cap itself is proven deterministically by
+    // `timing_rejects_zero_and_unbounded_values_and_backoff_is_capped`;
+    // a wall-clock upper bound only rules out a stall and must leave room for scheduler latency.
 }
 
 /// A-02: a permanently failing sink never turns into a busy loop; attempts stay bounded by the
