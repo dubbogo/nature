@@ -232,7 +232,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 15 — Trusted Host HTTP Transport
 
-当前状态：规格与 RFC 已交付，HTTP 契约与实现推进中。
+当前状态：Phase 15 实现与测试已交付，收口见
+[docs/PHASE15_REPORT.md](docs/PHASE15_REPORT.md)。
 
 - 目标是把 Phase 14 可信宿主 API 暴露为最小 Axum HTTP 边界。
 - 宿主先完成认证与授权，HTTP 层只在获得 `TrustedHostAuthorization` 后访问 API。
