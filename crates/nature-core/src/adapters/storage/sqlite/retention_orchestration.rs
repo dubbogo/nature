@@ -3,6 +3,9 @@
 
 //! SQLite adapters for Phase 13 durable retention orchestration repositories.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
@@ -25,12 +28,62 @@ use super::{begin_immediate, busy_as_conflict};
 #[derive(Debug, Clone)]
 pub struct SqliteRetentionOrchestrationRepository {
     pool: SqlitePool,
+    audit_cursor_index: Arc<Mutex<Option<HashMap<String, String>>>>,
+}
+
+/// Resolves a previously issued audit cursor using a lazily built ordering index.
+///
+/// The first cursor request reads the indexed ordering key once to build an in-memory
+/// token-to-key map; later requests are constant-time. New reservations invalidate the
+/// current map, making the next cursor request rebuild it. This bounded lookup avoids
+/// scanning the attempt table for every page.
+async fn resolve_retention_audit_cursor(
+    pool: &SqlitePool,
+    cache: &Mutex<Option<HashMap<String, String>>>,
+    token: &str,
+) -> Result<Option<String>, StorageError> {
+    let cached = cache
+        .lock()
+        .expect("retention audit cursor index lock")
+        .as_ref()
+        .and_then(|index| index.get(token).cloned());
+    if let Some(attempt_id) = cached {
+        return Ok(Some(attempt_id));
+    }
+
+    let ordering_keys = sqlx::query_scalar::<_, String>(
+        "SELECT attempt_id FROM retention_orchestration_attempts
+         ORDER BY attempt_id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(busy_as_conflict)?;
+    let index = ordering_keys
+        .into_iter()
+        .map(|attempt_id| {
+            (
+                retention_audit_cursor_token(&attempt_id),
+                attempt_id.clone(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let attempt_id = index.get(token).cloned();
+    *cache.lock().expect("retention audit cursor index lock") = Some(index);
+    match attempt_id {
+        Some(attempt_id) => Ok(Some(attempt_id)),
+        None => Err(StorageError::PreconditionFailed {
+            reason: "retention audit cursor token does not match an ordering key".to_owned(),
+        }),
+    }
 }
 
 impl SqliteRetentionOrchestrationRepository {
     /// Builds the adapter over an already-migrated pool.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            audit_cursor_index: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
@@ -63,6 +116,10 @@ impl RetentionOrchestrationRepository for SqliteRetentionOrchestrationRepository
             .await
             .map_err(busy_as_conflict)?;
             transaction.commit().await.map_err(busy_as_conflict)?;
+            *self
+                .audit_cursor_index
+                .lock()
+                .expect("retention audit cursor index lock") = None;
             return Ok(RetentionOrchestrationReservationDecision::Granted);
         };
 
@@ -201,33 +258,12 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
             None => Ok(None),
             Some(cursor) => {
                 validate_retention_audit_cursor_token(&cursor.token)?;
-                let candidate_count = i64::try_from(query.page_size + 1).map_err(|_| {
-                    StorageError::PreconditionFailed {
-                        reason: "retention audit page size exceeds SQLite integer range".to_owned(),
-                    }
-                })?;
-                let candidates = sqlx::query_scalar::<_, String>(
-                    r#"
-                    SELECT attempt_id FROM retention_orchestration_attempts
-                    ORDER BY attempt_id ASC
-                    LIMIT ? OFFSET ?
-                    "#,
+                Ok(resolve_retention_audit_cursor(
+                    &self.pool,
+                    &self.audit_cursor_index,
+                    &cursor.token,
                 )
-                .bind(candidate_count)
-                .bind(0)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(busy_as_conflict)?;
-                candidates
-                    .into_iter()
-                    .find(|attempt_id| retention_audit_cursor_token(attempt_id) == cursor.token)
-                    .map(|attempt_id| Ok(Some(attempt_id)))
-                    .unwrap_or_else(|| {
-                        Err(StorageError::PreconditionFailed {
-                            reason: "retention audit cursor token does not match an ordering key"
-                                .to_owned(),
-                        })
-                    })
+                .await?)
             }
         }?;
 

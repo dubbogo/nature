@@ -145,9 +145,13 @@ pub fn router_with_audit(
 
 async fn audit_page(
     axum::extract::State(state): axum::extract::State<TransportState>,
-    axum::extract::Query(query): axum::extract::Query<RetentionAuditPageQueryDto>,
+    query: Result<
+        axum::extract::Query<RetentionAuditPageQueryDto>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Result<axum::Json<serde_json::Value>, RetentionHttpError> {
     let authorization = require_authorized(state.0)?;
+    let axum::extract::Query(query) = query.map_err(|_| RetentionHttpError::invalid_request())?;
     let page = state
         .2
         .page(
@@ -337,21 +341,20 @@ impl RetentionHttpError {
     }
 
     fn from_audit(error: RetentionAuditProjectionError) -> Self {
-        let is_invalid_request = matches!(
-            error,
-            RetentionAuditProjectionError::Repository(StorageError::PreconditionFailed { .. })
-        );
-        Self {
-            status: if is_invalid_request {
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY
-            } else {
-                axum::http::StatusCode::SERVICE_UNAVAILABLE
+        match error {
+            RetentionAuditProjectionError::Repository(StorageError::PreconditionFailed {
+                ..
+            }) => Self::invalid_request(),
+            RetentionAuditProjectionError::Repository(StorageError::Corrupt { .. }) => Self {
+                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                body: RetentionOrchestrationErrorResponseDto {
+                    error: "service_unavailable",
+                },
             },
-            body: RetentionOrchestrationErrorResponseDto {
-                error: if is_invalid_request {
-                    "invalid_request"
-                } else {
-                    "service_unavailable"
+            RetentionAuditProjectionError::Repository(_) => Self {
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                body: RetentionOrchestrationErrorResponseDto {
+                    error: "service_unavailable",
                 },
             },
         }

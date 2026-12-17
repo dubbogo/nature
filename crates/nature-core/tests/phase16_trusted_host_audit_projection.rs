@@ -367,6 +367,70 @@ async fn pagination_is_stable_and_cursors_are_opaque() {
 }
 
 #[tokio::test]
+async fn cursors_resolve_across_many_page_windows() {
+    let temp = TempDir::new().expect("temporary directory");
+    let repository = sqlite_repository(&temp.path().join("nature.db")).await;
+    for attempt_id in ["a1", "a2", "a3", "a4", "a5", "a6"] {
+        repository
+            .reserve(request(attempt_id))
+            .await
+            .expect("reserve");
+    }
+
+    let mut cursor = None;
+    for expected in [["a1", "a2"], ["a3", "a4"], ["a5", "a6"]] {
+        let page = repository
+            .audit_page(RetentionAuditPageQuery {
+                cursor,
+                page_size: 2,
+            })
+            .await
+            .expect("audit page");
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|record| record.attempt_id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        cursor = page.next_page;
+    }
+    assert!(cursor.is_none());
+}
+
+#[tokio::test]
+async fn single_page_cursors_cross_the_second_page_boundary() {
+    let temp = TempDir::new().expect("temporary directory");
+    let repository = sqlite_repository(&temp.path().join("nature.db")).await;
+    for attempt_id in ["a1", "a2", "a3", "a4", "a5"] {
+        repository
+            .reserve(request(attempt_id))
+            .await
+            .expect("reserve");
+    }
+
+    let mut cursor = None;
+    for expected in ["a1", "a2", "a3", "a4", "a5"] {
+        let page = repository
+            .audit_page(RetentionAuditPageQuery {
+                cursor,
+                page_size: 1,
+            })
+            .await
+            .expect("audit page");
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|record| record.attempt_id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+        cursor = page.next_page;
+    }
+    assert!(cursor.is_none());
+}
+
+#[tokio::test]
 async fn negative_completion_time_fails_closed() {
     let temp = TempDir::new().expect("temporary directory");
     let path = temp.path().join("nature.db");
