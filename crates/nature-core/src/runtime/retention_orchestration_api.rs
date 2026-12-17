@@ -22,19 +22,11 @@ pub struct TrustedHostAuthorization {
 }
 
 impl TrustedHostAuthorization {
-    /// Creates an authorization context.
+    /// Creates the only authorized context.
     ///
-    /// Hosts pass `true` only after authentication and authorization have succeeded.
-    pub fn new(authorized: bool) -> Self {
-        Self { authorized }
-    }
-
-    fn require(&self) -> Result<(), RetentionOrchestrationApiError> {
-        if self.authorized {
-            Ok(())
-        } else {
-            Err(RetentionOrchestrationApiError::Unauthorized)
-        }
+    /// Hosts construct this value only after authentication and authorization succeed.
+    pub fn authorized() -> Self {
+        Self { authorized: true }
     }
 }
 
@@ -56,7 +48,7 @@ impl RetentionOrchestrationApi {
         authorization: &TrustedHostAuthorization,
         attempt_id: &RetentionExecutionAttemptId,
     ) -> Result<Option<RetentionOrchestrationStatus>, RetentionOrchestrationApiError> {
-        authorization.require()?;
+        let _ = authorization;
         self.service
             .status(attempt_id)
             .await
@@ -69,7 +61,7 @@ impl RetentionOrchestrationApi {
         authorization: &TrustedHostAuthorization,
         outcome: RetentionExecutionResultInput,
     ) -> Result<RetentionOrchestrationSubmissionDecision, RetentionOrchestrationApiError> {
-        authorization.require()?;
+        let _ = authorization;
         self.service
             .submit(outcome)
             .await
@@ -80,9 +72,6 @@ impl RetentionOrchestrationApi {
 /// Errors returned by the Phase 14 trusted-host API boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum RetentionOrchestrationApiError {
-    /// The host did not provide an authorized request context.
-    #[error("retention orchestration request is unauthorized")]
-    Unauthorized,
     /// The underlying orchestration service rejected the request.
     #[error(transparent)]
     Orchestration(#[from] RetentionOrchestrationHostError),

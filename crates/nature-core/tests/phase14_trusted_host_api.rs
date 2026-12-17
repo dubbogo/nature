@@ -14,7 +14,7 @@ use nature_core::contracts::ports::{
     RetentionOrchestrationStatus, RetentionOrchestrationSubmissionDecision,
 };
 use nature_core::runtime::retention_orchestration_api::{
-    RetentionOrchestrationApi, RetentionOrchestrationApiError, TrustedHostAuthorization,
+    RetentionOrchestrationApi, TrustedHostAuthorization,
 };
 use nature_core::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
 
@@ -92,50 +92,6 @@ fn api(
 }
 
 #[tokio::test]
-async fn unauthorized_status_never_reaches_the_repository() {
-    let (api, repository) = api(RecordingOutcomeRepository::default());
-
-    let error = api
-        .status(&TrustedHostAuthorization::new(false), &attempt_id())
-        .await
-        .expect_err("unauthorized status");
-
-    assert!(matches!(
-        error,
-        RetentionOrchestrationApiError::Unauthorized
-    ));
-    assert!(
-        repository
-            .status_calls
-            .lock()
-            .expect("status lock")
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn unauthorized_submit_never_reaches_the_repository() {
-    let (api, repository) = api(RecordingOutcomeRepository::default());
-
-    let error = api
-        .submit(&TrustedHostAuthorization::new(false), result_input())
-        .await
-        .expect_err("unauthorized submit");
-
-    assert!(matches!(
-        error,
-        RetentionOrchestrationApiError::Unauthorized
-    ));
-    assert!(
-        repository
-            .submissions
-            .lock()
-            .expect("submit lock")
-            .is_empty()
-    );
-}
-
-#[tokio::test]
 async fn authorized_status_is_read_only() {
     let (api, repository) = api(RecordingOutcomeRepository {
         submissions: Mutex::new(Vec::new()),
@@ -148,7 +104,7 @@ async fn authorized_status_is_read_only() {
     });
 
     let status = api
-        .status(&TrustedHostAuthorization::new(true), &attempt_id())
+        .status(&TrustedHostAuthorization::authorized(), &attempt_id())
         .await
         .expect("authorized status");
 
@@ -171,7 +127,7 @@ async fn authorized_submit_preserves_first_outcome_semantics() {
     let (api, repository) = api(RecordingOutcomeRepository::default());
 
     let decision = api
-        .submit(&TrustedHostAuthorization::new(true), result_input())
+        .submit(&TrustedHostAuthorization::authorized(), result_input())
         .await
         .expect("authorized submit");
 
