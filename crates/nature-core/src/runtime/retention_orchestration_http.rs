@@ -6,9 +6,12 @@
 use std::sync::Arc;
 
 use super::retention_orchestration_api::{RetentionOrchestrationApi, TrustedHostAuthorization};
+use super::retention_orchestration_audit::{
+    RetentionAuditProjection, RetentionAuditProjectionError,
+};
 use crate::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
 use crate::contracts::ports::{
-    RetentionExecutionResultInput, RetentionOrchestrationState,
+    RetentionAuditCursor, RetentionExecutionResultInput, RetentionOrchestrationState,
     RetentionOrchestrationSubmissionDecision,
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +64,15 @@ pub enum TrustedHostAuthorizationExtractor {
     Unauthorized,
 }
 
+/// Query parameters for one trusted-host audit page.
+#[derive(Debug, Deserialize)]
+pub struct RetentionAuditPageQueryDto {
+    /// Exact page size.
+    pub page_size: usize,
+    /// Opaque next-page token.
+    pub cursor: Option<String>,
+}
+
 /// Request body for an explicit outcome submission.
 #[derive(Debug, Deserialize)]
 pub struct RetentionOutcomeRequestDto {
@@ -99,8 +111,22 @@ pub fn router(
     authorization: TrustedHostAuthorizationExtractor,
     api: RetentionOrchestrationApi,
 ) -> axum::Router {
-    let state = Arc::new((authorization, api));
+    let projection = RetentionAuditProjection::new(Arc::clone(&api.repository()));
+    router_with_audit(authorization, api, projection)
+}
+
+/// Creates the trusted-host retention orchestration routes with an explicit audit projection.
+pub fn router_with_audit(
+    authorization: TrustedHostAuthorizationExtractor,
+    api: RetentionOrchestrationApi,
+    projection: RetentionAuditProjection,
+) -> axum::Router {
+    let state = Arc::new((authorization, api, projection));
     axum::Router::new()
+        .route(
+            "/api/trusted-host/retention-orchestration/audit",
+            axum::routing::get(audit_page),
+        )
         .route(
             "/api/trusted-host/retention-orchestration/{attempt_id}/status",
             axum::routing::get(status),
@@ -114,6 +140,33 @@ pub fn router(
             axum::routing::get(schema),
         )
         .with_state(state)
+}
+
+async fn audit_page(
+    axum::extract::State(state): axum::extract::State<TransportState>,
+    axum::extract::Query(query): axum::extract::Query<RetentionAuditPageQueryDto>,
+) -> Result<axum::Json<serde_json::Value>, RetentionHttpError> {
+    let authorization = require_authorized(state.0)?;
+    let page = state
+        .2
+        .page(
+            &authorization,
+            RetentionAuditPageQueryDto::into_domain(query),
+        )
+        .await
+        .map_err(RetentionHttpError::from_audit)?;
+    Ok(axum::Json(json!({
+        "records": page.records.iter().map(|record| json!({
+            "attempt_id": record.attempt_id.as_str(),
+            "sanitized_plan_digest": record.sanitized_plan_digest,
+            "target_selection_digest": record.target_selection_digest,
+            "reservation_decision": state_name(record.reservation_decision),
+            "outcome": record.outcome.map(|outcome| outcome.as_str()),
+            "completed_at_millis": record.completed_at_millis,
+            "schema_version": record.schema_version,
+        })).collect::<Vec<_>>(),
+        "next_page": page.next_page.map(|cursor| json!({"token": cursor.token})),
+    })))
 }
 
 async fn schema() -> axum::Json<RetentionOrchestrationSchemaResponseDto> {
@@ -180,7 +233,20 @@ async fn submit(
     ))
 }
 
-type TransportState = Arc<(TrustedHostAuthorizationExtractor, RetentionOrchestrationApi)>;
+type TransportState = Arc<(
+    TrustedHostAuthorizationExtractor,
+    RetentionOrchestrationApi,
+    RetentionAuditProjection,
+)>;
+
+impl RetentionAuditPageQueryDto {
+    fn into_domain(self) -> crate::contracts::ports::RetentionAuditPageQuery {
+        crate::contracts::ports::RetentionAuditPageQuery {
+            cursor: self.cursor.map(|token| RetentionAuditCursor { token }),
+            page_size: self.page_size,
+        }
+    }
+}
 
 fn require_authorized(
     extractor: TrustedHostAuthorizationExtractor,
@@ -265,6 +331,15 @@ impl RetentionHttpError {
                 body: RetentionOrchestrationErrorResponseDto {
                     error: "service_unavailable",
                 },
+            },
+        }
+    }
+
+    fn from_audit(_error: RetentionAuditProjectionError) -> Self {
+        Self {
+            status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            body: RetentionOrchestrationErrorResponseDto {
+                error: "invalid_request",
             },
         }
     }
