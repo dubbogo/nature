@@ -95,6 +95,13 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
         let budget = std::time::Duration::from_millis(wait_timeout_millis);
         let deadline = started + budget;
         loop {
+            // A retry that would start after the budget must not be attempted.
+            if wait_timeout_millis != 0 && tokio::time::Instant::now() >= deadline {
+                return Err(LockError::Timeout {
+                    count: keys.len(),
+                    millis: wait_timeout_millis,
+                });
+            }
             match self
                 .acquire(task_id.clone(), keys.clone(), now_millis)
                 .await
@@ -140,6 +147,26 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
     /// Releases every lock owned by the Task.
     pub async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError> {
         self.repository.release_all(task_id).await
+    }
+
+    /// Returns the resource keys the Task currently holds, in stable key order.
+    ///
+    /// Read-only: nothing is acquired or released. Callers use it to refuse a resume that
+    /// would run under leases another execution of the same Task already owns.
+    pub async fn held_keys(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<String>, crate::contracts::errors::StorageError> {
+        let mut keys: Vec<String> = self
+            .repository
+            .active_leases()
+            .await?
+            .into_iter()
+            .filter(|lease| lease.owner_task_id == task_id.as_str())
+            .map(|lease| lease.key)
+            .collect();
+        keys.sort();
+        Ok(keys)
     }
 }
 
@@ -193,6 +220,75 @@ mod tests {
         async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
             Ok(Vec::new())
         }
+    }
+
+    /// Every acquisition conflicts, but only after outlasting the caller's wait budget.
+    #[derive(Default)]
+    struct SlowConflictLocks {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ResourceLockRepository for SlowConflictLocks {
+        async fn acquire_all(
+            &self,
+            _request: ResourceLeaseRequest,
+        ) -> Result<Vec<ResourceLease>, LockError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            Err(LockError::Conflict {
+                key: "resource".to_string(),
+                owner: "other".to_string(),
+            })
+        }
+
+        async fn renew_all(
+            &self,
+            _task_id: &TaskId,
+            _expires_at_millis: u64,
+        ) -> Result<Vec<ResourceLease>, LockError> {
+            Ok(Vec::new())
+        }
+
+        async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
+            Ok(0)
+        }
+
+        async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_never_retries_once_the_budget_has_elapsed() {
+        let locks = SlowConflictLocks::default();
+        let manager = ResourceLockManager::new(locks, ResourceLockPolicy::default());
+        // The 30 ms attempt outlasts the 10 ms budget, so the retry must not start.
+        let result = manager
+            .acquire_with_wait(
+                TaskId::new("task"),
+                vec!["locked".to_string()],
+                0,
+                10,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(LockError::Timeout {
+                count: 1,
+                millis: 10
+            })
+        ));
+        assert_eq!(
+            manager
+                .repository
+                .attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a retry that would start after the deadline must not be attempted"
+        );
     }
 
     #[tokio::test]

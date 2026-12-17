@@ -16,6 +16,7 @@ use crate::kernel::scoped_token::RevocationState;
 use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::scoped_token::ScopedTokenValue;
 use crate::runtime::resource_lock::ResourceLockManager;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::error;
 
@@ -55,6 +56,12 @@ pub enum ResumeOutcome {
         /// Wait budget that elapsed, in milliseconds.
         millis: u64,
     },
+    /// The Task already owns resource leases (another execution of the same Task is live or
+    /// leaked them); nothing was acquired, released or consumed.
+    TaskHoldsResources {
+        /// First held resource key, in stable order.
+        key: String,
+    },
     /// The caller cancelled before the ticket was consumed.
     Cancelled,
     /// The Task is not `Running` (terminal or otherwise), so nothing was attempted.
@@ -89,6 +96,11 @@ pub struct ResumeRequest {
 }
 
 /// Resumes a granted Task through the only path that may consume its ticket.
+///
+/// Calls are serialized per Task in-process: concurrent resumes of one Task cannot both pass
+/// the pre-checks and then have the loser release the winner's Task-owned locks. This guard is
+/// a single-process convenience only; the durable guard against double execution remains the
+/// Operation conditional update inside `begin_execution`.
 #[derive(Debug)]
 pub struct ApprovalResume<A, T, L, W, O> {
     approvals: A,
@@ -97,6 +109,7 @@ pub struct ApprovalResume<A, T, L, W, O> {
     worktree: W,
     operations: O,
     tokens: Arc<Mutex<ScopedTokenManager>>,
+    guards: Arc<Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Parameters for atomically entering the approval-waiting state.
@@ -332,6 +345,7 @@ where
             worktree,
             operations,
             tokens,
+            guards: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -348,6 +362,11 @@ where
             return Ok(ResumeOutcome::Cancelled);
         }
         let task_id = request.execution.operation.task_id.clone();
+        let guard = {
+            let mut guards = self.guards.lock().expect("resume guard map");
+            Arc::clone(guards.entry(task_id.clone()).or_default())
+        };
+        let _serialized = guard.lock_owned().await;
         let task = self.tasks.get(&task_id).await?;
         if task.status != TaskStatus::Running {
             return Ok(ResumeOutcome::TaskNotRunning {
@@ -373,6 +392,11 @@ where
             return Err(ApprovalError::HashMismatch {
                 approval_id: request.approval_id.to_string(),
             });
+        }
+        // Leases are owned per Task: resuming under leases this Task already holds would make
+        // a later failure release another execution's locks. Refuse without touching them.
+        if let Some(key) = self.locks.held_keys(&task_id).await?.first() {
+            return Ok(ResumeOutcome::TaskHoldsResources { key: key.clone() });
         }
         let acquired = self
             .locks

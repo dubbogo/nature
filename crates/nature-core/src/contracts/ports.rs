@@ -462,8 +462,10 @@ pub trait ApprovalRepository: Send + Sync {
 
     /// Records a human decision on a `requested` approval.
     ///
-    /// The conditional update must affect exactly one row; a missing, foreign or already
-    /// decided approval returns `StorageError::Conflict` and changes nothing.
+    /// Idempotent for the same decision: `requested -> target` is applied once, and a retry
+    /// that finds the approval already carrying the target decision returns `Ok(())` so a
+    /// failed Task transition can be retried. A missing, foreign or differently decided
+    /// approval returns `StorageError::Conflict` and changes nothing.
     async fn mark_decided(
         &self,
         approval_id: &ApprovalId,
@@ -1123,7 +1125,8 @@ pub trait OperationRepository: Send + Sync {
     ///
     /// In one `BEGIN IMMEDIATE`: validates the Task is `Running`, validates the approval is
     /// `approved` for this Task/Attempt and snapshot, issues the one-shot ticket with its complete
-    /// binding and consumes it, creates the `Pending` operation and claims it to `Executing`, and
+    /// binding and consumes it, advances the approval to `consumed` so it authorizes exactly one
+    /// execution, creates the `Pending` operation and claims it to `Executing`, and
     /// writes the event/outbox records. This is the only place a ticket is created or consumed.
     /// Nothing may call the tool before this commits.
     async fn begin_execution(&self, request: OperationExecutionRequest)

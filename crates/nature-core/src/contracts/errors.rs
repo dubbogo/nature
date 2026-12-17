@@ -259,14 +259,6 @@ pub enum StorageError {
         /// Why the review request was not accepted.
         reason: String,
     },
-    /// The one-shot ticket is not bound to this exact call.
-    ///
-    /// This covers every persisted binding field (Task, Attempt, Approval, Operation, Session,
-    /// Tool, args, workdir, snapshot, network decision) and legacy tickets issued before the
-    /// complete binding existed. Missing, expired and already consumed tickets are reported by
-    /// their own variants so callers never collapse them into this one.
-    #[error("ticket is invalid, expired or already consumed")]
-    TicketInvalidOrConsumed,
 }
 
 /// Operation Review request validation errors.
@@ -385,12 +377,6 @@ pub enum ApprovalError {
     /// The approval has expired.
     #[error("approval {approval_id} expired")]
     Expired {
-        /// Approval identifier.
-        approval_id: String,
-    },
-    /// The one-shot ticket has already been consumed.
-    #[error("ticket for approval {approval_id} already consumed")]
-    AlreadyConsumed {
         /// Approval identifier.
         approval_id: String,
     },

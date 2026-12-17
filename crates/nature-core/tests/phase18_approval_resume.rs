@@ -992,3 +992,175 @@ async fn a11_corrupt_task_status_is_not_reported_as_not_found() {
     );
     assert_eq!(ticket_row(&pool, "ticket").await, None);
 }
+
+#[tokio::test]
+async fn a07_concurrent_resumes_of_one_task_execute_once_and_keep_the_winners_locks() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    let resume = Arc::new(stack(&pool, Some(snapshot()), false));
+    let left = resume.clone();
+    let right = resume.clone();
+    let (first, second) = tokio::join!(
+        left.resume(resume_request(
+            execution_request("ticket-a", NOW),
+            CancellationToken::new(),
+        )),
+        right.resume(resume_request(
+            execution_request("ticket-b", NOW),
+            CancellationToken::new(),
+        )),
+    );
+    let first = first.expect("first resume completes");
+    let second = second.expect("second resume completes");
+    let executed = [&first, &second]
+        .iter()
+        .filter(|outcome| matches!(outcome, ResumeOutcome::Executing))
+        .count();
+    assert_eq!(
+        executed, 1,
+        "exactly one resume may execute: {first:?} / {second:?}"
+    );
+    let refused = if first == ResumeOutcome::Executing {
+        &second
+    } else {
+        &first
+    };
+    assert!(
+        matches!(
+            refused,
+            ResumeOutcome::TaskHoldsResources { key } if key == "worktree"
+        ) || *refused
+            == ResumeOutcome::ApprovalNotGranted {
+                approval_id: "approval".to_string()
+            },
+        "the serialized loser must refuse without touching the winner's locks, got {refused:?}"
+    );
+    assert_eq!(
+        task_locks(&pool, "task").await,
+        1,
+        "the winner keeps its locks"
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM sandbox_tickets").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a06_task_that_already_holds_a_lease_is_refused_without_touching_it() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    SqliteResourceLockRepository::new(pool.clone())
+        .acquire_all(lock_request("task", &["worktree", "other"], 120_000))
+        .await
+        .expect("task already holds leases");
+    let outcome = stack(&pool, Some(snapshot()), false)
+        .resume(resume_request(
+            execution_request("ticket", NOW),
+            CancellationToken::new(),
+        ))
+        .await
+        .expect("held leases are a documented outcome");
+    assert_eq!(
+        outcome,
+        ResumeOutcome::TaskHoldsResources {
+            key: "other".to_string(),
+        }
+    );
+    assert_eq!(
+        task_locks(&pool, "task").await,
+        2,
+        "leases are neither added nor released"
+    );
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
+}
+
+#[tokio::test]
+async fn a04_one_approval_authorizes_exactly_one_execution() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    let operations = SqliteOperationLedger::new(pool.clone());
+    operations
+        .begin_execution(execution_request("ticket", NOW))
+        .await
+        .expect("first execution");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM approvals WHERE id = 'approval'")
+            .fetch_one(&pool)
+            .await
+            .expect("approval status"),
+        "consumed"
+    );
+    let mut second = execution_request("ticket-2", NOW + 1);
+    second.operation.operation_id = OperationId::new("operation-2");
+    let rejected = operations.begin_execution(second).await;
+    assert!(
+        matches!(
+            rejected,
+            Err(StorageError::Conflict { ref resource }) if resource.contains("already consumed")
+        ),
+        "a consumed approval must not start a second execution, got {rejected:?}"
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 1);
+    assert_eq!(ticket_row(&pool, "ticket-2").await, None);
+}
+
+#[tokio::test]
+async fn a03_decide_is_retryable_after_a_failed_task_transition() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
+    let failing = ApprovalGate::new(
+        SqliteApprovalRepository::new(pool.clone()),
+        FlakyTasks {
+            inner: SqliteTaskLedger::new(pool.clone()),
+            fail_commit: true,
+        },
+        tokens(),
+    );
+    failing
+        .request(ApprovalRequest {
+            task_id: TaskId::new("task"),
+            attempt_id: AttemptId::new("attempt"),
+            approval_id: ApprovalId::new("approval"),
+            worktree_head: snapshot().head,
+            snapshot_hash: "snapshot-hash".to_string(),
+            now_millis: 2,
+            revoked_tokens: Vec::new(),
+        })
+        .await
+        .expect("enter waiting");
+    let failed = failing
+        .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 3)
+        .await
+        .expect_err("the Task transition fails");
+    assert!(matches!(
+        failed,
+        ApprovalError::Storage(StorageError::Unavailable { .. })
+    ));
+    assert_eq!(task_status(&pool, "task").await, "waiting_approval");
+
+    let retry = ApprovalGate::new(
+        SqliteApprovalRepository::new(pool.clone()),
+        SqliteTaskLedger::new(pool.clone()),
+        tokens(),
+    );
+    assert_eq!(
+        retry
+            .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 4)
+            .await
+            .expect("retrying the same decision succeeds"),
+        ApprovalOutcome::Granted
+    );
+    assert_eq!(task_status(&pool, "task").await, "queued");
+    assert!(
+        matches!(
+            retry
+                .decide(&TaskId::new("task"), &ApprovalId::new("approval"), false, 5)
+                .await,
+            Err(ApprovalError::Storage(StorageError::Conflict { .. }))
+        ),
+        "a different decision is still a conflict"
+    );
+}

@@ -102,10 +102,10 @@ async fn attempt_bindings_are_persisted_and_enforced_for_operations() {
     let rejected = operations
         .begin_execution(mismatched)
         .await
-        .expect_err("approval and operation attempts must match");
+        .expect_err("the approval was already consumed by the first execution");
     assert!(matches!(
         rejected,
-        StorageError::PreconditionFailed { ref reason } if reason.contains("does not belong")
+        StorageError::Conflict { ref resource } if resource.contains("already consumed")
     ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations WHERE id = 'other'")

@@ -572,6 +572,14 @@ impl OperationRepository for SqliteOperationLedger {
         } else {
             None
         };
+        if approval_status == "consumed" {
+            // Already spent by an earlier execution; the conditional update below stays as the
+            // in-transaction guard for races this read cannot see.
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("approval {approval_id} already consumed"),
+            });
+        }
         if let Some(reason) = approval_problem {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::PreconditionFailed { reason });
@@ -624,6 +632,22 @@ impl OperationRepository for SqliteOperationLedger {
                     resource: format!("sandbox ticket {ticket_id} already issued"),
                 },
                 other => other,
+            });
+        }
+        // An approval authorizes exactly one execution (spec section 10.3 step 2): advance it
+        // in the same transaction so a different ticket/operation cannot reuse it.
+        let consumed = sqlx::query(
+            "UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'",
+        )
+        .bind(approval_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if consumed != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("approval {approval_id} already consumed"),
             });
         }
         let inserted = sqlx::query(
