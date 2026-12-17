@@ -1,13 +1,13 @@
 ---
 title: "RFC 0000: Phase 13 — Durable Host Repository Persistence"
-description: "Phase 13 提案：为宿主编排契约定义 SQLite 持久化边界。"
+description: "RFC proposal: define the SQLite persistence boundary for host orchestration contracts."
 ---
 
-简体中文 | [English](0000-phase13-durable-host-repository-persistence.en.md)
+English | [简体中文](0128-phase13-durable-host-repository-persistence.md)
 
 - Proposal Name: `phase13_durable_host_repository_persistence`
 - Start Date: 2026-12-17
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#158](https://github.com/dubbogo/nature/pull/0000)
 - Tracking Issue: [dubbogo/nature#157](https://github.com/dubbogo/nature/issues/157)
 
 # Summary

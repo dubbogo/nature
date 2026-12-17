@@ -10,7 +10,7 @@ description: "RFC 模板：提案说明、动机、技术方案、备选方案�
 
 - Proposal Name: （填写唯一标识，例如 `my_awesome_feature`）
 - Start Date: （填写今天的日期，YYYY-MM-DD）
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#158](https://github.com/dubbogo/nature/pull/0000)
 
 # Summary
 
