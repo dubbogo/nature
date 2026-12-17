@@ -59,7 +59,6 @@ tests/fixtures/<case>/
 | `v2_contracts_sqlx` | oracle | `sqlx` imported in `contracts/`: 4 findings (purity ×2, storage location, external crate) |
 | `v3_contracts_row` | oracle | Driver `Row` type in `contracts/` |
 | `v4_dep_denied` | oracle | `sha2` in dev-dependencies |
-| `v5_no_exclude` | oracle | Root `Cargo.toml` without `exclude = ["reference"]` |
 | `v6_missing_src` | oracle | `crates/nature-core/src` absent |
 | `v7_storage_misuse` | oracle | `sqlx` under `adapters/engines/` |
 | `v8_unknown_layer` | oracle | Unregistered layer directory |

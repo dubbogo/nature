@@ -197,11 +197,7 @@ nature/
 │   ├── README.md
 │   ├── PROJECT_SPEC.md
 │   ├── PHASE0_REPORT.md
-│   ├── MIGRATION.md
 │   └── rfcs/
-│
-├── reference/
-│   └── mate/            # 外部实现只读快照，不参与编译
 │
 ├── crates/
 │   └── nature-core/
@@ -265,7 +261,7 @@ nature/
 `CLAUDE.md`），树中不逐一列出；`AGENTS.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`
 是入口三件套，固定放根目录。
 
-`.gitattributes` 负责统一 LF；`reference/` 应按只读快照处理，必要时标记为非文本，以保持快照逐字节保真。
+`.gitattributes` 负责统一 LF。
 
 ### 3.2 架构依赖规则
 

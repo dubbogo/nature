@@ -1,1 +1,1 @@
-architecture check passed: 5 source files, 2 layer dependency edges; contracts/ purity, Phase 1 dependency scope and workspace exclude all match the spec
+architecture check passed: 5 source files, 2 layer dependency edges; contracts/ purity and Phase 1 dependency scope match the spec

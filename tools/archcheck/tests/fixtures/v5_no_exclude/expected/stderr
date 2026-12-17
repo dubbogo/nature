@@ -1,3 +1,0 @@
-architecture check failed: 1 violation(s)
-
-  - root Cargo.toml must set exclude = ["reference"], otherwise cargo treats the snapshot as a stray package

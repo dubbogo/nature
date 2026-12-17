@@ -3,11 +3,6 @@
 # reviewing git diff) both assume LF.
 * text=auto eol=lf
 
-# The external snapshot must stay byte-identical (see the `diff -r` verification in
-# docs/MIGRATION.md). Marking reference/ as non-text stops git from doing any newline
-# conversion or encoding normalization, so CRLF files inside the snapshot are preserved.
-reference/** -text
-
 # Binary files need no newline handling
 *.png binary
 *.jpg binary

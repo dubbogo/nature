@@ -20,7 +20,6 @@ docs/
 ├── PHASE7_REPORT.md # Phase 7 收口报告
 ├── DEPLOYMENT.md   # 部署、验证与回滚
 ├── PHASE9_REPORT.md # Phase 9 收口报告
-├── MIGRATION.md     # 快照迁入记录：来源、范围、排除项、许可与复核
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
     ├── README.en.md     # 同上，英文版
@@ -52,9 +51,8 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 11. [Phase 6 收口报告](PHASE6_REPORT.md) —— 服务化与 Sandbox。
 12. [Phase 7 收口报告](PHASE7_REPORT.md) —— 部署、观测与发布准备。
 13. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
-14. [快照迁入记录](MIGRATION.md) —— `reference/mate/` 从哪来、包含什么、如何复核。
-15. [Phase 9 收口报告](PHASE9_REPORT.md) —— Operation Review 可信宿主边界。
-16. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+14. [Phase 9 收口报告](PHASE9_REPORT.md) —— Operation Review 可信宿主边界。
+15. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
 
 ## 文档规则
 
@@ -64,12 +62,3 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 - 代码示例必须与规格一致；规格改了要同步相关文档。
 - 提交文档改动时同步更新本索引。
 - 语言规则见 [AGENTS.md](../AGENTS.md)「语言规则」：代码注释、PR 标题与正文一律英文；README 与 RFC 中英文各一份并同步维护；其余文档以中文为主。
-
-## 关于 `reference/mate/`
-
-`reference/mate/` 是外部项目的只读快照，**不是** nature 的文档。它自带 `docs/`、`.github/`、`AGENTS.md` 等文件，那些都属于快照内容，描述的是另一个项目，不要照它们的结构或规则修改本仓库。
-
-需要查阅快照里的设计文档时，直接读 `reference/mate/docs/rfcs/`：
-
-- `0010_rust_agent_harness.md` —— 上游的 Harness 分层与边界取舍，可作为对照阅读。
-- `19-codex-app-server-adapter.md` —— 上游的 App Server 子进程适配层设计（进程组围栏、协议指纹预检），与 nature 的 ACP Engine 安全要求（规格 §5）相关。

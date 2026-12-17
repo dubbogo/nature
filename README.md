@@ -22,12 +22,10 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | 项目规格（唯一需求事实源） | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 已定稿 |
 | 架构与强制规则 | [ARCHITECTURE.md](ARCHITECTURE.md) | 已定稿 |
 | 阶段拆解 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | 已定稿 |
-| 快照迁入记录 | [docs/MIGRATION.md](docs/MIGRATION.md) | 已定稿 |
 | 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
 | 契约层与领域逻辑 | `crates/nature-core/src/` | Phase 0 已交付 |
 | Engine 注册表与路由器 | `crates/nature-core/src/adapters/engines/` | Phase 1 已交付 |
 | 架构检查 | `tools/archcheck`（二进制 `nature-archcheck`） | Phase 0 已交付 |
-| 外部实现只读快照 | `reference/mate/` | 只读，不参与编译 |
 | ACP Engine（Claude Code / Codex CLI） | `crates/nature-core/src/adapters/engines/acp/` | Phase 1 已交付 |
 | ModelProviderEngine | `crates/nature-core/src/adapters/engines/llm/` | Phase 1 已交付（需配置供应商） |
 | MCP Server 与 Scoped Token | `crates/nature-core/src/adapters/mcp/`、`crates/nature-core/src/kernel/` | Phase 2 已交付 |
@@ -99,7 +97,6 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)：Phase 6 交付报告——服务化与 Sandbox。
 - [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md)：Phase 7 交付报告——部署、观测与发布准备。
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：部署、验证与回滚步骤。
-- [docs/MIGRATION.md](docs/MIGRATION.md)：快照来源、提交、排除项与许可处理。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
 - [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
 - [README.en.md](README.en.md)：英文版 README，与本文同步维护。
@@ -110,4 +107,4 @@ cargo run --locked --quiet -p nature-archcheck
 
 本项目以 [Apache License 2.0](LICENSE) 发布。
 
-`reference/mate/` 是 OceanBase Mate 项目的原样快照（Apache-2.0），仅作只读参考，不参与编译；归属声明见 [NOTICE](NOTICE) 与 `reference/mate/NOTICE`。从该快照移植进 `crates/` 的代码保留原始版权头，并在 `NOTICE` 中登记。
+部分仓库级文件曾参考 OceanBase Mate 项目（Apache-2.0）改写；历史归属声明见 [NOTICE](NOTICE)。

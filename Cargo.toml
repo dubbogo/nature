@@ -1,13 +1,9 @@
 # nature is an application-style workspace: one product crate (`nature-core`) plus the
 # architecture gate (`nature-archcheck`, a dev-only tool), and it grows by phase. Tooling
-# crates stay outside the product dependency allowlist. `reference/` is a read-only
-# snapshot of an external implementation and must stay excluded, otherwise cargo treats
-# the snapshot's Cargo.toml as a stray package and fails with a workspace membership
-# error (see reference/README.md).
+# crates stay outside the product dependency allowlist.
 [workspace]
 resolver = "3"
 members = ["crates/nature-core", "tools/archcheck"]
-exclude = ["reference"]
 
 [workspace.package]
 version = "0.1.0"

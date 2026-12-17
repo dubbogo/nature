@@ -11,7 +11,7 @@
 
 | §18.4 条目 | 落点 |
 | --- | --- |
-| Cargo Workspace | 根 `Cargo.toml`（`members = ["crates/nature-core", "tools/archcheck"]`，`exclude = ["reference"]`） |
+| Cargo Workspace | 根 `Cargo.toml`（`members = ["crates/nature-core", "tools/archcheck"]`） |
 | 产品 crate | `crates/nature-core`（lib `nature_core` + bin `nature`） |
 | 架构门禁 | `tools/archcheck`（lib + bin `nature-archcheck`），语料在 `tools/archcheck/tests/fixtures/` |
 | 工具链 | `rust-toolchain.toml`（根目录） |
@@ -21,7 +21,6 @@
 | 运行期目录占位 | `workspace/.gitkeep` + `.gitignore`（`/workspace/*` 只留占位文件） |
 | 许可证与归属 | `LICENSE`（Apache-2.0）、`NOTICE`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md` |
 | 变更记录 | `CHANGELOG.md` |
-| 外部快照规则 | `reference/README.md`、`docs/MIGRATION.md` |
 
 新增 Rust 源文件（不含语料与快照）：
 
@@ -40,7 +39,6 @@ tools/archcheck/tests/fixtures_corpus.rs
 
 - 项目根目录就是本仓库根（`D:\test\github\nature`），没有 `nature/nature/` 之类的嵌套。
 - 单个 workspace，`crates/` 下只有一个产品 crate，`tools/` 下只有工具 crate。
-- `reference/` 被 `exclude`，不参与编译、格式化、lint 与架构检查。
 
 ## 3. 工具链
 
@@ -134,7 +132,7 @@ Phase 0 当时的产品 crate 依赖（`cargo tree -p nature-core --depth 1`，�
 
 架构检查边界：分层依赖方向（§3.2 第 1～4、6、7 条）、`contracts/` 纯度（§4.6）、存储驱动位置
 （第 5 条）、每 crate 的依赖允许清单（§15.2；本报告写作时尚未相位化，现由 `PHASE_SCOPES` 按根
-`Cargo.toml` 的 `phase` 选择）、workspace `exclude`。第 8 条（权限强制点）与第 9 条（协作式取消 /
+`Cargo.toml` 的 `phase` 选择）。第 8 条（权限强制点）与第 9 条（协作式取消 /
 `CancellationToken` 传播）是运行期语义，静态路径检查证明不了：前者随 Phase 2 的权限拦截器验证，
 后者自 Phase 1 引入 `tokio-util` 起随 Engine 与 Session 生命周期实现并测试。
 

@@ -32,14 +32,6 @@
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
-- `reference/mate/`：**外部实现只读快照**，规则见下。
-
-### `reference/` 规则
-
-- 不参与编译、格式化、lint 与架构检查；它不是 `nature` 的源码。
-- 快照只读。要借用某段实现，复制到 `crates/` 再改，不要就地编辑。
-- 移植时保留文件头的 OceanBase / Apache-2.0 声明，并在文件头注明 `derived from Mate pc-mate/src/<path>` 与改动摘要；同时在根 `NOTICE` 的移植清单追加该文件。
-- 借用前先在 issue 或 PR 中说明落点、改造点与所属 Phase；不要凭「mate 有类似代码」就提前实现后面的 Phase。
 
 ## 架构不变量
 
@@ -84,7 +76,6 @@
 - 扫描 `crates/` 下每个声明了 `Cargo.toml` 的产品 crate，按目录发现，不硬编码 crate 名；新增产品 crate 自动纳入。
 - 不扫描 `tools/`、`reference/`、`target/`：`tools/` 是工具 crate，`reference/` 是只读快照。
 - 产品 crate 缺 `src/` 直接失败，不会退化成「扫描 0 个文件」；`crates/` 下没有任何产品 crate 时同样失败。
-- 根 `Cargo.toml` 必须声明 `exclude = ["reference"]`。
 
 **判定内容**
 
@@ -156,7 +147,6 @@ CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当 `cra
 - `cargo fmt --all -- --check` 无差异；`cargo clippy --locked --workspace --all-targets -- -D warnings` 无告警。
 - 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与
   `// SPDX-License-Identifier: Apache-2.0`（完整许可证正文见根 `LICENSE`，不要求逐文件复制）；
-  从 mate 移植的文件保留原 OceanBase 版权头，并加 `derived from` 说明。
 - 公共 API 必须有文档注释；涉及审批、权限、凭据、恢复的分支要注明强制点与失败语义。
 - 错误分类明确：领域错误用 `thiserror` 枚举，边界层再用 `anyhow` 补充上下文；不用字符串匹配传递控制流。
 - 注释只写非显而易见的意图（为什么这样强制、失败会怎样），不复述代码；注释、文档注释、日志与断言消息一律英文。

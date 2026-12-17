@@ -24,12 +24,10 @@ allowance returns an explicit "not configured" error.
 | Project specification (single source of requirements) | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | Final |
 | Architecture and mandatory rules | [ARCHITECTURE.md](ARCHITECTURE.md) | Final |
 | Phase breakdown | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Final |
-| Snapshot import record | [docs/MIGRATION.md](docs/MIGRATION.md) | Final |
 | Collaboration and execution rules | [AGENTS.md](AGENTS.md) | Final |
 | Contracts and domain logic | `crates/nature-core/src/` | Delivered in Phase 0 |
 | Engine registry and router | `crates/nature-core/src/adapters/engines/` | Delivered in Phase 1 |
 | Architecture checker | `tools/archcheck` (binary `nature-archcheck`) | Delivered in Phase 0 |
-| Read-only snapshot of an external implementation | `reference/mate/` | Read-only, not compiled |
 | ACP engine (Claude Code / Codex CLI) | `crates/nature-core/src/adapters/engines/acp/` | Delivered in Phase 1 |
 | Model-provider engine | `crates/nature-core/src/adapters/engines/llm/` | Delivered in Phase 1 (needs a configured provider) |
 | MCP Server and Scoped Tokens | `crates/nature-core/src/adapters/mcp/`, `crates/nature-core/src/kernel/` | Delivered in Phase 2 |
@@ -102,7 +100,6 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md): Phase 6 delivery report — service mode and sandbox.
 - [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md): Phase 7 delivery report — deployment, observability, and release readiness.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deployment, validation, and rollback steps.
-- [docs/MIGRATION.md](docs/MIGRATION.md): snapshot source, commit, exclusions and license handling.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.
 - [docs/rfcs/](docs/rfcs/README.md): the process and template for substantial design proposals.
 
@@ -112,4 +109,4 @@ Project documentation is written in Chinese; this README and every RFC also ship
 
 This project is released under the [Apache License 2.0](LICENSE).
 
-`reference/mate/` is a verbatim snapshot of the OceanBase Mate project (Apache-2.0), kept for read-only reference and excluded from compilation; see [NOTICE](NOTICE) and `reference/mate/NOTICE` for attribution. Code ported from that snapshot into `crates/` keeps its original copyright headers and is registered in `NOTICE`.
+Some repository-level files were adapted with reference to the OceanBase Mate project (Apache-2.0); see [NOTICE](NOTICE) for historical attribution.
