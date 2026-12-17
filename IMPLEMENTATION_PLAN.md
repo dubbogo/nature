@@ -211,6 +211,16 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## 固定门禁（每个阶段都必须绿）
 
+## Phase 13 — Durable Host Repository Persistence
+
+当前状态：规格与 RFC 已定义，实现待开工。
+
+- 目标是为 Phase 12 的 `RetentionOrchestrationRepository` 与
+  `RetentionOrchestrationOutcomeRepository` 提供现有 SQLite 技术栈下的持久化 Adapter。
+- 写路径必须使用 `BEGIN IMMEDIATE`，保持 reservation、binding 与 first-outcome 语义。
+- 不新增依赖、执行器、调度器、外部副作用、HTTP API、CLI、SDK 或 `Unknown` 自动重试。
+- 实现前先按 storage schema、原子行为矩阵、重启恢复三个可并行调研方向拆分任务。
+
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
 
 - 运行：根目录 `cargo run --locked --quiet -p nature-archcheck`；子树或任意目录用 `nature-archcheck --root <dir>`。

@@ -57,6 +57,7 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 - [0093-operation-review.md](0093-operation-review.md)：Operations Ledger 人工核验与 fail-closed 收口。
 - [0126-phase11-retention-execution-outcome-boundary.md](0126-phase11-retention-execution-outcome-boundary.md)：Phase 11 清除执行结果边界。
 - [0127-phase12-host-integration-boundary.md](0127-phase12-host-integration-boundary.md)：Phase 12 可信宿主集成边界。
+- [0000-phase13-durable-host-repository-persistence.md](0000-phase13-durable-host-repository-persistence.md)：Phase 13 宿主仓库持久化边界。
 
 ## 公开内容与引用
 

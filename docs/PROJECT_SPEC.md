@@ -1772,6 +1772,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Review Retention Boundary | Runtime domain contracts | Phase 10（不新增依赖、存储 schema、后台清理、HTTP API、CLI、SDK、外部副作用或部署能力） |
 | Retention Execution Outcome Boundary | Runtime domain contracts | Phase 11（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
 | Host Integration Boundary | Runtime domain contracts | Phase 12（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
+| Durable Host Repository Persistence | 现有 SQLite / sqlx | Phase 13（不新增依赖或存储驱动；仅实现 Phase 12 契约的持久化 Adapter） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2061,6 +2062,25 @@ reservation 与 outcome 记录委托给宿主 Repository Port，并提供只读�
 Phase 12 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
 HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
 
+### Phase 13：Durable Host Repository Persistence
+
+目标：为 Phase 12 的 durable reservation 与 outcome persistence Port 提供 SQLite Adapter，
+使 reservation、绑定与首个 explicit outcome 在重启后可恢复。宿主继续拥有认证、授权、
+目标选择、不可逆删除与失败证据；Runtime 不新增执行权、调度、重试或副作用。
+
+交付：
+
+- `RetentionOrchestrationRepository` 的 SQLite Adapter。
+- `RetentionOrchestrationOutcomeRepository` 的 SQLite Adapter。
+- 使用 `BEGIN IMMEDIATE` 的原子 reservation、binding 校验与 first-outcome 写入。
+- 只读 status 查询与重启后恢复测试。
+- `.sqlx/` 离线元数据。
+- Phase 13 收口报告。
+
+Phase 13 不新增依赖或存储驱动，不实现认证授权、目标选择、不可逆删除、失败证据正文、
+Runtime 执行器、调度器、后台任务、默认保留策略、HTTP API、CLI、SDK、部署能力或
+`Unknown` 自动重试。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2286,6 +2306,20 @@ HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能
 - 真实宿主认证授权、目标选择、不可逆删除、失败证据正文、持久化 Adapter 和部署路径均为 `NOT_RUN`。
 - Phase 12 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
   HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
+
+### 17.13 Phase 13
+
+- Repository 写失败不得授予执行权，不得记录假 reservation 或假 outcome。
+- reserve 与 submit 必须在 `BEGIN IMMEDIATE` 事务内完成查询、校验与写入。
+- 同一 attempt id 与相同 binding 重复 reserve 必须返回既有状态，不得插入第二条记录。
+- 同一 attempt id 与不同 plan 或 target digest 必须 `RetentionBindingConflict`。
+- 首个 explicit outcome 只能写入一次；后续提交返回既有 outcome，不得覆盖。
+- `Unknown` outcome 持久化后永久阻止重新获取执行权。
+- status 查询必须只读，且重启后仍返回持久化状态。
+- 数据库故障、事务回滚、重启恢复与绑定冲突都有测试。
+- 认证授权、目标选择、不可逆删除、失败证据正文、部署路径与真实宿主流程为 `NOT_RUN`。
+- Phase 13 不新增依赖或存储驱动，不实现 Runtime 执行器、调度器、后台任务、HTTP API、CLI、
+  SDK 或 `Unknown` 自动重试。
 
 ## 18. Phase 0 执行任务
 
