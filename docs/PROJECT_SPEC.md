@@ -2074,7 +2074,7 @@ HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能
 - `RetentionOrchestrationOutcomeRepository` 的 SQLite Adapter。
 - 使用 `BEGIN IMMEDIATE` 的原子 reservation、binding 校验与 first-outcome 写入。
 - 只读 status 查询与重启后恢复测试。
-- `.sqlx/` 离线元数据。
+- 离线构建验证（当前使用运行时查询 API，无编译期 `query!` 宏时 `.sqlx/` 允许为空）。
 - Phase 13 收口报告。
 
 Phase 13 不新增依赖或存储驱动，不实现认证授权、目标选择、不可逆删除、失败证据正文、
