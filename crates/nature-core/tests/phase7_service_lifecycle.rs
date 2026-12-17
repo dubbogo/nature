@@ -347,6 +347,16 @@ impl BlockingGate {
     }
 }
 
+/// Opens the gate even when the test unwraps before it reaches its explicit `open()`, so a
+/// failing assertion cannot leave the blocked worker hanging the test runtime.
+struct OpenOnDrop(Arc<BlockingGate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -357,6 +367,7 @@ async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
     });
     let shutdown = CancellationToken::new();
     let task_gate = gate.clone();
+    let _release_on_unwind = OpenOnDrop(gate.clone());
     let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
         .with_shutdown_timeout(Duration::from_millis(200))
         .unwrap()
