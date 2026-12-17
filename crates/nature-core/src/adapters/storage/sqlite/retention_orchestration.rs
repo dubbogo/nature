@@ -27,6 +27,11 @@ impl SqliteRetentionOrchestrationRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
+
+    /// Returns the underlying pool for focused integration tests and assembly.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
 }
 
 #[async_trait::async_trait]
