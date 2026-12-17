@@ -3,11 +3,11 @@ title: "RFC 0205: Phase 17 — Trusted Host Audit HTTP Transport"
 description: "Phase 17 提案：为可信宿主审计投影定义最小 HTTP 传输边界。"
 ---
 
-简体中文 | [English](0187-phase17-trusted-host-audit-http-transport.en.md)
+简体中文 | [English](0205-phase17-trusted-host-audit-http-transport.en.md)
 
 - Proposal Name: `phase17_trusted_host_audit_http_transport`
 - Start Date: 2026-12-17
-- RFC PR: TBD
+- RFC PR: [dubbogo/nature#205](https://github.com/dubbogo/nature/pull/205)
 - Tracking Issue: [dubbogo/nature#202](https://github.com/dubbogo/nature/issues/202)
 
 # Summary
