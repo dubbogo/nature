@@ -159,3 +159,24 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 | 持久化、锁、审批、账本、恢复 | Phase 4 | `adapters/storage/`、`runtime/{resource_lock,approval_gate,recovery}` |
 | Context、Memory、Worktree | Phase 5 | `kernel/context_budget`、`adapters/` |
 | 服务化与 Sandbox | Phase 6 | `adapters/sandbox`、HTTP 入口 |
+| Operation Review 与可信宿主边界 | Phase 8～17 | `runtime/retention_*`、`adapters/storage/sqlite/retention_*` |
+| 生产装配与安全闭环 | Phase 18 | `bootstrap/composition_root.rs`、`runtime/`、HTTP Router |
+| 信号感知与安静主动性 | Phase 19～20 | 规划中；必须保持 contracts/runtime/adapters 分层 |
+| 受控能力进化与进程监督 | Phase 21～22 | 规划中；Supervisor 不得依赖业务 Runtime |
+
+## 7. 交付状态与生产可达性
+
+架构文档区分四种状态：
+
+1. **Contract**：领域类型与 Port 已定义。
+2. **Library**：实现与专项测试存在。
+3. **Production-wired**：由 `bootstrap/composition_root.rs` 接入服务生命周期，公开入口真实可达。
+4. **Real integration**：在声明的真实 Engine、宿主、网络或部署环境完成验证。
+
+只有第三种状态才能称为主服务已提供该能力；只有第四种状态才能声明对应外部环境已验证。
+Phase 18 负责补齐现有 contract/library 能力的生产装配，不改变 Phase 0～17 的历史架构定义。
+
+Phase 19～22 新增链路仍遵守既有方向：确定性策略属于 `domain/` 或 `kernel/`，编排属于
+`runtime/`，文件、网络、SQLite、通知通道、Git 与进程控制属于 `adapters/`，所有装配仍只发生在
+`bootstrap/composition_root.rs`。独立 Process Supervisor 是最小外层组件，不引用 Engine、MCP、
+storage 或业务 runtime。

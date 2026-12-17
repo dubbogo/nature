@@ -263,6 +263,54 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 入口前置已完成：规格与 RFC 0205 已合并，HTTP 契约、路由、DTO 与错误映射已实现。
 - 交付顺序已完成：行为测试、传输实现与收口报告均已交付。
 
+## Phase 18 — Runtime Closure and Production Wiring
+
+当前状态：待实施，且在阶段门禁扩展到 Phase 18 前不得开始实现。Phase 0～17 的历史交付定义保持不变；本阶段只处理生产装配与安全闭环。
+
+- 把 Outbox Publisher 接入 `ServiceLifecycle`，覆盖启动扫描、轮询、退避、取消与优雅停机。
+- 收敛一次性票据的完整绑定与 `Operation Pending -> Executing` 原子事务。
+- 修复 `enter_waiting` 条件更新，并建立批准后重新抢锁、Worktree 校验、票据消费的唯一恢复入口。
+- 把已承诺的 SSE、Runtime Status 与 trusted-host HTTP Router 接入主服务并做 Composition 级测试。
+- 同步阶段元数据、入口文档、Phase 2 报告占位和 Phase 6 失效证据路径。
+- 实现任务开工前，把根 phase、`PHASE_SCOPES` 与 allow/deny 语料扩展到 Phase 18。
+- 不实现 Phase 19～22 能力，不新增外部通知或自动代码修改。
+
+## Phase 19 — 0-Token Signal Ingestion
+
+当前状态：等待 Phase 18 验收。
+
+- 先提交中英双语 RFC，固定目录/Feed 信号模型、SSRF 边界、游标与 0-Token 证明方式。
+- 实现确定性 SignalWatcher、Dir/Feed Adapter、SQLite cursor 与严格去重。
+- 默认 5 分钟、最低 10 秒、慢请求不重入；取消与退出有界。
+- 本阶段不发送通知、不创建 Task、不调用模型或工具。
+
+## Phase 20 — Quiet Proactivity and Crash-Safe Notice Delivery
+
+当前状态：等待 Phase 19 验收。
+
+- 先提交中英双语 RFC，固定显著度、忽略惩罚、冷却、静默时段、日配额与时区语义。
+- 默认未过门控的信号写 Inbox/deferred，不丢弃、不触发外部投递。
+- Notice Delivery 复用 Operations Ledger；发送中崩溃进入 `Unknown`，禁止自动重发。
+- 具体外部通道逐个 RFC，不在本阶段默认启用。
+
+## Phase 21 — Controlled Evolution L1 / L2 / L3
+
+当前状态：等待 Phase 20 验收。
+
+- L1 只写数据目录中的 Skill，使用原子替换、符号链接防护与 Git 审计。
+- L2 使用默认断网的受限子进程验证工具，验证前后摘要必须一致。
+- L3 只在 Runtime 管理的 Worktree 内修改核心代码，经过固定门禁与人工审批；禁止自动合并。
+- 任何等级升级都重新授权并写审计，不允许模型自行扩大权限。
+
+## Phase 22 — Immutable Process Supervisor and Single Bounded Rollback
+
+当前状态：等待 Phase 21 验收。
+
+- 先提交中英双语 RFC，固定 boot identity、健康协议、退出分类、stable anchor 与回退条件。
+- Supervisor 独立于业务 Runtime，依赖方向由 archcheck 负控强制。
+- 端口/租约/配置冲突不触发回退；无法证明工作区安全时停止并人工处理。
+- 满足全部条件时最多回退一次，稳定版本仍失败则停止，禁止循环。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。

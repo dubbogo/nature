@@ -8,17 +8,13 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–17 are delivered**: the workspace skeleton, core contracts,
-Task state machine, EffortRouter, architecture checker, dual engines, unified cancellation, tool
-registry, in-process Scoped Tokens, the local MCP Server, dual lanes with scheduling, persistence
-and safe recovery, Context / Memory / Worktree, HTTP service with Sandbox, Operation Review,
-and trusted-host Retention / Audit boundaries are in place. See
-[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) through
-[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md) for the Phase 6–17 close-out. The registry holds
-`acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
-`llm:openai:chat` or `llm:openai-compatible:chat`. The permission boundary remains fail-closed:
-tool calls pass exposure and execution checks, but no production ToolExecutor is configured, so an
-allowance returns an explicit "not configured" error.
+**Phases 0–17 are historical deliveries; Phase 18 is next.** The repository contains the core
+contracts, dual engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the Task HTTP API,
+Operation Review, and trusted-host retention boundaries. Phase reports record the contract/library
+scope and validation boundary at each close-out; a module or focused test does not by itself prove
+that the main service wires the capability. Phase 18 closes Outbox, approval resume, ticket binding,
+SSE/monitoring, and trusted-host router wiring before Phases 19–22 add deterministic signal
+ingestion, quiet proactivity, controlled evolution, and an independent process supervisor.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -37,8 +33,8 @@ allowance returns an explicit "not configured" error.
 | Context / Memory / Worktree | `crates/nature-core/src/` | Delivered in Phase 5 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Delivered in Phase 6 |
 | Service lifecycle and release readiness | `docs/DEPLOYMENT.md`, `docs/PHASE7_REPORT.md` | Phase 7 delivered |
-| Operation Review and human verification | `crates/nature-core/src/` | Delivered in Phase 8 |
-| Trusted-host Retention / Audit boundaries | `crates/nature-core/src/` | Delivered in Phases 9–17 |
+| Operation review and trusted-host retention boundaries | `crates/nature-core/src/runtime/`, `crates/nature-core/src/adapters/storage/` | Phases 8–17 delivered at contract/library scope |
+| Production wiring closure | `bootstrap/composition_root.rs`, service lifecycle and end-to-end tests | Phase 18 planned |
 
 ## Design highlights
 
@@ -76,7 +72,12 @@ Dependencies point inward only: `contracts/` depends on no infrastructure crate,
 | Phase 6 | Service mode and sandbox |
 | Phase 7 | Deployment, observability, and end-to-end release |
 | Phase 8 | Operation Ledger human review and fail-closed closure |
-| Phases 9–17 | Trusted-host Operation Review, Retention, and Audit boundaries |
+| Phases 9–17 | Trusted-host review, retention/outcome boundaries, persistence, HTTP, and audit projection |
+| Phase 18 | Production wiring and safety closure |
+| Phase 19 | Zero-token external signal ingestion |
+| Phase 20 | Quiet proactivity and crash-safe notice delivery |
+| Phase 21 | Controlled L1/L2/L3 capability evolution |
+| Phase 22 | Independent process supervision and one bounded rollback |
 
 Phases must be implemented in order: the next phase starts only after the previous one passes acceptance (see spec §16).
 
@@ -103,6 +104,7 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md): Phase 5 delivery report — Context, Memory, and Worktree.
 - [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md): Phase 6 delivery report — service mode and sandbox.
 - [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md): Phase 7 delivery report — deployment, observability, and release readiness.
+- [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md) through [docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md): historical close-out reports for Operation Review and trusted-host retention/audit boundaries.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deployment, validation, and rollback steps.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.
 - [docs/rfcs/](docs/rfcs/README.md): the process and template for substantial design proposals.
