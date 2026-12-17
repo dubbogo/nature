@@ -54,7 +54,6 @@ crates/nature-core/src/
   `PHASE_SCOPES`，与规格 §15.2、§16 一一对应）；
 - 扫描范围按目录发现：`crates/` 下每个声明了 `Cargo.toml` 的目录都逐个扫描，不硬编码 crate 名；
   缺 `src/` 的 crate 目录直接失败，不会退化成「扫描 0 个文件」；`tools/` 是工具 crate，不扫描；
-- 根 `Cargo.toml` 声明 `exclude = ["reference"]`（快照不参与编译）。
 
 **如何验证门禁本身有效**：在临时副本里注入一条违规，门禁必须 `exit 1`。只跑一次绿是不够的
 ——门禁失效时它照样是绿的。`tools/archcheck/FIXTURES.md` 记录了每条检查对应的语料用例，
@@ -160,5 +159,3 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 | 持久化、锁、审批、账本、恢复 | Phase 4 | `adapters/storage/`、`runtime/{resource_lock,approval_gate,recovery}` |
 | Context、Memory、Worktree | Phase 5 | `kernel/context_budget`、`adapters/` |
 | 服务化与 Sandbox | Phase 6 | `adapters/sandbox`、HTTP 入口 |
-
-`reference/mate/` 提供了部分实现的可借鉴结论。快照不参与编译，也不参与上述检查。

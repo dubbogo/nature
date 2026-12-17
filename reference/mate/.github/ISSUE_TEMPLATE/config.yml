@@ -1,5 +1,0 @@
-blank_issues_enabled: true
-contact_links:
-  - name: RFC process
-    url: https://github.com/dubbogo/mate/blob/main/docs/rfcs/README.md
-    about: Learn when and how to submit an RFC for substantial changes.

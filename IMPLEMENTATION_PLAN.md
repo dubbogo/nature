@@ -7,7 +7,7 @@
 
 | 交付物 | 状态 | 位置 |
 | --- | --- | --- |
-| Cargo Workspace | 完成 | `Cargo.toml`（`members = ["crates/nature-core", "tools/archcheck"]`，`exclude = ["reference"]`） |
+| Cargo Workspace | 完成 | `Cargo.toml`（`members = ["crates/nature-core", "tools/archcheck"]`） |
 | 工具链固定 | 完成 | `rust-toolchain.toml`（1.95.0 + `clippy` / `rustfmt`） |
 | Contracts 类型与 Trait | 完成 | `crates/nature-core/src/contracts/` |
 | 强类型 `AgentEvent` | 完成 | `contracts/events.rs`（内部标签序列化） |
@@ -257,4 +257,3 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   `Cargo.toml` 的 `phase` 与 `tools/archcheck` 的 `PHASE_SCOPES` 一起改到位（否则架构检查会拒绝）。
 - **规格优先**：实现与规格冲突时先改规格（同 PR），不得在代码里静默偏离。
 - **不伪造验证**：未运行的检查必须明说；脚本化夹具通过不代表真实 Engine / 宿主已验证。
-- **快照只读**：`reference/mate/` 只在移植时读取，不就地修改，也不参与编译与检查。

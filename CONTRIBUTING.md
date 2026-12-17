@@ -17,7 +17,6 @@
 | 事实纠错 / 文档改进 | 直接提 PR，说明依据（链接到规格章节或实测结果） |
 | 规格歧义或漏洞 | 提 issue，引用具体章节（如 `spec §9.3`），说明歧义点与建议修法 |
 | 代码贡献 | 先开 issue 对齐目标 Phase 与验收项，再提 PR |
-| 借用 `reference/mate/` 的实现 | 先在 PR 中说明落点与改造点，快照只读，复制到 `crates/` 后修改 |
 | 安全问题 | **不要**公开 issue，按 [SECURITY.md](SECURITY.md) 私下报告 |
 
 协作规则以 [AGENTS.md](AGENTS.md) 为单一事实源（AI 宿主共用，`CLAUDE.md` 仅导入它）；评审按 [REVIEW.md](REVIEW.md) 执行；PR 按 [.github/pull_request_template.md](.github/pull_request_template.md) 填写，含 AI 使用声明。
@@ -44,7 +43,7 @@
 workspace 已落地（`Cargo.toml` + `crates/nature-core`），提交代码时遵循以下约定：
 
 - `cargo fmt --all -- --check` 无差异；`cargo clippy --locked --workspace --all-targets -- -D warnings` 无告警。
-- 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与 `// SPDX-License-Identifier: Apache-2.0`（完整正文见 `LICENSE`）；从 mate 移植的文件保留原 OceanBase 版权头，并注明 `derived from Mate pc-mate/src/<path>` 与改动摘要，同时在 `NOTICE` 登记。
+- 新增文件头两行：`// Copyright (c) 2026 nature Authors.` 与 `// SPDX-License-Identifier: Apache-2.0`（完整正文见 `LICENSE`）。
 - 公共 API 必须有文档注释；涉及审批、权限、凭据、恢复的分支必须注明强制点与失败语义。
 - 错误分类明确：领域错误用 `thiserror`，边界层用 `anyhow` 补充上下文；不用字符串匹配传递控制流。
 - 外部副作用必须遵循规格 §11.5 的持久化顺序：先提交 `Executing`，才能调用；结果未知进入 `Unknown`，不自动重放。

@@ -1,28 +1,7 @@
 nature
 Copyright 2026 nature Authors
 
-This product includes software developed at OceanBase
-(https://github.com/oceanbase), originally published as the `pc-mate`
-application crate in the PowerContext project.
-
-The `reference/mate/` directory is an unmodified source snapshot of the Mate
-project (92 files, 55 Rust sources), licensed under the Apache License,
-Version 2.0. Excluded from the snapshot: `target/` (build artifacts), `.git/`
-and `.workbuddy/`. See:
-
-- `reference/mate/LICENSE` — full license text
-- `reference/mate/NOTICE` — upstream provenance (PowerContext / `pc-mate`,
-  commit 33d5bd32e85cb43f093f503a104e9997a8d4b954)
-- `reference/README.md` — snapshot scope and non-compilation rules
-- `docs/MIGRATION.md` — how the snapshot was taken and how to verify it
-
-Repository-level files adapted from the Mate repository (README, AGENTS.md,
-CONTRIBUTING.md, REVIEW.md, SECURITY.md, CHANGELOG.md, the `.github/`
-templates and `rust-toolchain.toml`) were rewritten for nature; they are not
-copies of upstream text and remain under the licenses stated in this repository.
-
-Files ported from the snapshot into `crates/` keep their original OceanBase
-copyright and Apache-2.0 header, and are listed here:
-
-- (none yet — append one line per ported file, with its `pc-mate/src/<path>`
-  origin)
+Some repository-level files were adapted with reference to software developed
+at OceanBase (https://github.com/oceanbase), originally published as the
+`pc-mate` application crate in the PowerContext project. They were rewritten
+for nature and remain under the licenses stated in this repository.

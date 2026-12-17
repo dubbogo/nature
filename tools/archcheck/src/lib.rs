@@ -854,7 +854,7 @@ fn render(report: &Report, phase: u32) -> Outcome {
         let _ = writeln!(
             stdout,
             "architecture check passed: {} source files, {} layer dependency edges; \
-             contracts/ purity, Phase {phase} dependency scope and workspace exclude all match the spec",
+             contracts/ purity and Phase {phase} dependency scope match the spec",
             report.files,
             report.edges.len()
         );
@@ -2125,16 +2125,8 @@ fn check_workspace_manifest(report: &mut Report, root_manifest: &Path) {
             .unwrap_or_default()
     };
 
-    let exclude = string_list("exclude");
     let members = string_list("members");
 
-    if !exclude.iter().any(|item| item == "reference") {
-        report.fail(
-            "root Cargo.toml must set exclude = [\"reference\"], otherwise cargo treats the \
-             snapshot as a stray package"
-                .to_string(),
-        );
-    }
     if members.iter().any(|item| item.contains("reference")) {
         report.fail("reference/ must not appear in workspace members".to_string());
     }

@@ -2,8 +2,7 @@
 # Rust / Cargo
 # ============================================================
 
-# Cargo 构建产物（不锚定根目录：任何层级的 target/ 都不入库，
-# 包括 reference/mate/ 下一旦有人在快照里跑过 cargo 产生的 target/）
+# Cargo 构建产物（不锚定根目录：任何层级的 target/ 都不入库）
 target/
 debug/
 
