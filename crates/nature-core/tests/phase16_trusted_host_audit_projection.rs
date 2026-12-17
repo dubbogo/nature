@@ -367,6 +367,160 @@ async fn pagination_is_stable_and_cursors_are_opaque() {
 }
 
 #[tokio::test]
+async fn cursors_resolve_across_many_page_windows() {
+    let temp = TempDir::new().expect("temporary directory");
+    let repository = sqlite_repository(&temp.path().join("nature.db")).await;
+    for attempt_id in ["a1", "a2", "a3", "a4", "a5", "a6"] {
+        repository
+            .reserve(request(attempt_id))
+            .await
+            .expect("reserve");
+    }
+
+    let mut cursor = None;
+    for expected in [["a1", "a2"], ["a3", "a4"], ["a5", "a6"]] {
+        let page = repository
+            .audit_page(RetentionAuditPageQuery {
+                cursor,
+                page_size: 2,
+            })
+            .await
+            .expect("audit page");
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|record| record.attempt_id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        cursor = page.next_page;
+    }
+    assert!(cursor.is_none());
+}
+
+#[tokio::test]
+async fn existing_database_is_migrated_to_stored_cursor_tokens() {
+    let temp = TempDir::new().expect("temporary directory");
+    let path = temp.path().join("nature.db");
+    let pool = open(&path).await.expect("open initial pool");
+    let phase13_migrations = sqlx::migrate!("./migrations");
+    let phase13_migrations = sqlx::migrate::Migrator {
+        migrations: phase13_migrations
+            .migrations
+            .iter()
+            .filter(|migration| migration.version < 8)
+            .cloned()
+            .collect(),
+        ..phase13_migrations
+    };
+    phase13_migrations
+        .run(&pool)
+        .await
+        .expect("run Phase 13 migrations");
+    sqlx::query(
+        "INSERT INTO retention_orchestration_attempts
+         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+         VALUES ('m-legacy-attempt', 'HostHeldPayloadReferences',
+                 'target-selection-binding', 'Completed')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed legacy row");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply cursor migration");
+    let stored_token: Option<String> = sqlx::query_scalar(
+        "SELECT retention_audit_cursor_token
+         FROM retention_orchestration_attempts WHERE attempt_id = ?",
+    )
+    .bind("m-legacy-attempt")
+    .fetch_one(&pool)
+    .await
+    .expect("read stored cursor token");
+
+    assert_eq!(stored_token.as_deref(), None);
+
+    let repository = SqliteRetentionOrchestrationRepository::new(pool);
+    for attempt_id in ["a-new-attempt", "z-new-attempt"] {
+        repository
+            .reserve(request(attempt_id))
+            .await
+            .expect("reserve a row with a stored token");
+    }
+    let page = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: None,
+            page_size: 2,
+        })
+        .await
+        .expect("first audit page");
+    assert_eq!(page.records[1].attempt_id.as_str(), "m-legacy-attempt");
+    let legacy_cursor = page.next_page.expect("cursor pointing at the legacy row");
+    assert_eq!(
+        legacy_cursor.token,
+        retention_audit_cursor_token("m-legacy-attempt")
+    );
+
+    let second = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: Some(legacy_cursor),
+            page_size: 1,
+        })
+        .await
+        .expect("second audit page");
+    assert_eq!(second.records[0].attempt_id.as_str(), "z-new-attempt");
+    assert!(second.next_page.is_none());
+
+    let unmatched = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: Some(RetentionAuditCursor {
+                token: retention_audit_cursor_token("missing-attempt"),
+            }),
+            page_size: 1,
+        })
+        .await
+        .expect_err("unmatched token must not resolve to a legacy row");
+    assert_eq!(
+        unmatched.to_string(),
+        "operation precondition failed: retention audit cursor token does not match an ordering key"
+    );
+}
+
+#[tokio::test]
+async fn single_page_cursors_cross_the_second_page_boundary() {
+    let temp = TempDir::new().expect("temporary directory");
+    let repository = sqlite_repository(&temp.path().join("nature.db")).await;
+    for attempt_id in ["a1", "a2", "a3", "a4", "a5"] {
+        repository
+            .reserve(request(attempt_id))
+            .await
+            .expect("reserve");
+    }
+
+    let mut cursor = None;
+    for expected in ["a1", "a2", "a3", "a4", "a5"] {
+        let page = repository
+            .audit_page(RetentionAuditPageQuery {
+                cursor,
+                page_size: 1,
+            })
+            .await
+            .expect("audit page");
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|record| record.attempt_id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+        cursor = page.next_page;
+    }
+    assert!(cursor.is_none());
+}
+
+#[tokio::test]
 async fn negative_completion_time_fails_closed() {
     let temp = TempDir::new().expect("temporary directory");
     let path = temp.path().join("nature.db");
@@ -374,9 +528,12 @@ async fn negative_completion_time_fails_closed() {
     let pool = open(&path).await.expect("open verification pool");
     sqlx::query(
         "INSERT INTO retention_orchestration_attempts
-         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+         (attempt_id, sanitized_plan, target_selection_digest,
+          retention_audit_cursor_token, reserved_state)
          VALUES ('attempt', 'HostHeldPayloadReferences',
-                 'target-selection-binding', 'Reserved')",
+                 'target-selection-binding',
+                 '9f2e5ac37f0e02fa4a25df1d94d58c4b018e69c2',
+                 'Reserved')",
     )
     .execute(&pool)
     .await

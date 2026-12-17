@@ -122,6 +122,11 @@ fn app(
 }
 
 async fn send(app: axum::Router, uri: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send_response(app, uri).await;
+    (status, body)
+}
+
+async fn send_response(app: axum::Router, uri: &str) -> (StatusCode, String, Value) {
     let response = app
         .oneshot(
             Request::get(uri)
@@ -131,6 +136,11 @@ async fn send(app: axum::Router, uri: &str) -> (StatusCode, Value) {
         .await
         .expect("dispatch request");
     let status = response.status();
+    let content_type = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .map(|value| value.to_str().expect("content type").to_owned())
+        .expect("response content type");
     let body = response
         .into_body()
         .collect()
@@ -139,6 +149,7 @@ async fn send(app: axum::Router, uri: &str) -> (StatusCode, Value) {
         .to_bytes();
     (
         status,
+        content_type,
         serde_json::from_slice(&body).expect("decode response body"),
     )
 }
@@ -308,5 +319,99 @@ async fn a05_repository_failure_is_reported_as_service_unavailable() {
 
     assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.1, json!({"error": "service_unavailable"}));
+    assert_eq!(repository.audit_calls.lock().expect("audit lock").len(), 1);
+}
+
+#[tokio::test]
+async fn a06_malformed_queries_are_generic_invalid_requests_after_authorization() {
+    let (app, repository) = app(
+        true,
+        RecordingAuditRepository {
+            audit_calls: Mutex::new(Vec::new()),
+            submissions: Mutex::new(Vec::new()),
+            output: audit_page(),
+            error: Mutex::new(None),
+        },
+    );
+    for query in [
+        "",
+        "?page_size=abc",
+        "?page_size=1.5",
+        "?page_size=-1",
+        "?page_size=99999999999999999999",
+    ] {
+        let response = send_response(
+            app.clone(),
+            &format!("/api/trusted-host/retention-orchestration/audit{query}"),
+        )
+        .await;
+        let (status, content_type, body) = response;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, json!({"error": "invalid_request"}));
+    }
+    assert!(
+        repository
+            .audit_calls
+            .lock()
+            .expect("audit lock")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a07_unauthorized_malformed_query_reaches_neither_projection_nor_repository() {
+    let (app, repository) = app(
+        false,
+        RecordingAuditRepository {
+            audit_calls: Mutex::new(Vec::new()),
+            submissions: Mutex::new(Vec::new()),
+            output: audit_page(),
+            error: Mutex::new(None),
+        },
+    );
+    let response = send_response(
+        app,
+        "/api/trusted-host/retention-orchestration/audit?page_size=abc",
+    )
+    .await;
+    let (status, content_type, body) = response;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(content_type, "application/json");
+    assert_eq!(body, json!({"error": "unauthorized"}));
+    assert!(
+        repository
+            .audit_calls
+            .lock()
+            .expect("audit lock")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a08_audit_corruption_is_non_retryable_and_sanitized() {
+    let (app, repository) = app(
+        true,
+        RecordingAuditRepository {
+            audit_calls: Mutex::new(Vec::new()),
+            submissions: Mutex::new(Vec::new()),
+            output: audit_page(),
+            error: Mutex::new(Some(StorageError::Corrupt {
+                reason: "internal storage details".to_owned(),
+            })),
+        },
+    );
+    let response = send(
+        app,
+        "/api/trusted-host/retention-orchestration/audit?page_size=1",
+    )
+    .await;
+    assert_eq!(
+        response,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "service_unavailable"})
+        )
+    );
     assert_eq!(repository.audit_calls.lock().expect("audit lock").len(), 1);
 }

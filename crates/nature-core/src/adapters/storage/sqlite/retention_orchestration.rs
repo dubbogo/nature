@@ -53,12 +53,14 @@ impl RetentionOrchestrationRepository for SqliteRetentionOrchestrationRepository
         let Some((stored_plan, stored_digest, stored_state)) = stored else {
             sqlx::query(
                 "INSERT INTO retention_orchestration_attempts
-                 (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
-                 VALUES (?, ?, ?, 'Reserved')",
+                 (attempt_id, sanitized_plan, target_selection_digest,
+                  retention_audit_cursor_token, reserved_state)
+                 VALUES (?, ?, ?, ?, 'Reserved')",
             )
             .bind(request.attempt_id.as_str())
             .bind(&request.sanitized_plan)
             .bind(&request.target_selection_digest)
+            .bind(retention_audit_cursor_token(request.attempt_id.as_str()))
             .execute(&mut *transaction)
             .await
             .map_err(busy_as_conflict)?;
@@ -201,33 +203,38 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
             None => Ok(None),
             Some(cursor) => {
                 validate_retention_audit_cursor_token(&cursor.token)?;
-                let candidate_count = i64::try_from(query.page_size + 1).map_err(|_| {
-                    StorageError::PreconditionFailed {
-                        reason: "retention audit page size exceeds SQLite integer range".to_owned(),
-                    }
-                })?;
-                let candidates = sqlx::query_scalar::<_, String>(
-                    r#"
-                    SELECT attempt_id FROM retention_orchestration_attempts
-                    ORDER BY attempt_id ASC
-                    LIMIT ? OFFSET ?
-                    "#,
+                let stored_token = sqlx::query_scalar::<_, String>(
+                    "SELECT attempt_id FROM retention_orchestration_attempts
+                     WHERE retention_audit_cursor_token = ?
+                     ORDER BY attempt_id ASC
+                     LIMIT 1",
                 )
-                .bind(candidate_count)
-                .bind(0)
-                .fetch_all(&self.pool)
+                .bind(&cursor.token)
+                .fetch_optional(&self.pool)
                 .await
                 .map_err(busy_as_conflict)?;
-                candidates
-                    .into_iter()
-                    .find(|attempt_id| retention_audit_cursor_token(attempt_id) == cursor.token)
-                    .map(|attempt_id| Ok(Some(attempt_id)))
-                    .unwrap_or_else(|| {
-                        Err(StorageError::PreconditionFailed {
+                if let Some(attempt_id) = stored_token {
+                    Ok(Some(attempt_id))
+                } else {
+                    // Rows that predate migration 0008 have no stored token. Resolve them
+                    // in memory instead of writing from this read-only projection.
+                    let legacy_attempt_ids = sqlx::query_scalar::<_, String>(
+                        "SELECT attempt_id FROM retention_orchestration_attempts
+                         WHERE retention_audit_cursor_token IS NULL
+                         ORDER BY attempt_id ASC",
+                    )
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(busy_as_conflict)?;
+                    legacy_attempt_ids
+                        .into_iter()
+                        .find(|attempt_id| retention_audit_cursor_token(attempt_id) == cursor.token)
+                        .map(Some)
+                        .ok_or(StorageError::PreconditionFailed {
                             reason: "retention audit cursor token does not match an ordering key"
                                 .to_owned(),
                         })
-                    })
+                }
             }
         }?;
 
