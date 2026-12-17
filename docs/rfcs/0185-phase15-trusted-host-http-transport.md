@@ -38,9 +38,9 @@ authority, target selection, deletion, or side effects.
 
 # Reference-level explanation
 
-The transport should live in `adapters/http/` and use the existing Axum dependency. It should
-depend on the Phase 14 runtime API and domain request/response contracts, not directly on the
-SQLite repository.
+The transport should live in `runtime/` and use the existing Axum dependency. It composes the
+Phase 14 runtime API and domain request/response contracts, not directly on the SQLite
+repository. Keeping it out of `adapters/http/` prevents an adapters-to-runtime dependency.
 
 Authentication and authorization are host-owned. A host supplies an extractor or middleware
 that validates its own trust mechanism and constructs `TrustedHostAuthorization` only on
