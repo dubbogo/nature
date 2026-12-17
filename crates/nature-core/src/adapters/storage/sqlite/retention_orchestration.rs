@@ -201,13 +201,24 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
             None => Ok(None),
             Some(cursor) => {
                 validate_retention_audit_cursor_token(&cursor.token)?;
-                let ordering_keys = sqlx::query_scalar::<_, String>(
-                    "SELECT attempt_id FROM retention_orchestration_attempts ORDER BY attempt_id",
+                let candidate_count = i64::try_from(query.page_size + 1).map_err(|_| {
+                    StorageError::PreconditionFailed {
+                        reason: "retention audit page size exceeds SQLite integer range".to_owned(),
+                    }
+                })?;
+                let candidates = sqlx::query_scalar::<_, String>(
+                    r#"
+                    SELECT attempt_id FROM retention_orchestration_attempts
+                    ORDER BY attempt_id ASC
+                    LIMIT ? OFFSET ?
+                    "#,
                 )
+                .bind(candidate_count)
+                .bind(0)
                 .fetch_all(&self.pool)
                 .await
                 .map_err(busy_as_conflict)?;
-                ordering_keys
+                candidates
                     .into_iter()
                     .find(|attempt_id| retention_audit_cursor_token(attempt_id) == cursor.token)
                     .map(|attempt_id| Ok(Some(attempt_id)))
@@ -225,7 +236,7 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
                 r#"
             SELECT attempts.attempt_id, attempts.sanitized_plan,
                    attempts.target_selection_digest,
-                   reserved_state, outcome, completed_at
+                   attempts.reserved_state, outcomes.outcome, outcomes.completed_at
             FROM retention_orchestration_attempts AS attempts
             LEFT JOIN retention_orchestration_outcomes AS outcomes
               ON outcomes.attempt_id = attempts.attempt_id
@@ -265,7 +276,13 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
                         reservation_decision: parse_state(&state)?,
                         outcome: outcome.map(|value| parse_outcome(&value)).transpose()?,
                         completed_at_millis: completed_at
-                            .and_then(|value| u64::try_from(value).ok()),
+                            .map(|value| {
+                                u64::try_from(value).map_err(|_| StorageError::Corrupt {
+                                    reason: "retention audit completion time is negative"
+                                        .to_owned(),
+                                })
+                            })
+                            .transpose()?,
                         schema_version: RETENTION_AUDIT_SCHEMA_VERSION,
                     })
                 },

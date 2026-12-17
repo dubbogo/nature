@@ -297,6 +297,7 @@ async fn pagination_is_stable_and_cursors_are_opaque() {
         ["attempt-1", "attempt-2"]
     );
     let cursor = first.next_page.expect("next page cursor");
+    let first_cursor_token = cursor.token.clone();
     assert_ne!(cursor.token, "attempt-2");
     assert_eq!(cursor.token, retention_audit_cursor_token("attempt-2"));
 
@@ -316,6 +317,9 @@ async fn pagination_is_stable_and_cursors_are_opaque() {
         ["attempt-3"]
     );
     assert!(second.next_page.is_none());
+    let stale_cursor = RetentionAuditCursor {
+        token: first_cursor_token,
+    };
 
     let invalid = repository
         .audit_page(RetentionAuditPageQuery {
@@ -343,6 +347,59 @@ async fn pagination_is_stable_and_cursors_are_opaque() {
     assert_eq!(
         unknown.to_string(),
         "operation precondition failed: retention audit cursor token does not match an ordering key"
+    );
+
+    let stale = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: Some(stale_cursor),
+            page_size: 1,
+        })
+        .await
+        .expect("stale cursor is bounded by the first page");
+    assert_eq!(
+        stale
+            .records
+            .iter()
+            .map(|record| record.attempt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["attempt-3"]
+    );
+}
+
+#[tokio::test]
+async fn negative_completion_time_fails_closed() {
+    let temp = TempDir::new().expect("temporary directory");
+    let path = temp.path().join("nature.db");
+    let repository = sqlite_repository(&path).await;
+    let pool = open(&path).await.expect("open verification pool");
+    sqlx::query(
+        "INSERT INTO retention_orchestration_attempts
+         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+         VALUES ('attempt', 'HostHeldPayloadReferences',
+                 'target-selection-binding', 'Reserved')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert attempt");
+    sqlx::query(
+        "INSERT INTO retention_orchestration_outcomes
+         (attempt_id, outcome, failure_reason, completed_at)
+         VALUES ('attempt', 'Unknown', NULL, -1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert corrupt outcome");
+
+    let error = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: None,
+            page_size: 10,
+        })
+        .await
+        .expect_err("negative completion time");
+    assert_eq!(
+        error.to_string(),
+        "storage corruption: retention audit completion time is negative"
     );
 }
 
