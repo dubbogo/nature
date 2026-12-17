@@ -190,8 +190,9 @@ impl ServiceLifecycle {
         });
 
         shutdown.cancelled().await;
-        // One deadline covers background tasks, the HTTP server and the hooks: a task that
-        // ignores its token must not keep the process alive past the configured bound.
+        // Background tasks and the HTTP server share one deadline: a task that ignores its
+        // token must not keep the process alive past the configured bound. The hooks reuse
+        // that deadline unless a forced stop consumed it (see below).
         let deadline = tokio::time::Instant::now() + self.shutdown_timeout;
         self.ingress.cancel();
         background.cancel();
