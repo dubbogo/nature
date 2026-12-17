@@ -5,7 +5,8 @@
 //!
 //! The service starts runtime work only after the HTTP listener is bound, so a failed bind cannot
 //! leave watchdogs running against no ingress. Shutdown runs in the reverse order: stop ingress,
-//! stop background work, and then run resource-release hooks within one bounded budget.
+//! stop background work, wait for aborted tasks, and then run resource-release hooks; every
+//! stage has a bounded budget so shutdown can never hang.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -197,7 +198,7 @@ impl ServiceLifecycle {
         self.ingress.cancel();
         background.cancel();
         let mut exceeded = false;
-        let mut aborted: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut aborted: Vec<(usize, tokio::task::JoinHandle<()>)> = Vec::new();
         let mut server_aborted = false;
         for (index, mut handle) in handles.into_iter().enumerate() {
             if tokio::time::timeout_at(deadline, &mut handle)
@@ -209,7 +210,7 @@ impl ServiceLifecycle {
                     "background task exceeded the shutdown deadline; aborting it"
                 );
                 handle.abort();
-                aborted.push(handle);
+                aborted.push((index, handle));
                 exceeded = true;
             }
         }
@@ -224,37 +225,42 @@ impl ServiceLifecycle {
             exceeded = true;
         }
 
-        let hooks = self.hooks;
-        // Resource release still has to happen after a forced stop, so it gets a fresh bounded
-        // budget once the shared deadline is gone; shutdown stays bounded by twice the timeout.
-        let hooks_deadline = if exceeded {
-            tokio::time::Instant::now() + self.shutdown_timeout
-        } else {
-            deadline
+        // After a forced stop every remaining stage gets its own bounded budget, so a stage
+        // that cannot finish (a task blocked in user code) cannot starve the next one:
+        // shutdown stays bounded by three times the timeout (stop, cancellation drain, hooks).
+        let fresh = |exceeded: bool| {
+            if exceeded {
+                tokio::time::Instant::now() + self.shutdown_timeout
+            } else {
+                deadline
+            }
         };
         // `abort()` only schedules cancellation: the task stops at its next yield and runs
-        // its destructors afterwards. Wait for every aborted handle inside the hook budget so
-        // a hook never releases a resource a task is still dropping.
-        for (index, mut handle) in aborted.into_iter().enumerate() {
-            if tokio::time::timeout_at(hooks_deadline, &mut handle)
+        // its destructors afterwards. Wait for every aborted handle so a hook never releases
+        // a resource a task is still dropping.
+        let drain_deadline = fresh(exceeded);
+        for (index, mut handle) in aborted {
+            if tokio::time::timeout_at(drain_deadline, &mut handle)
                 .await
                 .is_err()
             {
                 tracing::error!(
                     task = index,
-                    "aborted background task did not finish within the hook budget"
+                    "aborted background task did not finish within the drain budget"
                 );
                 exceeded = true;
             }
         }
         if server_aborted
-            && tokio::time::timeout_at(hooks_deadline, &mut server)
+            && tokio::time::timeout_at(drain_deadline, &mut server)
                 .await
                 .is_err()
         {
-            tracing::error!("aborted HTTP server did not finish within the hook budget");
+            tracing::error!("aborted HTTP server did not finish within the drain budget");
             exceeded = true;
         }
+        let hooks = self.hooks;
+        let hooks_deadline = fresh(exceeded);
         let completed = tokio::time::timeout_at(hooks_deadline, async {
             for hook in &hooks {
                 hook.shutdown().await;

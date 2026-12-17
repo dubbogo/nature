@@ -299,3 +299,45 @@ async fn a08_hooks_run_only_after_aborted_tasks_are_dropped() {
         "resource-release hooks must not race the destructor of an aborted task"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shutdown = CancellationToken::new();
+    let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
+        .with_shutdown_timeout(Duration::from_millis(200))
+        .unwrap()
+        // Blocks a worker thread in user code: abort() cannot stop it before it returns.
+        .with_task(|_token| {
+            Box::pin(async move {
+                std::thread::sleep(Duration::from_millis(1500));
+            })
+        })
+        // A realistic hook awaits its own I/O; it must get a budget after the drain.
+        .with_hook(Arc::new(RecordingHook {
+            steps: steps.clone(),
+            delay: Some(Duration::from_millis(50)),
+        }));
+
+    let run = tokio::spawn(service.serve(bind, shutdown.clone()));
+    shutdown.cancel();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("shutdown stays bounded")
+        .expect("service task");
+    assert!(matches!(
+        result,
+        Err(nature_core::runtime::service_lifecycle::ServiceLifecycleError::ShutdownTimeout)
+    ));
+    assert_eq!(
+        *steps.lock().expect("record shutdown step"),
+        vec!["hook"],
+        "hooks must still get their own budget after the cancellation drain is exhausted"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "a task blocked in user code must not extend shutdown past the bound"
+    );
+}

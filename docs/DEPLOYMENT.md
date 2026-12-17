@@ -102,8 +102,9 @@ Invoke-RestMethod http://127.0.0.1:8080/readyz
 ## 回滚
 
 1. 停止进程并发送 Ctrl+C，等待 graceful shutdown timeout（`NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS`，默认 10 秒）。
-   若后台任务或 HTTP 服务超过该期限被强制中止，资源释放钩子会再获得一份同样长度的有界预算，
-   整个停机最多约为 2 倍 timeout，并以非零退出码报告 `ShutdownTimeout`；运维脚本的等待上限应按此设置。
+   若后台任务或 HTTP 服务超过该期限被强制中止，等待被中止任务完成取消、以及资源释放钩子
+   各自再获得一份同样长度的有界预算，整个停机最多约为 3 倍 timeout，并以非零退出码报告
+   `ShutdownTimeout`；运维脚本的等待上限应按此设置。
 2. 不要删除 `NATURE_DATA_DIR`；SQLite 数据、Memory 和 Worktree 都在该目录下。
 3. 替换二进制为上一个已验收提交的构建产物。
 4. 用旧二进制重启并检查 `/healthz`、`/readyz`。
