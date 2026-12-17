@@ -963,6 +963,90 @@ pub trait RetentionOrchestrationOutcomeRepository: Send + Sync {
         &self,
         attempt_id: &RetentionExecutionAttemptId,
     ) -> Result<Option<RetentionOrchestrationStatus>, StorageError>;
+
+    /// Returns one stable, sanitized audit page (spec Phase 16).
+    ///
+    /// The query is read-only. Implementations must reject invalid cursors and page sizes
+    /// without falling back to the first page.
+    async fn audit_page(
+        &self,
+        query: RetentionAuditPageQuery,
+    ) -> Result<RetentionAuditPage, StorageError>;
+}
+
+/// Opaque cursor for the trusted-host audit projection.
+///
+/// The token is a SHA-256 digest of a stable ordering key. It contains no credentials, raw
+/// target paths, failure evidence, readable plans, or other host-owned material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionAuditCursor {
+    /// Opaque digest of the exclusive ordering key.
+    pub token: String,
+}
+
+/// Validated query for one trusted-host audit projection page (spec Phase 16).
+///
+/// `cursor` is `None` for the first page. Otherwise it identifies the next stable ordering
+/// key and was previously produced by a repository as an opaque cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionAuditPageQuery {
+    /// Exclusive lower bound for stable attempt ordering.
+    pub cursor: Option<RetentionAuditCursor>,
+    /// Exact number of records requested.
+    pub page_size: usize,
+}
+
+impl RetentionAuditPageQuery {
+    /// Validates the explicit pagination boundary before any repository access.
+    ///
+    /// Invalid cursors and page sizes must be rejected rather than silently reset to the
+    /// first page.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.page_size == 0 || self.page_size > RETENTION_AUDIT_MAX_PAGE_SIZE {
+            return Err(StorageError::PreconditionFailed {
+                reason: "retention audit page_size is out of range".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Maximum number of records returned by one trusted-host audit page.
+pub const RETENTION_AUDIT_MAX_PAGE_SIZE: usize = 100;
+
+/// Schema version carried by every Phase 16 audit record.
+pub const RETENTION_AUDIT_SCHEMA_VERSION: &str = "1";
+
+/// Sanitized audit projection of one persisted retention orchestration attempt (spec Phase 16).
+///
+/// The record exposes only durable binding digests and explicit orchestration facts. It
+/// must never include raw plans, raw targets, credentials, host authorization details, or
+/// failure evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionAuditRecord {
+    /// Stable attempt identifier.
+    pub attempt_id: RetentionExecutionAttemptId,
+    /// SHA-256 digest of the persisted sanitized plan binding.
+    pub sanitized_plan_digest: String,
+    /// SHA-256 digest of the persisted target-selection binding.
+    pub target_selection_digest: String,
+    /// Durable reservation decision persisted by Phase 13.
+    pub reservation_decision: RetentionOrchestrationState,
+    /// First explicit persisted outcome, if one exists.
+    pub outcome: Option<RetentionExecutionOutcome>,
+    /// Explicit outcome completion time in epoch milliseconds.
+    pub completed_at_millis: Option<u64>,
+    /// Projection schema version.
+    pub schema_version: &'static str,
+}
+
+/// One stable page of sanitized retention audit records (spec Phase 16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionAuditPage {
+    /// Audit records in ascending stable attempt order.
+    pub records: Vec<RetentionAuditRecord>,
+    /// Opaque cursor for the next page, when more records may exist.
+    pub next_page: Option<RetentionAuditCursor>,
 }
 
 impl RetentionExecutionResultInput {
