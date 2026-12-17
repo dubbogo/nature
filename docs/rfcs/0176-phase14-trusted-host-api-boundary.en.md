@@ -1,13 +1,13 @@
 ---
-title: "RFC 0129: Phase 14 — Trusted Host API Boundary"
+title: "RFC 0176: Phase 14 — Trusted Host API Boundary"
 description: "RFC proposal: define a trusted API boundary for durable host orchestration persistence."
 ---
 
-English | [简体中文](0129-phase14-trusted-host-api-boundary.md)
+English | [简体中文](0176-phase14-trusted-host-api-boundary.md)
 
 - Proposal Name: `phase14_trusted_host_api_boundary`
 - Start Date: 2026-12-17
-- RFC PR: [dubbogo/nature#PLACEHOLDER](https://github.com/dubbogo/nature/pull/PLACEHOLDER)
+- RFC PR: [dubbogo/nature#176](https://github.com/dubbogo/nature/pull/176)
 - Tracking Issue: [dubbogo/nature#172](https://github.com/dubbogo/nature/issues/172)
 
 # Summary
