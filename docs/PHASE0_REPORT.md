@@ -18,7 +18,7 @@
 | 规格 | `docs/PROJECT_SPEC.md`（位置未挪动） |
 | 架构与实施文档 | `ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md` |
 | 协作规则 | `AGENTS.md`（`CLAUDE.md` 只导入它） |
-| 运行期目录占位 | `workspace/.gitkeep` + `.gitignore`（`/workspace/*` 只留占位文件） |
+| 运行期目录边界 | `.gitignore`（`/workspace/*` 不入库；数据目录由应用启动时创建） |
 | 许可证与归属 | `LICENSE`（Apache-2.0）、`NOTICE`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md` |
 | 变更记录 | `CHANGELOG.md` |
 

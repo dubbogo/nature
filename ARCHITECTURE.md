@@ -142,7 +142,7 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 - 数据目录：优先 `NATURE_DATA_DIR`，否则 `~/.nature/workspace`；数据库路径 `${data_dir}/nature.db`；
 - Engine 路由：`NATURE_ENGINE_CHAT` / `NATURE_ENGINE_TASK`（以及可选的 `*_FALLBACK_*`），非法 id 在加载期报错；
 - 模型供应商：`NATURE_LLM_BASE_URL` / `NATURE_LLM_MODEL` / `NATURE_LLM_API_KEY_ENV` / `NATURE_LLM_PROVIDER`，端点与模型必须成对出现；
-- 仓库内的 `workspace/` 只是本地开发占位目录，不是生产默认值；
+- 本地开发显式指定的 `workspace/` 可作为数据目录，但运行数据不入库；
 - 测试一律用 `tempfile::TempDir`，不碰用户默认目录。
 
 配置文件（TOML/JSON）的解析等到确实需要时再引入；当前阶段不为此添加依赖，引入时按规格 §15.2 走依赖相位化。
