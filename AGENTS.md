@@ -6,24 +6,13 @@
 
 ## 当前状态
 
-- **Phase 0～17 已交付**：`crates/nature-core` 已有契约层（`contracts/`）、
-  Task 状态机（`domain/task_fsm.rs`）、EffortRouter（`kernel/effort_router.rs`）、引擎路由策略
-  （`kernel/routing.rs`）、工具名归一化（`kernel/tool_name.rs`）、fail-closed 权限策略
-  （`kernel/permission.rs`）、Engine 注册表与路由器（`adapters/engines/`）、ACP Engine
-  （`adapters/engines/acp/`，含 `preset` 里的 Claude Code / Codex CLI）、ModelProviderEngine
-  （`adapters/engines/llm/`，OpenAI 兼容流式 + 工具循环）、MCP 与 Scoped Token、配置加载
-  （`bootstrap/config.rs`）、唯一装配点（`bootstrap/composition_root.rs`）与架构门禁二进制。
-  注册表默认登记 `acp:claude-code` 与 `acp:codex`；配置模型供应商时按名称登记（例如
-  `llm:openai:chat` 或 `llm:openai-compatible:chat`）。Phase 3 已交付 Chat / Task 双 Lane
-  （`runtime/chat_pool.rs`、`runtime/chat_lane.rs`、`runtime/task_lane.rs`），Phase 3 收口报告是
-  `docs/PHASE3_REPORT.md`。Phase 4 已交付 SQLite 持久化、锁与审批、Operations Ledger 和
-  启动恢复，收口报告是 `docs/PHASE4_REPORT.md`。Phase 5 已交付 4-slot Context Budget、
-  Markdown Memory、Git 审计、DLP / Forget / Archive、SQLite FTS5 派生索引和 Git Worktree Adapter，
-  收口报告是 `docs/PHASE5_REPORT.md`。Phase 6～17 已按规格 §16 交付，收口报告位于
-  `docs/PHASE6_REPORT.md` 至 `docs/PHASE17_REPORT.md`；真实宿主认证、授权、目标选择、不可逆
-  删除与部署边界仍未实现，详见各阶段收口报告的 `NOT_RUN` 边界。
-- 不要声称某个未落地的模块、Port 实现或能力已存在；`docs/PROJECT_SPEC.md` §16 定义阶段与交付物，
-  §18 是 Phase 0 当时的执行任务与验收命令（规格本身贯穿 Phase 0～17，不随阶段作废）。
+- **Phase 0～17 已完成历史交付；Phase 18 待实施**。各阶段实现与验证边界见
+  `docs/PHASE0_REPORT.md`～`docs/PHASE17_REPORT.md`；Phase 18～22 的新增目标与顺序以
+  `docs/PROJECT_SPEC.md` §16～§17 为准。
+- “契约存在”“库级实现”“生产装配”“真实外部验证”必须分开描述。当前主服务没有装配所有
+  已存在模块；Phase 18 专门收口 Outbox、审批恢复、票据绑定、SSE/监控与 trusted-host Router。
+- 不要声称未装配模块已从主服务可达，也不要把 mock、专项测试或历史报告写成当前生产验证。
+- `docs/PROJECT_SPEC.md` §18 是 Phase 0 的历史执行记录，不是当前阶段指令。
 - 按 §16 顺序实施：**前一阶段验收未通过，不得进入下一阶段**。
 
 ## 目录结构
@@ -51,17 +40,17 @@
 9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
 10. **取消传播**：从 Phase 1 起统一使用 `CancellationToken`，传播到所有长生命周期异步流程（ACP 子进程、ModelProvider 请求与流式响应、Tool Loop、Session 生命周期），并定义取消时的资源清理顺序。Phase 0 不要求实现该机制。
 
-## 阶段边界（当前 Phase 17）
+## 阶段边界（Phase 18 规划，实施入口待门禁扩展）
 
 阶段目标与交付物以规格 §16 为准，依赖允许清单以根 `Cargo.toml` 的
 `[workspace.metadata.nature] phase` 为准；本文件不另维护一份清单，避免两处打架。
 
-- 当前（Phase 17）允许的依赖清单以 `tools/archcheck` 的 `PHASE_SCOPES` 表和规格 §15.2、§16 为准。
-- 当前**不得引入**：尚未到对应阶段且无实际用途的依赖；新增依赖必须先扩展规格并做三处同 PR 同步。
-- 当前**不得实现**：规格未定义的能力，例如新的执行权、调度、目标选择、不可逆删除或公共未认证 API。
+- Phase 18 优先复用现有依赖，只允许实现生产装配与安全闭环；不得提前实现 Phase 19～22。
+- Phase 18 实现开工前，必须先把根 `Cargo.toml`、`PHASE_SCOPES`、规格 §15.2/§16 和对应语料
+  扩展到 Phase 18；不能只改阶段数字。完成前，Phase 18 实现 Issue 保持被该前置条件阻塞。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
-- Phase 0～17 已按顺序交付；后续阶段必须在规格扩展对应边界、依赖清单与验收契约后才能开工，见规格 §16。
+- Phase 18 验收完成前不得进入 Phase 19；后续阶段继续严格顺序推进。
 
 ## 架构门禁（固定门禁）
 
@@ -98,7 +87,8 @@
 
 - 唯一阶段事实来源是根 `Cargo.toml` 的 `[workspace.metadata.nature] phase`；`tools/archcheck` 的 `PHASE_SCOPES` 表按阶段给出**累积**的依赖与 dev-dependency 清单。
 - 缺键 = Phase 0（最严的那一行）：漏写或写回退只会让门禁更严，不会放行后续阶段的依赖。
-- 取值必须是 0～17 的整数，非整数或超出范围都以 `exit 1` 失败，并打印允许的取值集合。
+- 当前门禁实现的取值范围只到 Phase 17；进入 Phase 18 及后续阶段时，必须在同一前置 PR 中扩展
+  允许范围和累计清单。非整数或超出已实现范围都以 `exit 1` 失败，并打印允许集合。
 - 引入新依赖的动作固定为三处同 PR：根 `Cargo.toml` 的 `phase`、`PHASE_SCOPES` 的对应行、规格 §15.2「引入阶段」列/§16 交付物。
 - 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为；`v32_target_dep_denied`、`v33_target_dev_dep_denied`、`v34_build_dep_denied` 钉住三类非顶层依赖表的拒绝，`v35_phase_undeclared` 钉住「未声明阶段回退到 Phase 0」。
 

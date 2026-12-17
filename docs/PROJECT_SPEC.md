@@ -15,7 +15,9 @@
 - Human-in-the-loop 审批与安全恢复。
 - SQLite 事件账本、Outbox 和副作用操作账本。
 - Task 生命周期管理、取消和崩溃恢复。
-- 后续扩展 Context、Memory 和 Worktree。
+- Context、Memory 和 Worktree。
+- 生产装配完整性：规格声明为可运行的能力必须从唯一 Composition Root 接入服务生命周期，并有端到端可达性证据。
+- 可选的 0-Token 外部信号感知、安静优先主动触达与受控能力进化；这些能力在 Phase 19～22 分阶段实现，默认关闭且不得绕过既有权限、审批和副作用账本。
 
 设计原则：
 
@@ -30,7 +32,10 @@
 9. Phase 9 为 Operation Review 定义可信宿主接入契约；认证、授权与身份脱敏由宿主拥有，运行时不新增身份存储或权限模型。
 10. Phase 10 为已核验 Operation 定义宿主拥有的保留与清除契约；脱敏审查身份、脱敏证据引用、核验结论与核验时间是必须保留的最小审计记录。
 11. Phase 11 为 Phase 10 的宿主清除执行定义结果边界；宿主继续拥有目标选择、不可逆删除和失败证据，运行时不自动重试或改写人工核验事实。
-12. Phase 0～11 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+12. Phase 0～22 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+13. Phase 0～17 是已完成的历史交付基线；后续阶段不得通过重写旧阶段定义来掩盖装配或验证缺口。
+14. “契约存在”“库级实现”“生产装配”“真实外部验证”是四种不同状态，文档与收口报告必须分别声明，不得把专项测试通过表述为主服务可达或生产可用。
+15. 主动性默认静默，自我进化默认禁止修改核心源码；任何新能力都必须先经过确定性门控，再进入既有 Permission、Approval、Operation Ledger 和人工核验边界。
 
 ## 2. 总体架构
 
@@ -107,6 +112,29 @@
              v                 v                  v
           SQLite            Event Ledger       Outbox
 ```
+
+Phase 18～22 在上述执行主链之外增加两条受控链路，但不改变既有依赖方向：
+
+```text
+External Sources -> Signal Watcher -> Signal Ledger -> Quiet Gate -> Notice Outbox -> Delivery Adapters
+                                           |
+                                           +-> Inbox / Deferred Queue
+
+Evolution Request -> Tier Classifier -> L1 Skill / L2 Tool / L3 Core
+                                              |          |
+                                              |          +-> Worktree + Approval + Operation Ledger
+                                              +-> Restricted Process
+
+Process Supervisor -> boot identity health check -> one bounded rollback decision -> stop or stable service
+```
+
+约束：
+
+- Signal Watcher、Quiet Gate 和 Evolution 分类只做确定性本地计算，不得为常驻轮询调用模型。
+- Notice Delivery 与任何进化执行都是外部副作用，必须复用 Operations Ledger；崩溃后无法确认结果时进入 `Unknown`，禁止自动重放。
+- L1/L2/L3 是能力变更等级，不替代 §14.1 的 Worktree/受限子进程隔离等级。
+- Process Supervisor 与 Task Watchdog 是两个不同组件：前者监督服务进程启动与版本回退，后者只处理 Task 超时状态迁移。
+- 所有新增生产组件仍只能在 `bootstrap/composition_root.rs` 装配；“模块存在但主服务不可达”不得计为阶段交付完成。
 
 ### 2.2 双引擎
 
@@ -1771,6 +1799,11 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Trusted Host HTTP Transport | 现有 Axum | Phase 15（仅暴露 Phase 14 status / outcome API；不新增 Runtime 执行权或外部副作用） |
 | Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host Audit HTTP Transport | 现有 Axum | Phase 17（仅暴露 Phase 16 审计投影；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
+| Runtime Closure | 现有 Tokio / Axum / SQLite | Phase 18（优先复用现有依赖；补齐 Outbox、审批恢复、SSE、监控与 trusted-host 路由的生产装配） |
+| 0-Token Signal Ingestion | 现有 Tokio / Reqwest / SQLite | Phase 19（目录与 Feed 信号源；如现有 HTTP Client 能满足则不新增依赖） |
+| Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
+| Controlled Evolution | 现有 Worktree / restricted process / approval contracts | Phase 21（L1/L2/L3；默认不允许 L3 自动合并，不新增隐式代码修改权） |
+| Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2152,6 +2185,85 @@ Phase 17 不新增依赖、存储 schema、迁移、认证协议、权限模型�
 目标选择、不可逆删除、失败证据正文、外部副作用、`Unknown` 自动重试、公共未认证
 API、CLI、SDK、签名游标、观测接入或生产部署能力。
 
+### Phase 18：Runtime Closure and Production Wiring
+
+目标：不改变 Phase 0～17 的历史契约，补齐已经声明为可运行能力的生产装配与安全强制链路，建立“库级实现不等于生产可达”的验收边界。
+
+交付：
+
+- Outbox Publisher 接入服务生命周期：启动扫描、有界轮询、失败退避、取消和优雅停机。
+- 一次性执行票据完整绑定：Task、Attempt、Approval、Operation、Session、Tool、Canonical Args、Workdir、Snapshot 与网络权限在签发时持久化，并与 `Pending -> Executing` 同事务消费。
+- Approval 进入等待态的条件更新必须影响恰好一行；批准后的唯一恢复编排入口依次重新抢锁、校验 Worktree、消费票据并进入执行状态。
+- Phase 6 SSE、Runtime Status、Phase 15/17 trusted-host Router 按公开契约接入主服务；未装配的库级能力在文档中明确标记。
+- Composition 级端到端测试，证明公开入口实际到达对应 runtime/repository，并证明绕过路径不可达。
+- 修复 Phase 2 报告占位、Phase 6 失效测试引用、当前阶段元数据及入口文档漂移。
+- Phase 18 收口报告，逐项区分 library、wired、real integration 与 `NOT_RUN`。
+
+Phase 18 不新增主动信号、通知通道、自进化或进程自动回滚；不改变 Phase 0～17 的领域语义，不扩大真实宿主权限。
+
+### Phase 19：0-Token Signal Ingestion
+
+目标：用确定性本地轮询器感知目录与 Feed 变化，不消耗模型 Token，也不直接触发通知或工具副作用。
+
+交付：
+
+- `SignalSourcePort`、`SignalWatcher` 与强类型 `ExternalSignal`。
+- 目录信号源：受控根目录、稳定游标、文件数与单文件大小上限、符号链接逃逸拒绝。
+- Feed 信号源：条件请求、ETag/Last-Modified、8 秒默认超时、响应大小上限、重定向与 SSRF 防护。
+- 轮询周期默认 5 分钟、最小 10 秒；同一 watcher 禁止重入，取消后定时器不得阻塞退出。
+- SQLite signal cursor 与严格去重；重启后不重复生成已确认信号。
+- 0-Token 用量分类，证明 watcher 路径不创建 Engine Session、不调用模型或工具。
+- Phase 19 收口报告。
+
+Phase 19 只产生持久化信号，不发送通知、不自动创建 Task、不修改代码；用户可控 URL 必须经过协议、地址和重定向限制。
+
+### Phase 20：Quiet Proactivity and Crash-Safe Notice Delivery
+
+目标：在默认静默前提下，把持久化信号转换为可审计的 Inbox 或通知意图；任何外部投递都必须可去重、可延迟、可人工关闭且崩溃后不盲重发。
+
+交付：
+
+- 确定性显著度累计与主题级负反馈；默认普通增量 35、紧急增量 100、每次忽略惩罚 15、有效增量下限 5。
+- 四重门控：严格去重、默认 24 小时主题冷却、默认显著度阈值 60、默认 23:00～08:00 静默与每日最多 3 条非紧急通知。
+- 所有默认值可显式配置；非法时区、跨午夜区间、0/负配额和溢出必须 fail-closed。
+- 静默、冷却、配额或阈值未通过时写 Inbox/deferred 事实，不丢信号，也不调用外部通道。
+- Notice Outbox 与按通道持久化状态；调用前记录 `Executing`，重启发现发送中状态转 `Unknown`，禁止自动判定成功或自动重发。
+- 日志、事件和通知摘要执行 DLP，不包含 Prompt、模型输出、凭据或敏感路径。
+- Phase 20 收口报告。
+
+Phase 20 默认不配置任何外部通知通道；具体通道 Adapter 必须分别通过 RFC 定义认证、限流、幂等和失败语义。
+
+### Phase 21：Controlled Evolution L1 / L2 / L3
+
+目标：把能力变更按风险分级，优先在数据目录内完成可审计的 L1/L2 变更；只有必须修改 Runtime 核心时才进入 L3 Worktree 与人工审批流程。
+
+交付：
+
+- L1 Skill：限定数据目录、slug/path 校验、拒绝符号链接、临时文件 + 原子 rename、Git 审计与回滚；不得写产品 `src/`。
+- L2 Tool：文件类型与入口白名单、受限子进程、默认断网、资源/时间上限、验证前后内容摘要一致性、显式注册与撤销。
+- L3 Core：独立 Worktree、固定 stable commit、变更路径策略、fmt/clippy/test/archcheck 多重门禁、人工审批；Runtime 无权自动合并默认分支。
+- 不可变监督边界：L3 不得修改 Phase 22 Supervisor 的策略、稳定锚点或回退记录；策略由 archcheck 语料强制。
+- 所有进化请求、验证结果、人工决定和最终状态进入审计；失败或不确定结果不得静默升级等级。
+- Phase 21 收口报告。
+
+Phase 21 不允许模型自行扩大权限、修改任务契约、关闭安全检查、降低测试断言或自动合并；L3 的 Git 操作只作用于 Runtime 创建的 Worktree，不触碰用户未提交工作。
+
+### Phase 22：Immutable Process Supervisor and Single Bounded Rollback
+
+目标：用独立于业务 Runtime 的最小监督器识别新旧进程假活，并在满足全部可证明条件时执行至多一次受控版本回退；无法证明安全时停止并要求人工处理。
+
+交付：
+
+- 每次启动生成唯一 boot identity；健康响应必须同时证明进程存活、版本/commit 和当前 boot identity。
+- 有界启动探活、显式禁止重定向、旧进程端口占用与工作区租约冲突的独立退出分类；这些冲突不得触发代码回退。
+- 稳定锚点、当前提交、第一父提交、工作区洁净度和 Runtime 管理范围全部匹配时，才允许一次回退。
+- 回退不得删除用户未提交或未跟踪内容；不得对非 Runtime 管理仓库执行 `git reset --hard`。
+- 回退后重新构建/启动只允许一次；稳定版本仍不健康时停止并输出脱敏诊断，禁止重启或回退死循环。
+- Supervisor 源码与依赖边界由 archcheck 强制：不依赖业务 runtime、storage、engine、MCP 或模型 SDK。
+- Phase 22 收口报告。
+
+Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实，不自动重放任何外部副作用，也不替代部署平台的进程管理器。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2437,12 +2549,55 @@ API、CLI、SDK、签名游标、观测接入或生产部署能力。
   Prompt、模型输出或 Session 记录。
 - 真实认证协议、授权系统、TLS、部署入口、生产审计消费与不可逆删除为 `NOT_RUN`。
 
-## 18. Phase 0 执行任务
+### 17.18 Phase 18
 
-当前只执行 Phase 0，不得提前实现 Phase 1～6。
+- Outbox 写入后由真实服务生命周期发布；重复轮询不产生重复外部效果，取消与关闭有界完成。
+- 非 Running Task 进入审批等待必须整体回滚，不写 Approval、撤销、Event、Outbox 或锁释放事实。
+- 每个票据绑定字段发生漂移都必须拒绝；签发、消费与 Operation `Executing` 使用同一持久化事实。
+- 批准恢复必须从生产入口强制执行锁、Worktree、票据和 Operation 检查；任一失败不调用外部工具。
+- SSE、监控、trusted-host HTTP 的真实主 Router 可达性与未授权拒绝均有 Composition 级测试。
+- 文档对 contract/library/wired/real integration 四种状态的声明与源码一致。
 
-本文件（`docs/PROJECT_SPEC.md`）是贯穿 Phase 0～6 的总规格，本节只是**当前执行阶段（Phase 0）的任务约束**，
-不改变其他章节定义的长期要求。Phase 0 完成后本节的任务约束不再适用，后续阶段按 §16 的交付物与 §17 的
+### 17.19 Phase 19
+
+- 轮询默认值、10 秒最小值、慢请求防重入、取消和重启恢复测试。
+- 目录逃逸、符号链接、超限文件、删除/重建与相同 mtime 不同内容测试。
+- Feed 304、ETag 更新、超时、响应过大、重定向、内网/元数据地址和非法协议拒绝测试。
+- 同一 source/cursor 重复输入只产生一条持久化信号。
+- watcher 路径注入拒绝 Engine/Tool 调用的探针，证明 0-Token 边界。
+
+### 17.20 Phase 20
+
+- 显著度 59/60/61、忽略 0/1/多次、有效增量下限 5 的边界测试。
+- 22:59/23:00/07:59/08:00、跨午夜和显式时区测试。
+- 每日非紧急配额 2/3/4、紧急事件、24 小时冷却边界与重启后一致性测试。
+- 未通过门控时只写 Inbox/deferred，不调用 Notice Adapter。
+- 每通道 `Executing` 崩溃恢复为 `Unknown`，不自动重发；人工处置后才允许新 attempt。
+- DLP 测试证明通知、事件、日志不包含敏感正文。
+
+### 17.21 Phase 21
+
+- L1 路径穿越、符号链接、原子替换失败、Git 审计与回滚测试。
+- L2 默认断网、超时、资源上限、非法文件类型、验证后篡改和注册失败回滚测试。
+- L3 stable commit、Worktree 隔离、禁止路径、门禁失败、人工拒绝和未经批准合并拒绝测试。
+- L1/L2 请求不得升级到 L3；等级变化必须产生显式审计并重新请求人工授权。
+- 任何进化路径都不得修改用户源仓库未提交内容或 Phase 22 不可变监督边界。
+
+### 17.22 Phase 22
+
+- 旧进程返回 200 但 boot identity 不匹配时不得判健康。
+- 端口占用、租约冲突与配置错误不得触发回退。
+- stable marker 缺失/非法、工作区非洁净、当前提交已等于 stable、第一父提交不匹配时拒绝回退。
+- 满足全部条件时最多回退一次；回退后仍不健康必须停止，不能形成循环。
+- Supervisor 取消、子进程退出、超时与诊断输出有界且不泄露敏感环境。
+- archcheck 负控证明 Supervisor 不能依赖业务层或被 L3 修改。
+
+## 18. Phase 0 历史执行任务
+
+本节保留 Phase 0 当时的执行任务，作为历史验收记录；它不再描述当前阶段，也不限制已完成的 Phase 1～17 或新增的 Phase 18～22。
+
+本文件（`docs/PROJECT_SPEC.md`）是贯穿全部阶段的总规格，本节只是 **Phase 0 当时的任务约束**，
+不改变其他章节定义的长期要求。Phase 0 完成后本节的任务约束已经失效，后续阶段按 §16 的交付物与 §17 的
 验收标准推进；规格本身不随阶段推进而作废。
 
 ### 18.1 执行前检查
@@ -2516,4 +2671,4 @@ cargo run --locked --quiet -p nature-archcheck
 - 不得绕过 Scheduler 直接将 `Queued` 转为 `Running`。
 - 不得拆分票据消费与 Operation `Pending -> Executing` 的数据库事务。
 
-Phase 0 完成并通过 Review 后，等待下一阶段指令。
+历史停止点：Phase 0 完成并通过 Review 后，当时等待下一阶段指令。

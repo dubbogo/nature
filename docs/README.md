@@ -18,8 +18,10 @@ docs/
 ├── PHASE5_REPORT.md # Phase 5 收口报告
 ├── PHASE6_REPORT.md # Phase 6 收口报告
 ├── PHASE7_REPORT.md # Phase 7 收口报告
-├── DEPLOYMENT.md   # 部署、验证与回滚
+├── PHASE8_REPORT.md # Phase 8 收口报告
 ├── PHASE9_REPORT.md # Phase 9 收口报告
+├── PHASE10_REPORT.md ～ PHASE17_REPORT.md # Phase 10～17 历史收口报告
+├── DEPLOYMENT.md   # 部署、验证与回滚
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
     ├── README.en.md     # 同上，英文版
@@ -50,9 +52,11 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 10. [Phase 5 收口报告](PHASE5_REPORT.md) —— Context、Memory 与 Worktree。
 11. [Phase 6 收口报告](PHASE6_REPORT.md) —— 服务化与 Sandbox。
 12. [Phase 7 收口报告](PHASE7_REPORT.md) —— 部署、观测与发布准备。
-13. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
+13. [Phase 8 收口报告](PHASE8_REPORT.md) —— Operation Ledger 人工核验与收口。
 14. [Phase 9 收口报告](PHASE9_REPORT.md) —— Operation Review 可信宿主边界。
-15. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+15. Phase 10～17 收口报告 —— 保留/清除、宿主编排、持久化、HTTP 与审计投影。
+16. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
+17. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
 
 ## 文档规则
 

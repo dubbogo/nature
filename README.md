@@ -8,15 +8,12 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0～17 已交付**：骨架、核心契约、Task 状态机、EffortRouter、架构门禁、
-双引擎、统一取消机制、工具注册表、进程内 Scoped Token、本地 MCP Server、双 Lane / 调度、
-持久化与安全恢复、Context / Memory / Worktree、HTTP 服务与 Sandbox、Operation Review、
-可信宿主 Retention / Audit 边界已落地；Phase 6～17 收口报告见
-[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) 至
-[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md)。注册表默认登记 `acp:claude-code` 与
-`acp:codex`；配置模型供应商时按名称登记（例如 `llm:openai:chat` 或
-`llm:openai-compatible:chat`）。当前权限策略仍 fail-closed：工具调用会经过暴露与执行两道
-校验，但生产 ToolExecutor 尚未配置，允许后返回明确的「未配置执行」错误。
+**Phase 0～17 已完成历史交付，Phase 18 待实施**。仓库已有核心契约、双引擎、MCP、双 Lane、
+SQLite 安全恢复、Memory / Worktree、Task HTTP API、Operation Review 与可信宿主保留边界。
+阶段报告记录的是各阶段当时的 contract/library 交付与验证边界；模块存在或专项测试通过不代表
+已经接入主服务。Phase 18 将优先补齐 Outbox、审批恢复、票据绑定、SSE/监控和 trusted-host
+Router 的生产装配，Phase 19～22 再按顺序实现确定性信号感知、安静主动性、受控能力进化与独立
+进程监督。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -35,8 +32,8 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 | Context / Memory / Worktree | `crates/nature-core/src/` | Phase 5 已交付 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Phase 6 已交付 |
 | 服务生命周期与发布准备 | `docs/DEPLOYMENT.md`、`docs/PHASE7_REPORT.md` | Phase 7 已交付 |
-| Operation Review 与人工核验 | `crates/nature-core/src/` | Phase 8 已交付 |
-| 可信宿主 Retention / Audit 边界 | `crates/nature-core/src/` | Phase 9～17 已交付 |
+| Operation Review 与可信宿主保留边界 | `crates/nature-core/src/runtime/`、`crates/nature-core/src/adapters/storage/` | Phase 8～17 已交付 contract/library 范围 |
+| 生产装配收口 | `bootstrap/composition_root.rs`、服务生命周期与端到端测试 | Phase 18 计划 |
 
 ## 设计要点
 
@@ -74,7 +71,12 @@ bootstrap/      配置加载、composition root（唯一装配点）
 | Phase 6 | 服务化与 Sandbox |
 | Phase 7 | 部署、观测与端到端发布 |
 | Phase 8 | Operation Ledger 人工核验与 fail-closed 收口 |
-| Phase 9～17 | 可信宿主 Operation Review、Retention 与 Audit 边界 |
+| Phase 9～17 | 可信宿主核验、保留/清除结果边界、持久化、HTTP 与审计投影 |
+| Phase 18 | 生产装配与安全闭环收口 |
+| Phase 19 | 0-Token 外部信号感知 |
+| Phase 20 | 安静优先主动触达与崩溃安全通知 |
+| Phase 21 | L1/L2/L3 受控能力进化 |
+| Phase 22 | 独立进程监督与单次受控回退 |
 
 必须按顺序实施：前一阶段验收通过才能进入下一阶段（详见规格 §16）。
 
@@ -100,6 +102,7 @@ cargo run --locked --quiet -p nature-archcheck
 - [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md)：Phase 5 交付报告——Context、Memory 与 Worktree。
 - [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)：Phase 6 交付报告——服务化与 Sandbox。
 - [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md)：Phase 7 交付报告——部署、观测与发布准备。
+- [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)～[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md)：Operation Review 与可信宿主保留/审计边界的历史收口报告。
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：部署、验证与回滚步骤。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
 - [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。

@@ -24,8 +24,8 @@ Closes #
 # Which Phase does this belong to?
 
 <!--
-Phase 0..17, per docs/PROJECT_SPEC.md §16. A PR must not implement work belonging to a
-phase that is not defined in the current spec. Say so if it does.
+Phase 0..22, per docs/PROJECT_SPEC.md §16. A PR must not implement work belonging to a
+later phase than the one currently accepted. Say so if it does.
 -->
 
 # Are there any user-facing changes?
@@ -51,7 +51,7 @@ Update docs/PROJECT_SPEC.md and relevant active documentation when a constraint 
 
 <!--
 List the commands run and their results, plus tests added or updated.
-The Phase acceptance commands are in docs/PROJECT_SPEC.md §18.3:
+The fixed phase acceptance commands are in AGENTS.md:
 
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
