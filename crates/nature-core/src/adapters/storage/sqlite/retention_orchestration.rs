@@ -203,7 +203,7 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
             None => Ok(None),
             Some(cursor) => {
                 validate_retention_audit_cursor_token(&cursor.token)?;
-                sqlx::query_scalar::<_, String>(
+                let stored_token = sqlx::query_scalar::<_, String>(
                     "SELECT attempt_id FROM retention_orchestration_attempts
                      WHERE retention_audit_cursor_token = ?
                      ORDER BY attempt_id ASC
@@ -212,12 +212,41 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
                 .bind(&cursor.token)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(busy_as_conflict)?
-                .map(Some)
-                .ok_or(StorageError::PreconditionFailed {
-                    reason: "retention audit cursor token does not match an ordering key"
-                        .to_owned(),
-                })
+                .map_err(busy_as_conflict)?;
+                let legacy_token = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*)
+                     FROM retention_orchestration_attempts
+                     WHERE retention_audit_cursor_token IS NULL
+                       AND retention_audit_cursor_token IS NOT ?",
+                )
+                .bind(&cursor.token)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(busy_as_conflict)?;
+                if legacy_token == 0 {
+                    stored_token
+                        .map(Some)
+                        .ok_or(StorageError::PreconditionFailed {
+                            reason: "retention audit cursor token does not match an ordering key"
+                                .to_owned(),
+                        })
+                } else {
+                    let legacy_attempt_id = sqlx::query_scalar::<_, String>(
+                        "SELECT attempt_id FROM retention_orchestration_attempts
+                         WHERE retention_audit_cursor_token IS NULL
+                         ORDER BY attempt_id ASC LIMIT 1",
+                    )
+                    .bind(&cursor.token)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(busy_as_conflict)?;
+                    legacy_attempt_id.or(stored_token).map(Some).ok_or(
+                        StorageError::PreconditionFailed {
+                            reason: "retention audit cursor token does not match an ordering key"
+                                .to_owned(),
+                        },
+                    )
+                }
             }
         }?;
 

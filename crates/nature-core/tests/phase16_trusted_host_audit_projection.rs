@@ -399,6 +399,85 @@ async fn cursors_resolve_across_many_page_windows() {
 }
 
 #[tokio::test]
+async fn existing_database_is_migrated_to_stored_cursor_tokens() {
+    let temp = TempDir::new().expect("temporary directory");
+    let path = temp.path().join("nature.db");
+    let pool = open(&path).await.expect("open initial pool");
+    let phase13_migrations = sqlx::migrate!("./migrations");
+    let phase13_migrations = sqlx::migrate::Migrator {
+        migrations: phase13_migrations
+            .migrations
+            .iter()
+            .filter(|migration| migration.version < 8)
+            .cloned()
+            .collect(),
+        ..phase13_migrations
+    };
+    phase13_migrations
+        .run(&pool)
+        .await
+        .expect("run Phase 13 migrations");
+    sqlx::query(
+        "INSERT INTO retention_orchestration_attempts
+         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+         VALUES ('legacy-attempt', 'HostHeldPayloadReferences',
+                 'target-selection-binding', 'Completed')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed legacy row");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply cursor migration");
+    let stored_token: Option<String> = sqlx::query_scalar(
+        "SELECT retention_audit_cursor_token
+         FROM retention_orchestration_attempts WHERE attempt_id = ?",
+    )
+    .bind("legacy-attempt")
+    .fetch_one(&pool)
+    .await
+    .expect("read stored cursor token");
+
+    assert_eq!(stored_token.as_deref(), None);
+
+    sqlx::query(
+        "INSERT INTO retention_orchestration_attempts
+         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+         VALUES ('new-attempt', 'HostHeldPayloadReferences',
+                 'target-selection-binding', 'Reserved')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed migrated row");
+
+    let repository = SqliteRetentionOrchestrationRepository::new(pool);
+    let page = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: None,
+            page_size: 1,
+        })
+        .await
+        .expect("first audit page");
+    let legacy_cursor = page.next_page.expect("legacy next page cursor");
+
+    let second = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: Some(legacy_cursor),
+            page_size: 1,
+        })
+        .await
+        .expect("second audit page");
+    assert!(
+        second
+            .records
+            .iter()
+            .all(|record| record.attempt_id.as_str() != "legacy-attempt")
+    );
+}
+
+#[tokio::test]
 async fn single_page_cursors_cross_the_second_page_boundary() {
     let temp = TempDir::new().expect("temporary directory");
     let repository = sqlite_repository(&temp.path().join("nature.db")).await;
