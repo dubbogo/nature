@@ -300,20 +300,71 @@ async fn a08_hooks_run_only_after_aborted_tasks_are_dropped() {
     );
 }
 
+/// A blocking stub the test controls: the task parks inside `wait` until the test opens the
+/// gate, so "blocked in user code" is a fact when shutdown starts, not a scheduling assumption.
+struct BlockingGate {
+    entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl BlockingGate {
+    fn block_until_released(&self) {
+        let (lock, signal) = &self.entered;
+        *lock.lock().expect("entered flag") = true;
+        signal.notify_all();
+        let (lock, signal) = &self.release;
+        let mut released = lock.lock().expect("release flag");
+        while !*released {
+            released = signal.wait(released).expect("release flag");
+        }
+    }
+
+    async fn wait_until_entered(self: Arc<Self>) {
+        tokio::task::spawn_blocking(move || {
+            let (lock, signal) = &self.entered;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut entered = lock.lock().expect("entered flag");
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "the task never entered its blocking region"
+                );
+                let (guard, _) = signal
+                    .wait_timeout(entered, remaining)
+                    .expect("entered flag");
+                entered = guard;
+            }
+        })
+        .await
+        .expect("wait for the blocking task");
+    }
+
+    fn open(&self) {
+        let (lock, signal) = &self.release;
+        *lock.lock().expect("release flag") = true;
+        signal.notify_all();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (blocking_started, blocking_started_rx) = tokio::sync::oneshot::channel();
+    let gate = Arc::new(BlockingGate {
+        entered: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
     let shutdown = CancellationToken::new();
+    let task_gate = gate.clone();
     let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
         .with_shutdown_timeout(Duration::from_millis(200))
         .unwrap()
-        // Blocks a worker thread in user code: abort() cannot stop it before it returns.
+        // Blocks a worker thread in user code until the test opens the gate: abort() cannot
+        // stop it, so the cancellation drain is guaranteed to exhaust its budget.
         .with_task(|_token| {
             Box::pin(async move {
-                let _ = blocking_started.send(());
-                std::thread::sleep(Duration::from_millis(1500));
+                task_gate.block_until_released();
             })
         })
         // A realistic hook awaits its own I/O; it must get a budget after the drain.
@@ -323,16 +374,18 @@ async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
         }));
 
     let run = tokio::spawn(service.serve(bind, shutdown.clone()));
-    // The drain can only be exhausted if the task is already blocked when shutdown starts.
-    blocking_started_rx
-        .await
-        .expect("the blocking task reports that it is about to block");
+    // The task cannot leave its blocking region before the gate opens, so it is certainly
+    // blocked when the cancellation drain starts.
+    gate.clone().wait_until_entered().await;
     shutdown.cancel();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(10), run)
         .await
         .expect("shutdown stays bounded")
         .expect("service task");
+    // Shutdown has returned, so the hooks have already run or timed out; let the blocked
+    // worker go before asserting, otherwise a failed assertion would hang the test runtime.
+    gate.open();
     assert!(matches!(
         result,
         Err(nature_core::runtime::service_lifecycle::ServiceLifecycleError::ShutdownTimeout)
