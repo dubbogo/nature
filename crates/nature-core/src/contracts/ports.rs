@@ -472,55 +472,11 @@ pub trait ApprovalRepository: Send + Sync {
     ) -> Result<(), StorageError>;
 }
 
-/// Complete binding a one-shot ticket authorizes; every field must be non-empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketBinding {
-    /// Task making the sensitive call.
-    pub task_id: TaskId,
-    /// Attempt making the sensitive call.
-    pub attempt_id: AttemptId,
-    /// Approval authorizing the call.
-    pub approval_id: ApprovalId,
-    /// Operation the call will start.
-    pub operation_id: OperationId,
-    /// Session the call runs in.
-    pub session_id: String,
-    /// Normalized tool name.
-    pub tool_name: String,
-    /// Canonical SHA-256 digest of operation arguments.
-    pub args_hash: String,
-    /// Working directory.
-    pub workdir: String,
-    /// Approved snapshot digest.
-    pub snapshot_hash: String,
-    /// Network permission approved for the call.
-    pub allow_network: bool,
-}
-
-/// Durable one-shot ticket carrying its complete binding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxTicket {
-    /// Ticket identifier.
-    pub id: String,
-    /// Complete binding this ticket authorizes.
-    pub binding: TicketBinding,
-    /// Epoch-millisecond expiry.
-    pub expires_at_millis: u64,
-}
-
-/// Phase 4 approval-ticket persistence contract.
+/// Lifetime of a one-shot execution ticket (spec section 10.5).
 ///
-/// Consumption is not part of this contract on purpose: a ticket may only be consumed inside
-/// [`OperationRepository::begin_execution`], the single `BEGIN IMMEDIATE` transaction that also
-/// moves the Operation to `Executing`, so no path can burn a ticket without starting the call.
-#[async_trait::async_trait]
-pub trait SandboxTicketRepository: Send + Sync {
-    /// Issues exactly one unconsumed ticket with its complete binding persisted.
-    ///
-    /// An incomplete binding, or one whose Task/Attempt differ from the approval, is rejected
-    /// with [`ApprovalError::IncompleteBinding`] before anything is written.
-    async fn issue(&self, ticket: SandboxTicket) -> Result<(), ApprovalError>;
-}
+/// A ticket is issued and consumed in the same transaction, so this only bounds the recorded
+/// validity window of the consumed ticket; it never starts before the call is about to happen.
+pub const TICKET_TTL_MILLIS: u64 = 30_000;
 
 /// Durable side-effect operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,7 +532,11 @@ pub struct OperationExecutionRequest {
     pub operation: OperationRecord,
     /// External idempotency key, when the tool supports one.
     pub idempotency_key: Option<String>,
-    /// One-shot ticket authorizing this call.
+    /// Identifier of the one-shot ticket this transaction issues and consumes.
+    ///
+    /// The binding is taken from this request: Task, Attempt, Operation, Session, Tool,
+    /// `args_hash`, `workdir`, `snapshot_hash` and `allow_network`. A row with the same id may
+    /// not pre-exist; replays and legacy rows are rejected, never overwritten.
     pub ticket_id: String,
     /// Approval the ticket belongs to.
     pub approval_id: ApprovalId,
@@ -1159,9 +1119,13 @@ pub trait OperationRepository: Send + Sync {
         idempotency_key: &str,
     ) -> Result<Option<OperationRecord>, StorageError>;
 
-    /// Runs the fused pre-call transaction: validates the Task is `Running`, consumes the bound
-    /// ticket, creates the `Pending` operation and claims it to `Executing`, and writes the
-    /// event/outbox records. Nothing may call the tool before this commits.
+    /// Runs the fused pre-call transaction (spec section 10.3 step 13, section 10.5).
+    ///
+    /// In one `BEGIN IMMEDIATE`: validates the Task is `Running`, validates the approval is
+    /// `approved` for this Task/Attempt and snapshot, issues the one-shot ticket with its complete
+    /// binding and consumes it, creates the `Pending` operation and claims it to `Executing`, and
+    /// writes the event/outbox records. This is the only place a ticket is created or consumed.
+    /// Nothing may call the tool before this commits.
     async fn begin_execution(&self, request: OperationExecutionRequest)
     -> Result<(), StorageError>;
 

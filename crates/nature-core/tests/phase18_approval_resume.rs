@@ -4,21 +4,21 @@
 //! Phase 18 approval suspension and fail-closed resume (spec §10, §17.18).
 //!
 //! Failure injection is deterministic: tests seed the exact persisted state each failure point
-//! leaves behind, or drive concurrent callers against one ticket, and never sleep.
+//! leaves behind, inject a failing Task ledger, or drive concurrent callers against one ticket
+//! id, and never sleep.
 
 use async_trait::async_trait;
 use nature_core::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
 use nature_core::adapters::storage::sqlite::ledger::{SqliteOperationLedger, SqliteTaskLedger};
 use nature_core::adapters::storage::sqlite::open;
 use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
-use nature_core::adapters::storage::sqlite::sandbox_tickets::SqliteSandboxTicketRepository;
 use nature_core::contracts::errors::{ApprovalError, StorageError};
 use nature_core::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId, TaskStatus};
 use nature_core::contracts::ports::{
-    ApprovalRecord, ApprovalRepository, OperationExecutionRequest, OperationRecord,
-    OperationRepository, ResourceLeaseRequest, ResourceLockRepository, SandboxTicket,
-    SandboxTicketRepository, TaskRepository, TaskTransition, TicketBinding, WorktreeSnapshot,
-    WorktreeStatePort,
+    ApprovalRecord, ApprovalRepository, CommittedTaskTransition, CreateTaskRequest,
+    OperationExecutionRequest, OperationRecord, OperationRepository, ResourceLeaseRequest,
+    ResourceLockRepository, TICKET_TTL_MILLIS, TaskRecord, TaskRepository, TaskTransition,
+    WorktreeSnapshot, WorktreeStatePort,
 };
 use nature_core::kernel::scoped_token::ScopedTokenManager;
 use nature_core::runtime::approval_gate::{
@@ -32,10 +32,12 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 const NOW: u64 = 10_000;
+const KEYS: [&str; 1] = ["worktree"];
+
 fn snapshot() -> WorktreeSnapshot {
     WorktreeSnapshot {
         head: "head".to_string(),
-        state_hash: "state-hash".to_string(),
+        state_hash: "snapshot-hash".to_string(),
     }
 }
 
@@ -92,6 +94,19 @@ async fn seed_approval(pool: &SqlitePool, task: &str, status: &str) {
     .expect("seed approval");
 }
 
+/// Seeds the scheduler-side state a granted Task has when the resume entry is invoked.
+async fn seed_resumable(pool: &SqlitePool) {
+    seed_task(pool, "task", TaskStatus::Running).await;
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt-retry', 'task', 'session', 'retry', 2)",
+    )
+    .execute(pool)
+    .await
+    .expect("seed second attempt");
+    seed_approval(pool, "task", "approved").await;
+}
+
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
     ResourceLeaseRequest {
         task_id: TaskId::new(task),
@@ -112,30 +127,14 @@ fn record() -> ApprovalRecord {
     }
 }
 
-fn binding() -> TicketBinding {
-    TicketBinding {
-        task_id: TaskId::new("task"),
-        attempt_id: AttemptId::new("attempt"),
-        approval_id: ApprovalId::new("approval"),
-        operation_id: OperationId::new("operation"),
-        session_id: "session".to_string(),
-        tool_name: "write_file".to_string(),
-        args_hash: "args-hash".to_string(),
-        workdir: ".".to_string(),
-        snapshot_hash: "snapshot-hash".to_string(),
-        allow_network: false,
-    }
-}
-
 fn execution_request(ticket_id: &str, now: u64) -> OperationExecutionRequest {
-    let binding = binding();
     OperationExecutionRequest {
         operation: OperationRecord {
-            operation_id: binding.operation_id,
-            task_id: binding.task_id,
-            attempt_id: binding.attempt_id,
-            tool_name: binding.tool_name,
-            args_hash: binding.args_hash,
+            operation_id: OperationId::new("operation"),
+            task_id: TaskId::new("task"),
+            attempt_id: AttemptId::new("attempt"),
+            tool_name: "write_file".to_string(),
+            args_hash: "args-hash".to_string(),
             status: "Pending".to_string(),
             result_json: None,
             created_at_millis: now,
@@ -144,28 +143,17 @@ fn execution_request(ticket_id: &str, now: u64) -> OperationExecutionRequest {
         },
         idempotency_key: None,
         ticket_id: ticket_id.to_string(),
-        approval_id: binding.approval_id,
-        session_id: binding.session_id,
-        workdir: binding.workdir,
-        snapshot_hash: binding.snapshot_hash,
-        allow_network: binding.allow_network,
+        approval_id: ApprovalId::new("approval"),
+        session_id: "session".to_string(),
+        workdir: ".".to_string(),
+        snapshot_hash: "snapshot-hash".to_string(),
+        allow_network: false,
         event_kind: "OperationExecuting".to_string(),
         event_payload: "{}".to_string(),
         outbox_event_id: Some("operation-outbox".to_string()),
         outbox_topic: Some("operations".to_string()),
         timestamp_millis: now,
     }
-}
-
-async fn issue(pool: &SqlitePool, id: &str, expires_at: u64) {
-    SqliteSandboxTicketRepository::new(pool.clone())
-        .issue(SandboxTicket {
-            id: id.to_string(),
-            binding: binding(),
-            expires_at_millis: expires_at,
-        })
-        .await
-        .expect("issue ticket");
 }
 
 async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
@@ -194,20 +182,24 @@ async fn task_status(pool: &SqlitePool, task: &str) -> String {
         .expect("task status")
 }
 
-async fn ticket_consumed(pool: &SqlitePool, id: &str) -> Option<i64> {
-    sqlx::query_scalar::<_, Option<i64>>("SELECT consumed_at FROM sandbox_tickets WHERE id = ?")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .expect("ticket")
-}
-
 async fn task_locks(pool: &SqlitePool, task: &str) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM resource_locks WHERE owner_task_id = ?")
         .bind(task)
         .fetch_one(pool)
         .await
         .expect("lock count")
+}
+
+/// `(expires_at, binding_version, consumed_at, tool_name, allow_network)`.
+async fn ticket_row(pool: &SqlitePool, id: &str) -> Option<(i64, i64, Option<i64>, String, i64)> {
+    sqlx::query_as::<_, (i64, i64, Option<i64>, String, i64)>(
+        "SELECT expires_at, binding_version, consumed_at, tool_name, allow_network \
+         FROM sandbox_tickets WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .expect("ticket row")
 }
 
 fn tokens() -> Arc<Mutex<ScopedTokenManager>> {
@@ -229,18 +221,54 @@ impl WorktreeStatePort for FixedWorktree {
     }
 }
 
+/// Task ledger double whose transition commit can be made to fail on demand.
+struct FlakyTasks {
+    inner: SqliteTaskLedger,
+    fail_commit: bool,
+}
+
+#[async_trait]
+impl TaskRepository for FlakyTasks {
+    async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+        self.inner.create(task).await
+    }
+
+    async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
+        self.inner.get(task_id).await
+    }
+
+    async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
+        self.inner.list().await
+    }
+
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        if self.fail_commit {
+            return Err(StorageError::Unavailable {
+                reason: "injected transition failure".to_string(),
+            });
+        }
+        self.inner.commit_transition(transition).await
+    }
+}
+
 type Stack = ApprovalResume<
     SqliteApprovalRepository,
-    SqliteTaskLedger,
+    FlakyTasks,
     SqliteResourceLockRepository,
     SnapshotValidator<FixedWorktree>,
     SqliteOperationLedger,
 >;
 
-fn stack(pool: &SqlitePool, snapshot: Option<WorktreeSnapshot>) -> Stack {
+fn stack(pool: &SqlitePool, snapshot: Option<WorktreeSnapshot>, fail_commit: bool) -> Stack {
     ApprovalResume::new(
         SqliteApprovalRepository::new(pool.clone()),
-        SqliteTaskLedger::new(pool.clone()),
+        FlakyTasks {
+            inner: SqliteTaskLedger::new(pool.clone()),
+            fail_commit,
+        },
         ResourceLockManager::new(
             SqliteResourceLockRepository::new(pool.clone()),
             ResourceLockPolicy::default(),
@@ -257,35 +285,13 @@ fn resume_request(
 ) -> ResumeRequest {
     ResumeRequest {
         approval_id: ApprovalId::new("approval"),
-        resource_keys: vec!["worktree".to_string()],
+        resource_keys: KEYS.iter().map(|key| (*key).to_string()).collect(),
         expected_snapshot: snapshot(),
         workdir: ".".to_string(),
         lock_wait_timeout_millis: 0,
         execution,
         cancellation,
     }
-}
-
-/// Seeds the scheduler-side state a granted Task has when the resume entry is invoked.
-async fn seed_resumable(pool: &SqlitePool) {
-    seed_task(pool, "task", TaskStatus::Running).await;
-    sqlx::query(
-        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
-         VALUES ('attempt-other', 'task', 'session', 'retry', 2)",
-    )
-    .execute(pool)
-    .await
-    .expect("seed second attempt");
-    seed_approval(pool, "task", "approved").await;
-    sqlx::query(
-        "INSERT INTO approvals
-         (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
-         VALUES ('approval-other', 'task', 'attempt', 'approved', 'head', 'snapshot-hash', 1)",
-    )
-    .execute(pool)
-    .await
-    .expect("seed second approval");
-    issue(pool, "ticket", NOW + 30_000).await;
 }
 
 #[tokio::test]
@@ -371,7 +377,7 @@ async fn a02_missing_task_rejects_enter_waiting_without_side_writes() {
 }
 
 #[tokio::test]
-async fn a03_grant_then_resume_relocks_validates_worktree_and_consumes_the_ticket() {
+async fn a03_grant_then_resume_relocks_validates_worktree_and_issues_and_consumes_in_one_tx() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", TaskStatus::Running).await;
     let gate = ApprovalGate::new(
@@ -396,14 +402,12 @@ async fn a03_grant_then_resume_relocks_validates_worktree_and_consumes_the_ticke
             .expect("grant"),
         ApprovalOutcome::Granted
     );
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT status FROM approvals WHERE id = 'approval'")
-            .fetch_one(&pool)
-            .await
-            .expect("approval status"),
-        "approved"
-    );
     assert_eq!(task_status(&pool, "task").await, "queued");
+    assert_eq!(
+        ticket_row(&pool, "ticket").await,
+        None,
+        "no ticket before the call"
+    );
 
     // Only the scheduler may move Queued -> Running; the resume entry then runs on the Task.
     SqliteTaskLedger::new(pool.clone())
@@ -419,8 +423,7 @@ async fn a03_grant_then_resume_relocks_validates_worktree_and_consumes_the_ticke
         })
         .await
         .expect("schedule");
-    issue(&pool, "ticket", NOW + 30_000).await;
-    let outcome = stack(&pool, Some(snapshot()))
+    let outcome = stack(&pool, Some(snapshot()), false)
         .resume(resume_request(
             execution_request("ticket", NOW),
             CancellationToken::new(),
@@ -430,7 +433,53 @@ async fn a03_grant_then_resume_relocks_validates_worktree_and_consumes_the_ticke
     assert_eq!(outcome, ResumeOutcome::Executing);
     assert_eq!(task_locks(&pool, "task").await, 1);
     assert_eq!(task_status(&pool, "task").await, "running");
-    assert_eq!(ticket_consumed(&pool, "ticket").await, Some(NOW as i64));
+    // Issued and consumed in the same transaction, with the full binding persisted.
+    let ticket = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+    >(
+        "SELECT id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name, \
+                args_hash, workdir, snapshot_hash FROM sandbox_tickets",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("ticket");
+    assert_eq!(
+        ticket,
+        (
+            "ticket".to_string(),
+            "approval".to_string(),
+            "attempt".to_string(),
+            "task".to_string(),
+            Some("operation".to_string()),
+            "session".to_string(),
+            "write_file".to_string(),
+            "args-hash".to_string(),
+            ".".to_string(),
+            "snapshot-hash".to_string(),
+        )
+    );
+    assert_eq!(
+        ticket_row(&pool, "ticket").await,
+        Some((
+            (NOW + TICKET_TTL_MILLIS) as i64,
+            1,
+            Some(NOW as i64),
+            "write_file".to_string(),
+            0
+        ))
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id = 'operation'")
             .fetch_one(&pool)
@@ -441,110 +490,99 @@ async fn a03_grant_then_resume_relocks_validates_worktree_and_consumes_the_ticke
 }
 
 #[tokio::test]
-async fn a04_every_persisted_binding_field_drift_rejects_and_leaves_the_ticket_unusable() {
+async fn a04_binding_drift_against_the_persisted_approval_is_rejected_without_a_ticket() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
-    // Each entry drifts one persisted column, then restores it so every field is tested alone.
-    let drifts: [(&str, &str, &str); 10] = [
-        (
-            "task_id",
-            "UPDATE sandbox_tickets SET task_id = 'other-task' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET task_id = 'task' WHERE id = 'ticket'",
-        ),
-        (
-            "attempt_id",
-            "UPDATE sandbox_tickets SET attempt_id = 'attempt-other' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET attempt_id = 'attempt' WHERE id = 'ticket'",
-        ),
-        (
-            "approval_id",
-            "UPDATE sandbox_tickets SET approval_id = 'approval-other' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET approval_id = 'approval' WHERE id = 'ticket'",
-        ),
-        (
-            "operation_id",
-            "UPDATE sandbox_tickets SET operation_id = 'other-operation' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET operation_id = 'operation' WHERE id = 'ticket'",
-        ),
-        (
-            "session_id",
-            "UPDATE sandbox_tickets SET session_id = 'other-session' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET session_id = 'session' WHERE id = 'ticket'",
-        ),
-        (
-            "tool_name",
-            "UPDATE sandbox_tickets SET tool_name = 'rm_rf' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET tool_name = 'write_file' WHERE id = 'ticket'",
-        ),
-        (
-            "args_hash",
-            "UPDATE sandbox_tickets SET args_hash = 'other-args' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET args_hash = 'args-hash' WHERE id = 'ticket'",
-        ),
-        (
-            "workdir",
-            "UPDATE sandbox_tickets SET workdir = '/elsewhere' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET workdir = '.' WHERE id = 'ticket'",
-        ),
-        (
-            "snapshot_hash",
-            "UPDATE sandbox_tickets SET snapshot_hash = 'other-snapshot' WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET snapshot_hash = 'snapshot-hash' WHERE id = 'ticket'",
-        ),
-        (
-            "allow_network",
-            "UPDATE sandbox_tickets SET allow_network = 1 WHERE id = 'ticket'",
-            "UPDATE sandbox_tickets SET allow_network = 0 WHERE id = 'ticket'",
-        ),
-    ];
-    for (column, drift, restore) in drifts {
-        sqlx::query(drift)
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|error| panic!("drift {column}: {error}"));
-        let result = stack(&pool, Some(snapshot()))
-            .resume(resume_request(
-                execution_request("ticket", NOW),
-                CancellationToken::new(),
-            ))
-            .await;
-        sqlx::query(restore)
-            .execute(&pool)
-            .await
-            .expect("restore drifted column");
-        assert!(
-            matches!(
-                result,
-                Err(ApprovalError::Storage(
-                    StorageError::TicketInvalidOrConsumed
-                ))
-            ),
-            "drifting {column} must reject the resume, got {result:?}"
-        );
-        assert_eq!(
-            ticket_consumed(&pool, "ticket").await,
-            None,
-            "ticket must stay unconsumed after {column} drift"
-        );
-        assert_eq!(
-            task_locks(&pool, "task").await,
-            0,
-            "locks released after {column} drift"
-        );
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
-    }
+    let operations = SqliteOperationLedger::new(pool.clone());
 
-    // The restored ticket is still exactly the issued binding and resumes normally.
+    let mut other_task = execution_request("ticket", NOW);
+    other_task.operation.task_id = TaskId::new("other");
+    assert!(matches!(
+        operations.begin_execution(other_task).await,
+        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("not Running")
+    ));
+
+    let mut other_attempt = execution_request("ticket", NOW);
+    other_attempt.operation.attempt_id = AttemptId::new("attempt-retry");
+    assert!(matches!(
+        operations.begin_execution(other_attempt).await,
+        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("does not belong")
+    ));
+
+    let mut other_approval = execution_request("ticket", NOW);
+    other_approval.approval_id = ApprovalId::new("missing-approval");
+    assert!(matches!(
+        operations.begin_execution(other_approval).await,
+        Err(StorageError::NotFound { ref entity, .. }) if entity == "approval"
+    ));
+
+    let mut other_snapshot = execution_request("ticket", NOW);
+    other_snapshot.snapshot_hash = "other-snapshot".to_string();
+    assert!(matches!(
+        operations.begin_execution(other_snapshot).await,
+        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("snapshot")
+    ));
+
+    let mut other_session = execution_request("ticket", NOW);
+    other_session.session_id = "other-session".to_string();
+    assert!(matches!(
+        operations.begin_execution(other_session).await,
+        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("session")
+    ));
+
+    sqlx::query("UPDATE approvals SET status = 'requested' WHERE id = 'approval'")
+        .execute(&pool)
+        .await
+        .expect("undo decision");
+    assert!(matches!(
+        operations.begin_execution(execution_request("ticket", NOW)).await,
+        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("not approved")
+    ));
+
     assert_eq!(
-        stack(&pool, Some(snapshot()))
-            .resume(resume_request(
-                execution_request("ticket", NOW),
-                CancellationToken::new(),
-            ))
-            .await
-            .expect("restored ticket resumes"),
-        ResumeOutcome::Executing
+        ticket_row(&pool, "ticket").await,
+        None,
+        "no ticket was issued"
     );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM task_events").await, 0);
+}
+
+#[tokio::test]
+async fn a04_resume_rejects_snapshot_or_workdir_mismatch_before_taking_locks() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    let mut wrong_workdir =
+        resume_request(execution_request("ticket", NOW), CancellationToken::new());
+    wrong_workdir.workdir = "/elsewhere".to_string();
+    assert!(matches!(
+        stack(&pool, Some(snapshot()), false)
+            .resume(wrong_workdir)
+            .await,
+        Err(ApprovalError::HashMismatch { .. })
+    ));
+    let mut wrong_snapshot =
+        resume_request(execution_request("ticket", NOW), CancellationToken::new());
+    wrong_snapshot.expected_snapshot = WorktreeSnapshot {
+        head: "head".to_string(),
+        state_hash: "caller-invented".to_string(),
+    };
+    assert!(matches!(
+        stack(&pool, Some(snapshot()), false)
+            .resume(wrong_snapshot)
+            .await,
+        Err(ApprovalError::HashMismatch { .. })
+    ));
+    let mut wrong_head = resume_request(execution_request("ticket", NOW), CancellationToken::new());
+    wrong_head.expected_snapshot.head = "other-head".to_string();
+    assert!(matches!(
+        stack(&pool, Some(snapshot()), false)
+            .resume(wrong_head)
+            .await,
+        Err(ApprovalError::HashMismatch { .. })
+    ));
+    assert_eq!(task_locks(&pool, "task").await, 0, "no lock was taken");
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
 }
 
 #[tokio::test]
@@ -553,7 +591,7 @@ async fn a05_head_state_or_unknown_worktree_drift_moves_the_task_to_needs_human_
         (
             Some(WorktreeSnapshot {
                 head: "other-head".to_string(),
-                state_hash: "state-hash".to_string(),
+                state_hash: "snapshot-hash".to_string(),
             }),
             "head",
         ),
@@ -569,7 +607,7 @@ async fn a05_head_state_or_unknown_worktree_drift_moves_the_task_to_needs_human_
     for (observed, label) in cases {
         let (pool, _temp) = pool().await;
         seed_resumable(&pool).await;
-        let outcome = stack(&pool, observed)
+        let outcome = stack(&pool, observed, false)
             .resume(resume_request(
                 execution_request("ticket", NOW),
                 CancellationToken::new(),
@@ -591,9 +629,9 @@ async fn a05_head_state_or_unknown_worktree_drift_moves_the_task_to_needs_human_
             "{label}: locks released"
         );
         assert_eq!(
-            ticket_consumed(&pool, "ticket").await,
+            ticket_row(&pool, "ticket").await,
             None,
-            "{label}: ticket untouched"
+            "{label}: no ticket exists"
         );
         assert_eq!(
             count(&pool, "SELECT COUNT(*) FROM operations").await,
@@ -622,17 +660,51 @@ async fn a05_head_state_or_unknown_worktree_drift_moves_the_task_to_needs_human_
 }
 
 #[tokio::test]
-async fn a06_lock_conflict_does_not_resume_or_consume() {
+async fn a05_failed_drift_commit_releases_locks_and_surfaces_the_storage_error() {
     let (pool, _temp) = pool().await;
-    seed_task(&pool, "task", TaskStatus::Running).await;
+    seed_resumable(&pool).await;
+    let result = stack(
+        &pool,
+        Some(WorktreeSnapshot {
+            head: "other-head".to_string(),
+            state_hash: "snapshot-hash".to_string(),
+        }),
+        true,
+    )
+    .resume(resume_request(
+        execution_request("ticket", NOW),
+        CancellationToken::new(),
+    ))
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(ApprovalError::Storage(StorageError::Unavailable { ref reason }))
+                if reason == "injected transition failure"
+        ),
+        "the injected failure must surface, got {result:?}"
+    );
+    assert_eq!(
+        task_locks(&pool, "task").await,
+        0,
+        "locks must not leak until their TTL"
+    );
+    assert_eq!(task_status(&pool, "task").await, "running");
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
+}
+
+#[tokio::test]
+async fn a06_lock_conflict_and_timeout_do_not_resume_or_issue_a_ticket() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
     seed_task(&pool, "other", TaskStatus::Running).await;
-    seed_approval(&pool, "task", "approved").await;
-    issue(&pool, "ticket", NOW + 30_000).await;
-    SqliteResourceLockRepository::new(pool.clone())
-        .acquire_all(lock_request("other", &["worktree"], 120_000))
+    let locks = SqliteResourceLockRepository::new(pool.clone());
+    locks
+        .acquire_all(lock_request("other", &KEYS, 120_000))
         .await
         .expect("other task holds the worktree");
-    let outcome = stack(&pool, Some(snapshot()))
+    let outcome = stack(&pool, Some(snapshot()), false)
         .resume(resume_request(
             execution_request("ticket", NOW),
             CancellationToken::new(),
@@ -646,28 +718,61 @@ async fn a06_lock_conflict_does_not_resume_or_consume() {
             owner: "other".to_string(),
         }
     );
+
+    let mut waiting = resume_request(execution_request("ticket", NOW), CancellationToken::new());
+    waiting.lock_wait_timeout_millis = 50;
+    let started = std::time::Instant::now();
+    let outcome = stack(&pool, Some(snapshot()), false)
+        .resume(waiting)
+        .await
+        .expect("lock timeout is a documented outcome");
+    assert_eq!(outcome, ResumeOutcome::LockTimeout { millis: 50 });
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
     assert_eq!(task_locks(&pool, "task").await, 0);
+    assert_eq!(
+        task_locks(&pool, "other").await,
+        1,
+        "the holder keeps its lock"
+    );
     assert_eq!(task_status(&pool, "task").await, "running");
-    assert_eq!(ticket_consumed(&pool, "ticket").await, None);
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
 }
 
 #[tokio::test]
-async fn a06_cancellation_before_resume_has_no_side_effect() {
+async fn a06_cancellation_before_or_during_resume_has_no_side_effect() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
-    let cancellation = CancellationToken::new();
-    cancellation.cancel();
-    let outcome = stack(&pool, Some(snapshot()))
-        .resume(resume_request(
-            execution_request("ticket", NOW),
-            cancellation,
-        ))
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let outcome = stack(&pool, Some(snapshot()), false)
+        .resume(resume_request(execution_request("ticket", NOW), cancelled))
         .await
         .expect("cancellation is a documented outcome");
     assert_eq!(outcome, ResumeOutcome::Cancelled);
+
+    // Cancelled while waiting for a lock held by another Task.
+    seed_task(&pool, "other", TaskStatus::Running).await;
+    SqliteResourceLockRepository::new(pool.clone())
+        .acquire_all(lock_request("other", &KEYS, 120_000))
+        .await
+        .expect("other task holds the worktree");
+    let during = CancellationToken::new();
+    let trigger = during.clone();
+    tokio::spawn(async move {
+        trigger.cancel();
+    });
+    let mut waiting = resume_request(execution_request("ticket", NOW), during);
+    waiting.lock_wait_timeout_millis = 60_000;
+    let outcome = stack(&pool, Some(snapshot()), false)
+        .resume(waiting)
+        .await
+        .expect("cancellation during the wait is a documented outcome");
+    assert_eq!(outcome, ResumeOutcome::Cancelled);
+
     assert_eq!(task_locks(&pool, "task").await, 0);
-    assert_eq!(ticket_consumed(&pool, "ticket").await, None);
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
     assert_eq!(task_status(&pool, "task").await, "running");
 }
@@ -684,8 +789,7 @@ async fn a06_non_running_task_is_reported_by_status_and_never_resumed() {
         let (pool, _temp) = pool().await;
         seed_task(&pool, "task", status).await;
         seed_approval(&pool, "task", "approved").await;
-        issue(&pool, "ticket", NOW + 30_000).await;
-        let outcome = stack(&pool, Some(snapshot()))
+        let outcome = stack(&pool, Some(snapshot()), false)
             .resume(resume_request(
                 execution_request("ticket", NOW),
                 CancellationToken::new(),
@@ -694,14 +798,14 @@ async fn a06_non_running_task_is_reported_by_status_and_never_resumed() {
             .expect("terminal task is a documented outcome");
         assert_eq!(outcome, ResumeOutcome::TaskNotRunning { status });
         assert_eq!(task_locks(&pool, "task").await, 0);
-        assert_eq!(ticket_consumed(&pool, "ticket").await, None);
+        assert_eq!(ticket_row(&pool, "ticket").await, None);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
         assert_eq!(task_status(&pool, "task").await, status.as_str());
     }
 }
 
 #[tokio::test]
-async fn a07_concurrent_consumption_of_one_ticket_succeeds_exactly_once() {
+async fn a07_concurrent_callers_with_one_ticket_id_succeed_exactly_once() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     let operations = Arc::new(SqliteOperationLedger::new(pool.clone()));
@@ -721,16 +825,22 @@ async fn a07_concurrent_consumption_of_one_ticket_succeeds_exactly_once() {
             successes += 1;
         }
     }
-    assert_eq!(successes, 1, "exactly one contender may consume the ticket");
+    assert_eq!(
+        successes, 1,
+        "exactly one contender may issue and consume the ticket"
+    );
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 1);
-    assert_eq!(ticket_consumed(&pool, "ticket").await, Some(NOW as i64));
+    assert_eq!(
+        ticket_row(&pool, "ticket").await,
+        Some((40_000, 1, Some(NOW as i64), "write_file".to_string(), 0))
+    );
 }
 
 #[tokio::test]
-async fn a08_failure_after_ticket_consumption_rolls_back_the_whole_transaction() {
+async fn a08_failure_after_ticket_issuance_rolls_back_the_whole_transaction() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
-    // A pre-existing operation id makes the Pending insert fail after the ticket UPDATE.
+    // A pre-existing operation id makes the Pending insert fail after the ticket INSERT.
     sqlx::query(
         "INSERT INTO operations
          (id, task_id, attempt_id, status, args_hash, tool_name, created_at)
@@ -747,7 +857,7 @@ async fn a08_failure_after_ticket_consumption_rolls_back_the_whole_transaction()
         "the operation insert must fail, got {result:?}"
     );
     assert_eq!(
-        ticket_consumed(&pool, "ticket").await,
+        ticket_row(&pool, "ticket").await,
         None,
         "ticket rolled back"
     );
@@ -756,20 +866,20 @@ async fn a08_failure_after_ticket_consumption_rolls_back_the_whole_transaction()
 }
 
 #[tokio::test]
-async fn a09_legacy_ticket_with_default_binding_never_authorizes_execution() {
+async fn a09_legacy_ticket_row_with_the_requested_id_is_rejected_and_left_untouched() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     // Row exactly as a pre-Phase-18 database holds it after migration 0009.
     sqlx::query(
         "INSERT INTO sandbox_tickets (id, approval_id, attempt_id, expires_at) \
-         VALUES ('legacy', 'approval', 'attempt', 40000)",
+         VALUES ('ticket', 'approval', 'attempt', 40000)",
     )
     .execute(&pool)
     .await
     .expect("seed legacy ticket");
     let legacy = sqlx::query_as::<_, (String, Option<String>, i64, i64)>(
         "SELECT task_id, operation_id, allow_network, binding_version \
-         FROM sandbox_tickets WHERE id = 'legacy'",
+         FROM sandbox_tickets WHERE id = 'ticket'",
     )
     .fetch_one(&pool)
     .await
@@ -780,93 +890,55 @@ async fn a09_legacy_ticket_with_default_binding_never_authorizes_execution() {
         "migration must not grant a binding"
     );
 
-    let operations = SqliteOperationLedger::new(pool.clone());
-    let result = operations
-        .begin_execution(execution_request("legacy", NOW))
+    let result = SqliteOperationLedger::new(pool.clone())
+        .begin_execution(execution_request("ticket", NOW))
         .await;
     assert!(
-        matches!(result, Err(StorageError::TicketInvalidOrConsumed)),
-        "legacy ticket must fail closed, got {result:?}"
-    );
-    let mut legacy_shaped = execution_request("legacy", NOW);
-    legacy_shaped.operation.task_id = TaskId::new("");
-    legacy_shaped.operation.attempt_id = AttemptId::new("");
-    legacy_shaped.operation.operation_id = OperationId::new("");
-    legacy_shaped.session_id = String::new();
-    legacy_shaped.operation.tool_name = String::new();
-    legacy_shaped.operation.args_hash = String::new();
-    legacy_shaped.workdir = String::new();
-    legacy_shaped.snapshot_hash = String::new();
-    assert!(
         matches!(
-            operations.begin_execution(legacy_shaped).await,
-            Err(StorageError::PreconditionFailed { .. })
+            result,
+            Err(StorageError::Conflict { ref resource }) if resource.contains("already issued")
         ),
-        "an empty binding can never match a legacy row"
+        "a pre-existing ticket row must be rejected, got {result:?}"
     );
-    assert_eq!(ticket_consumed(&pool, "legacy").await, None);
+    assert_eq!(
+        ticket_row(&pool, "ticket").await,
+        Some((40_000, 0, None, String::new(), -1)),
+        "the legacy row is neither overwritten nor consumed"
+    );
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
 }
 
 #[tokio::test]
-async fn a10_ticket_issue_persists_the_full_binding_and_rejects_incomplete_input() {
+async fn a10_fused_transaction_persists_the_network_decision_and_rejects_empty_bindings() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
-    let bound = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM sandbox_tickets WHERE id = 'ticket' AND task_id = 'task' \
-         AND attempt_id = 'attempt' AND operation_id = 'operation' AND session_id = 'session' \
-         AND tool_name = 'write_file' AND args_hash = 'args-hash' AND workdir = '.' \
-         AND snapshot_hash = 'snapshot-hash' AND allow_network = 0 AND binding_version = 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("count bound tickets");
-    assert_eq!(bound, 1, "an issued ticket must carry its complete binding");
-
-    let mut incomplete = binding();
-    incomplete.session_id = String::new();
-    let result = SqliteSandboxTicketRepository::new(pool.clone())
-        .issue(SandboxTicket {
-            id: "incomplete".to_string(),
-            binding: incomplete,
-            expires_at_millis: NOW + 30_000,
-        })
-        .await;
-    assert!(matches!(
-        result,
-        Err(ApprovalError::IncompleteBinding { .. })
-    ));
+    let mut networked = execution_request("ticket", NOW);
+    networked.allow_network = true;
+    SqliteOperationLedger::new(pool.clone())
+        .begin_execution(networked)
+        .await
+        .expect("issue and consume");
     assert_eq!(
-        count(
-            &pool,
-            "SELECT COUNT(*) FROM sandbox_tickets WHERE id = 'incomplete'"
-        )
-        .await,
-        0
+        ticket_row(&pool, "ticket").await,
+        Some((40_000, 1, Some(NOW as i64), "write_file".to_string(), 1))
     );
+
+    let mut empty = execution_request("empty", NOW);
+    empty.session_id = String::new();
+    assert!(matches!(
+        SqliteOperationLedger::new(pool.clone())
+            .begin_execution(empty)
+            .await,
+        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("empty binding")
+    ));
+    assert_eq!(ticket_row(&pool, "empty").await, None);
 }
 
 #[tokio::test]
-async fn a11_ticket_failures_keep_their_distinct_classes() {
+async fn a11_failures_keep_their_distinct_classes() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     let operations = SqliteOperationLedger::new(pool.clone());
-    assert!(matches!(
-        operations.begin_execution(execution_request("missing", NOW)).await,
-        Err(StorageError::NotFound { ref entity, .. }) if entity == "sandbox_ticket"
-    ));
-    sqlx::query("UPDATE sandbox_tickets SET expires_at = 10000 WHERE id = 'ticket'")
-        .execute(&pool)
-        .await
-        .expect("expire ticket");
-    assert!(matches!(
-        operations.begin_execution(execution_request("ticket", NOW)).await,
-        Err(StorageError::PreconditionFailed { ref reason }) if reason.contains("expired")
-    ));
-    sqlx::query("UPDATE sandbox_tickets SET expires_at = 40000 WHERE id = 'ticket'")
-        .execute(&pool)
-        .await
-        .expect("unexpire ticket");
     operations
         .begin_execution(execution_request("ticket", NOW))
         .await
@@ -877,6 +949,15 @@ async fn a11_ticket_failures_keep_their_distinct_classes() {
             .await,
         Err(StorageError::Conflict { .. })
     ));
+    assert!(
+        !matches!(
+            operations
+                .begin_execution(execution_request("ticket", NOW + 2))
+                .await,
+            Err(StorageError::NotFound { .. })
+        ),
+        "a replayed ticket is not a missing record"
+    );
 
     // A closed database is unavailable, never "not found".
     pool.close().await;
@@ -896,7 +977,7 @@ async fn a11_corrupt_task_status_is_not_reported_as_not_found() {
         .execute(&pool)
         .await
         .expect("corrupt task status");
-    let result = stack(&pool, Some(snapshot()))
+    let result = stack(&pool, Some(snapshot()), false)
         .resume(resume_request(
             execution_request("ticket", NOW),
             CancellationToken::new(),
@@ -909,5 +990,5 @@ async fn a11_corrupt_task_status_is_not_reported_as_not_found() {
         ),
         "corruption must stay corruption, got {result:?}"
     );
-    assert_eq!(ticket_consumed(&pool, "ticket").await, None);
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
 }

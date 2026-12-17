@@ -17,6 +17,7 @@ use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::scoped_token::ScopedTokenValue;
 use crate::runtime::resource_lock::ResourceLockManager;
 use std::sync::{Arc, Mutex};
+use tracing::error;
 
 /// State produced by an approval decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,11 @@ pub enum ResumeOutcome {
         key: String,
         /// Current holder.
         owner: String,
+    },
+    /// The bounded lock wait elapsed without acquiring every resource; nothing was consumed.
+    LockTimeout {
+        /// Wait budget that elapsed, in milliseconds.
+        millis: u64,
     },
     /// The caller cancelled before the ticket was consumed.
     Cancelled,
@@ -212,6 +218,8 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     ///
     /// The approval row is marked first; the resume path requires both `approved` and
     /// `Queued`, so a crash between the two writes leaves the Task suspended without authority.
+    /// Ledger failures are surfaced as [`ApprovalError::Storage`], never as an illegal
+    /// transition.
     pub async fn decide(
         &self,
         task_id: &TaskId,
@@ -251,15 +259,7 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
                 timestamp_millis: now_millis,
             })
             .await
-            .map_err(|_| ApprovalError::IllegalTransition {
-                approval_id: approval_id.to_string(),
-                from: "waiting_approval",
-                to: if granted {
-                    "queued"
-                } else {
-                    "needs_human_check"
-                },
-            })?;
+            .map_err(ApprovalError::Storage)?;
         self.tokens
             .lock()
             .expect("token manager lock")
@@ -337,11 +337,12 @@ where
 
     /// Runs the fail-closed resume sequence for a granted Task.
     ///
-    /// Order: cancellation -> Task `Running` -> approval granted for this Task -> all locks
-    /// -> Worktree snapshot -> one fused ticket-consume plus `Pending -> Executing`
-    /// transaction. Drift moves the Task to `NeedsHumanCheck` and releases the locks it just
-    /// took; every other failure leaves the Task and the ticket untouched. Nothing in this
-    /// method calls an external tool; the caller may only do so after `Executing`.
+    /// Order: cancellation -> Task `Running` -> approval granted for this Task and matching
+    /// the approved snapshot -> all locks -> Worktree snapshot -> one fused transaction that
+    /// issues and consumes the ticket and moves the Operation `Pending -> Executing`. Drift
+    /// moves the Task to `NeedsHumanCheck` and releases the locks it just took; every other
+    /// failure leaves the Task untouched and no ticket exists. Nothing in this method calls an
+    /// external tool; the caller may only do so after [`ResumeOutcome::Executing`].
     pub async fn resume(&self, request: ResumeRequest) -> Result<ResumeOutcome, ApprovalError> {
         if request.cancellation.is_cancelled() {
             return Ok(ResumeOutcome::Cancelled);
@@ -364,6 +365,15 @@ where
                 approval_id: request.approval_id.to_string(),
             });
         }
+        // The persisted approval, not the caller's struct, defines the approved snapshot.
+        if approval.snapshot_hash != request.expected_snapshot.state_hash
+            || approval.worktree_head != request.expected_snapshot.head
+            || request.workdir != request.execution.workdir
+        {
+            return Err(ApprovalError::HashMismatch {
+                approval_id: request.approval_id.to_string(),
+            });
+        }
         let acquired = self
             .locks
             .acquire_with_wait(
@@ -376,16 +386,17 @@ where
             .await;
         match acquired {
             Ok(()) => {}
-            Err(LockError::Conflict { key, owner: _ }) if key == "cancelled" => {
-                return Ok(ResumeOutcome::Cancelled);
-            }
+            Err(LockError::Cancelled { .. }) => return Ok(ResumeOutcome::Cancelled),
             Err(LockError::Conflict { key, owner }) => {
                 return Ok(ResumeOutcome::LockConflict { key, owner });
+            }
+            Err(LockError::Timeout { millis, .. }) => {
+                return Ok(ResumeOutcome::LockTimeout { millis });
             }
             Err(other) => return Err(ApprovalError::Lock(other)),
         }
         if request.cancellation.is_cancelled() {
-            self.locks.release_all(&task_id).await?;
+            self.release_quietly(&task_id).await;
             return Ok(ResumeOutcome::Cancelled);
         }
         let validation = self
@@ -398,7 +409,8 @@ where
             Err(_) => Some("worktree state could not be confirmed".to_string()),
         };
         if let Some(reason) = drift {
-            self.tasks
+            let committed = self
+                .tasks
                 .commit_transition(TaskTransition {
                     task_id: task_id.clone(),
                     from: TaskStatus::Running,
@@ -415,24 +427,45 @@ where
                     outbox_topic: "task.approval".to_string(),
                     timestamp_millis: request.execution.timestamp_millis,
                 })
-                .await?;
-            self.locks.release_all(&task_id).await?;
+                .await;
+            if let Err(storage_error) = committed {
+                // Never leak the locks until their TTL when the transition could not commit.
+                self.release_quietly(&task_id).await;
+                return Err(ApprovalError::Storage(storage_error));
+            }
             self.tokens
                 .lock()
                 .expect("token manager lock")
                 .apply_task_status(&task_id, TaskStatus::NeedsHumanCheck);
+            self.locks.release_all(&task_id).await?;
             return Ok(ResumeOutcome::NeedsHumanCheck { reason });
         }
         if request.cancellation.is_cancelled() {
-            self.locks.release_all(&task_id).await?;
+            self.release_quietly(&task_id).await;
             return Ok(ResumeOutcome::Cancelled);
         }
         match self.operations.begin_execution(request.execution).await {
             Ok(()) => Ok(ResumeOutcome::Executing),
             Err(error) => {
-                self.locks.release_all(&task_id).await?;
+                // The original refusal is the security-relevant result; a release failure is
+                // logged, never used to mask it.
+                self.release_quietly(&task_id).await;
                 Err(ApprovalError::Storage(error))
             }
+        }
+    }
+
+    /// Releases every lock owned by the Task, logging (not propagating) a failure.
+    ///
+    /// Used on failure paths where another error already carries the outcome; the lease TTL is
+    /// the backstop if the release itself could not be persisted.
+    async fn release_quietly(&self, task_id: &TaskId) {
+        if let Err(release_error) = self.locks.release_all(task_id).await {
+            error!(
+                task_id = %task_id,
+                error = %release_error,
+                "failed to release resource locks on an approval resume failure path"
+            );
         }
     }
 }

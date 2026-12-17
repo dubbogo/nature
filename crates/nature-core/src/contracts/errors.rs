@@ -341,6 +341,12 @@ pub enum OperationRetentionError {
 /// Resource lock errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockError {
+    /// The caller cancelled the acquisition; no lock is retained.
+    #[error("lock acquisition for task {task_id} was cancelled")]
+    Cancelled {
+        /// Calling Task.
+        task_id: String,
+    },
     /// The resource is held by another Task.
     #[error("resource {key} is held by task {owner}")]
     Conflict {
@@ -413,12 +419,6 @@ pub enum ApprovalError {
     HashMismatch {
         /// Approval identifier.
         approval_id: String,
-    },
-    /// The ticket binding is incomplete and cannot authorize any call.
-    #[error("ticket {ticket_id} has an incomplete binding")]
-    IncompleteBinding {
-        /// Ticket identifier.
-        ticket_id: String,
     },
     /// Persistence rejected or could not complete the request.
     ///

@@ -12,7 +12,7 @@ use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
     OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
-    StartupReconciliation, TaskRecord, TaskRepository, TaskTransition,
+    StartupReconciliation, TICKET_TTL_MILLIS, TaskRecord, TaskRepository, TaskTransition,
 };
 use crate::domain::task_fsm::is_allowed;
 
@@ -517,13 +517,13 @@ impl OperationRepository for SqliteOperationLedger {
         }
         let operation = &request.operation;
         let ticket_id = request.ticket_id.as_str();
+        let approval_id = request.approval_id.as_str();
         let network = i64::from(request.allow_network);
-        // An empty binding field can never name an exact call; rejecting it here keeps legacy
-        // rows (whose binding columns default to '') out of reach even before the row is read.
+        // An empty binding field can never name an exact call.
         if ticket_id.is_empty()
             || operation.task_id.as_str().is_empty()
             || operation.attempt_id.as_str().is_empty()
-            || request.approval_id.as_str().is_empty()
+            || approval_id.is_empty()
             || operation.operation_id.as_str().is_empty()
             || request.session_id.is_empty()
             || operation.tool_name.is_empty()
@@ -538,110 +538,74 @@ impl OperationRepository for SqliteOperationLedger {
                 ),
             });
         }
-        type TicketRow = (
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-            String,
-            String,
-            i64,
-            i64,
-            Option<i64>,
-            i64,
-        );
-        let ticket = sqlx::query_as::<_, TicketRow>(
-            "SELECT task_id, attempt_id, approval_id, operation_id, session_id, tool_name, \
-                    args_hash, workdir, snapshot_hash, allow_network, binding_version, \
-                    consumed_at, expires_at \
-             FROM sandbox_tickets WHERE id = ?",
+        // The persisted approval is the source of truth for what was approved.
+        let approval = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT task_id, attempt_id, status, snapshot_hash FROM approvals WHERE id = ?",
         )
-        .bind(ticket_id)
+        .bind(approval_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_row)?;
-        let Some(row) = ticket else {
+        let Some((approval_task, approval_attempt, approval_status, approval_snapshot)) = approval
+        else {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::NotFound {
-                entity: "sandbox_ticket".to_string(),
-                id: ticket_id.to_string(),
+                entity: "approval".to_string(),
+                id: approval_id.to_string(),
             });
         };
-        let (
-            task_id,
-            attempt_id,
-            approval_id,
-            operation_id,
-            session_id,
-            tool_name,
-            args_hash,
-            workdir,
-            snapshot_hash,
-            allow_network,
-            binding_version,
-            consumed_at,
-            expires_at,
-        ) = row;
-        // Classify before the conditional write so a binding drift, a replay and an expiry stay
-        // distinguishable (drift is reported first: it is the security signal); only the write
-        // below decides who wins a race.
-        if binding_version != 1 || operation_id.is_none() {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::TicketInvalidOrConsumed);
-        }
-        if task_id != operation.task_id.as_str()
-            || attempt_id != operation.attempt_id.as_str()
-            || approval_id != request.approval_id.as_str()
-            || operation_id.as_deref() != Some(operation.operation_id.as_str())
-            || session_id != request.session_id
-            || tool_name != operation.tool_name
-            || args_hash != operation.args_hash
-            || workdir != request.workdir
-            || snapshot_hash != request.snapshot_hash
-            || allow_network != network
+        let approval_problem = if approval_status != "approved" {
+            Some(format!(
+                "approval {approval_id} is {approval_status}, not approved"
+            ))
+        } else if approval_task != operation.task_id.as_str()
+            || approval_attempt != operation.attempt_id.as_str()
         {
+            Some(format!(
+                "approval {approval_id} does not belong to task {} attempt {}",
+                operation.task_id, operation.attempt_id
+            ))
+        } else if approval_snapshot != request.snapshot_hash {
+            Some(format!(
+                "approval {approval_id} snapshot does not match the request"
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = approval_problem {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::TicketInvalidOrConsumed);
+            return Err(StorageError::PreconditionFailed { reason });
         }
-        if let Some(consumed_at) = consumed_at {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::Conflict {
-                resource: format!("sandbox ticket {ticket_id} consumed at {consumed_at}"),
-            });
-        }
-        if expires_at <= now {
+        let attempt_session = sqlx::query_scalar::<_, String>(
+            "SELECT session_id FROM attempts WHERE id = ? AND task_id = ?",
+        )
+        .bind(operation.attempt_id.as_str())
+        .bind(operation.task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if attempt_session.as_deref() != Some(request.session_id.as_str()) {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::PreconditionFailed {
-                reason: format!("sandbox ticket {ticket_id} expired at {expires_at}"),
+                reason: format!(
+                    "session does not match attempt {} of task {}",
+                    operation.attempt_id, operation.task_id
+                ),
             });
         }
-        let consumed = sqlx::query(
-            "UPDATE sandbox_tickets
-             SET consumed_at = ?
-             WHERE id = ?
-               AND consumed_at IS NULL
-               AND expires_at > ?
-               AND binding_version = 1
-               AND task_id = ?
-               AND attempt_id = ?
-               AND approval_id = ?
-               AND operation_id = ?
-               AND session_id = ?
-               AND tool_name = ?
-               AND args_hash = ?
-               AND workdir = ?
-               AND snapshot_hash = ?
-               AND allow_network = ?",
+        // Issue and consume the ticket here. A row with this id may never pre-exist: a replay
+        // or a legacy row is rejected, never overwritten.
+        let issued = sqlx::query(
+            "INSERT INTO sandbox_tickets
+             (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name,
+              args_hash, workdir, snapshot_hash, allow_network, binding_version,
+              expires_at, consumed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
         )
-        .bind(now)
         .bind(ticket_id)
-        .bind(now)
-        .bind(operation.task_id.as_str())
+        .bind(approval_id)
         .bind(operation.attempt_id.as_str())
-        .bind(request.approval_id.as_str())
+        .bind(operation.task_id.as_str())
         .bind(operation.operation_id.as_str())
         .bind(&request.session_id)
         .bind(&operation.tool_name)
@@ -649,14 +613,17 @@ impl OperationRepository for SqliteOperationLedger {
         .bind(&request.workdir)
         .bind(&request.snapshot_hash)
         .bind(network)
+        .bind(now.saturating_add(TICKET_TTL_MILLIS as i64))
+        .bind(now)
         .execute(&mut *tx)
-        .await
-        .map_err(map_row)?
-        .rows_affected();
-        if consumed != 1 {
+        .await;
+        if let Err(error) = issued {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::Conflict {
-                resource: format!("sandbox ticket {ticket_id} concurrent consumption"),
+            return Err(match map_row(error) {
+                StorageError::Conflict { .. } => StorageError::Conflict {
+                    resource: format!("sandbox ticket {ticket_id} already issued"),
+                },
+                other => other,
             });
         }
         let inserted = sqlx::query(
