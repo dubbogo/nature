@@ -16,6 +16,10 @@ use nature_core::contracts::ports::{
 use std::sync::Arc;
 use tempfile::TempDir;
 
+async fn test_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+    open(path).await.expect("open test SQLite")
+}
+
 async fn repository() -> (SqliteRetentionOrchestrationRepository, TempDir) {
     let temp = TempDir::new().expect("temporary directory");
     let pool = open(&temp.path().join("nature.db"))
@@ -140,6 +144,7 @@ async fn concurrent_first_reserve_has_exactly_one_winner() {
     let repository = Arc::new(repository);
     let first = repository.clone();
     let second = repository.clone();
+    let pool = test_pool(&path).await;
 
     let (first, second) = tokio::join!(first.reserve(request()), second.reserve(request()));
 
@@ -155,7 +160,7 @@ async fn concurrent_first_reserve_has_exactly_one_winner() {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM retention_orchestration_attempts WHERE attempt_id = 'attempt'",
     )
-    .fetch_one(repository.pool())
+    .fetch_one(&pool)
     .await
     .expect("count attempts");
     assert_eq!(count, 1);
@@ -193,6 +198,7 @@ async fn status_query_does_not_write_to_the_database() {
     let temp = TempDir::new().expect("temporary directory");
     let path = temp.path().join("nature.db");
     let repository = repository_at(&path).await;
+    let pool = test_pool(&path).await;
     repository.reserve(request()).await.expect("reserve");
     let before: (String, String, String, Option<String>) = sqlx::query_as(
         "SELECT sanitized_plan, target_selection_digest, reserved_state, outcome
@@ -201,7 +207,7 @@ async fn status_query_does_not_write_to_the_database() {
            ON outcomes.attempt_id = attempts.attempt_id
          WHERE attempts.attempt_id = 'attempt'",
     )
-    .fetch_one(repository.pool())
+    .fetch_one(&pool)
     .await
     .expect("data version before");
 
@@ -219,13 +225,13 @@ async fn status_query_does_not_write_to_the_database() {
            ON outcomes.attempt_id = attempts.attempt_id
          WHERE attempts.attempt_id = 'attempt'",
     )
-    .fetch_one(repository.pool())
+    .fetch_one(&pool)
     .await
     .expect("row after reads");
     let outcome_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM retention_orchestration_outcomes WHERE attempt_id = 'attempt'",
     )
-    .fetch_one(repository.pool())
+    .fetch_one(&pool)
     .await
     .expect("outcome count after reads");
     assert_eq!(outcome_count, 0);
