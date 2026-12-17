@@ -17,6 +17,7 @@ pub mod resource_lock;
 pub mod retention_execution_attempt;
 pub mod retention_orchestration_api;
 pub mod retention_orchestration_host;
+pub mod retention_orchestration_http;
 
 pub mod service_lifecycle;
 pub mod status_monitor;
