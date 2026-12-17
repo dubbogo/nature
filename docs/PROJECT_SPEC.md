@@ -1771,6 +1771,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Durable Host Repository Persistence | 现有 SQLite / sqlx | Phase 13（不新增依赖或存储驱动；仅实现 Phase 12 契约的持久化 Adapter） |
 | Trusted Host API Boundary | 现有 runtime / storage 契约 | Phase 14（不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host HTTP Transport | 现有 Axum | Phase 15（仅暴露 Phase 14 status / outcome API；不新增 Runtime 执行权或外部副作用） |
+| Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2113,6 +2114,26 @@ outcome 提交，不新增执行权、调度、重试、目标选择、删除或
 Phase 15 不实现 Runtime 执行器、调度器、目标选择、不可逆删除、失败证据正文、
 `Unknown` 自动重试、公共未认证 API 或生产部署能力。
 
+### Phase 16：Trusted Host Audit Projection
+
+目标：在 Phase 13 持久化的 reservation 与 first outcome 之上，为已认证授权的
+可信宿主定义只读、脱敏、可分页的审计投影契约。投影只反映已提交的持久化事实
+与 Phase 15 schema 版本，不携带原始目标、凭据、失败证据正文或宿主授权详情。
+
+交付：
+
+- 授权前置的 audit projection 查询契约。
+- attempt id、绑定摘要、reservation 决策、首个 explicit outcome、时间戳与
+  schema 版本的脱敏投影字段。
+- 稳定排序与显式分页边界（含不透明 `next_page` 语义）。
+- 授权失败、非法分页、只读性、脱敏与重启后一致性测试。
+- Phase 16 收口报告。
+
+Phase 16 不新增依赖、存储 schema、迁移、认证协议、权限模型、Runtime 执行器、
+调度器、目标选择、不可逆删除、失败证据正文、外部副作用、`Unknown` 自动重试、
+公共未认证 API、CLI、SDK 或生产部署能力。投影不得提供任何写入口，也不得修改
+reservation、outcome、review facts 或 Task 状态。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2372,6 +2393,19 @@ Phase 15 不实现 Runtime 执行器、调度器、目标选择、不可逆删�
 - `Unknown` outcome 提交后，HTTP 层不得提供重试、重新授权或状态改写入口。
 - 非法请求必须被拒绝，不得部分写入持久化状态。
 - HTTP 日志与错误响应不得包含凭据、完整失败证据、模型输出或未选择目标路径。
+- 真实认证协议、授权系统、TLS、部署入口、目标选择与不可逆删除为 `NOT_RUN`。
+
+### 17.16 Phase 16
+
+- 未认证或未授权请求必须统一拒绝，且不泄露 attempt 是否存在。
+- 授权失败不得调用投影查询、orchestration service 或 Repository。
+- 授权后的投影查询必须只读，不修改 reservation、outcome、review facts 或 Task 状态。
+- 非法分页游标或 page size 必须明确拒绝，不得回退到第一页或返回未校验数据。
+- 分页必须使用稳定排序和不透明 `next_page`；游标不得编码可读的目标路径、凭据或证据正文。
+- 投影只包含脱敏事实：attempt id、绑定摘要、reservation 决策、首个 explicit outcome、
+  时间戳与 schema 版本；不得包含原始目标、凭据、宿主授权详情或失败证据正文。
+- 重启后投影结果必须与 Phase 13 持久化事实一致。
+- `Unknown` outcome 在投影中只呈现为持久化状态，不得生成重试、重新授权或状态改写入口。
 - 真实认证协议、授权系统、TLS、部署入口、目标选择与不可逆删除为 `NOT_RUN`。
 
 ## 18. Phase 0 执行任务

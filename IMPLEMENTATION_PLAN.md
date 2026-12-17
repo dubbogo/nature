@@ -240,6 +240,18 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 只提供 status 与 explicit outcome 两个端点，不新增执行权、调度、重试或副作用。
 - 先落地规格与 RFC，再实现 HTTP 契约与行为测试，最后收口。
 
+## Phase 16 — Trusted Host Audit Projection
+
+当前状态：规格与 RFC 定义中；本阶段未实现。
+
+- 目标是在 Phase 13 持久化事实之上，为已认证授权的宿主定义只读、脱敏、分页审计投影。
+- 投影只暴露 attempt id、绑定摘要、reservation 决策、首个 explicit outcome、时间戳与 schema 版本。
+- 宿主继续拥有认证、授权、目标选择、不可逆删除与失败证据正文；投影不新增执行权、调度、
+  重试或任何写入口。
+- 入口前置：合并本阶段规格与 RFC 0186 后，才能创建实现 issue；实现前必须复用 Phase 15
+  授权边界并明确 projection 契约、分页游标与脱敏字段。
+- 交付顺序：先契约与行为测试，再实现只读查询与错误映射，最后收口报告。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
