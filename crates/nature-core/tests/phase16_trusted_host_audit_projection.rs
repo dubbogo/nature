@@ -330,6 +330,20 @@ async fn pagination_is_stable_and_cursors_are_opaque() {
         invalid.to_string(),
         "operation precondition failed: retention audit cursor token is invalid"
     );
+
+    let unknown = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: Some(RetentionAuditCursor {
+                token: retention_audit_cursor_token("missing-attempt"),
+            }),
+            page_size: 2,
+        })
+        .await
+        .expect_err("unknown cursor");
+    assert_eq!(
+        unknown.to_string(),
+        "operation precondition failed: retention audit cursor token does not match an ordering key"
+    );
 }
 
 #[tokio::test]

@@ -198,7 +198,7 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
     ) -> Result<RetentionAuditPage, StorageError> {
         query.validate()?;
         let cursor_attempt_id = match &query.cursor {
-            None => None,
+            None => Ok(None),
             Some(cursor) => {
                 validate_retention_audit_cursor_token(&cursor.token)?;
                 let ordering_keys = sqlx::query_scalar::<_, String>(
@@ -210,8 +210,15 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
                 ordering_keys
                     .into_iter()
                     .find(|attempt_id| retention_audit_cursor_token(attempt_id) == cursor.token)
+                    .map(|attempt_id| Ok(Some(attempt_id)))
+                    .unwrap_or_else(|| {
+                        Err(StorageError::PreconditionFailed {
+                            reason: "retention audit cursor token does not match an ordering key"
+                                .to_owned(),
+                        })
+                    })
             }
-        };
+        }?;
 
         let stored =
             sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<i64>)>(
