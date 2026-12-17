@@ -65,6 +65,8 @@ $env:NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
   `TrustedHostAuthorizationExtractor::Authorized` 的装配，那是后续任务，不是现状。
 - **SSE**：Watchdog 每次按状态机把 Task 迁移为 `Failed` 后，向所有已连接的订阅者广播
   `task_timeout` 事件，载荷只有 Task id。优雅停机时流会被服务主动结束，不会被空闲连接拖住。
+  事件流对慢消费者是尽力而为：每个订阅者有有界缓冲，落后的订阅者会跳过错过的事件（不重排、不回放），
+  需要精确状态的客户端应通过 Task API 重新同步。
 - **运行状态快照**：只包含 Task 状态计数、队列、Engine 标识、脱敏后的资源键与最近错误；不含 Prompt、
   模型输出、凭据或路径。快照失败返回不带原因的 503。
 - 表中的“本地进程 `NOT_RUN`”指：路由可达性、SSE 真实回环监听与优雅停机由 Composition 级测试
