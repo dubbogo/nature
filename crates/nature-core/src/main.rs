@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("failed to start async runtime")?;
-    let (composition, _outbox_publisher) = runtime
+    let (mut composition, _outbox_publisher) = runtime
         .block_on(build_persistent(&config))
         .context("startup reconciliation failed")?;
 
