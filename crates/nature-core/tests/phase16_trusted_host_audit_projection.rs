@@ -420,7 +420,7 @@ async fn existing_database_is_migrated_to_stored_cursor_tokens() {
     sqlx::query(
         "INSERT INTO retention_orchestration_attempts
          (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
-         VALUES ('legacy-attempt', 'HostHeldPayloadReferences',
+         VALUES ('m-legacy-attempt', 'HostHeldPayloadReferences',
                  'target-selection-binding', 'Completed')",
     )
     .execute(&pool)
@@ -435,32 +435,33 @@ async fn existing_database_is_migrated_to_stored_cursor_tokens() {
         "SELECT retention_audit_cursor_token
          FROM retention_orchestration_attempts WHERE attempt_id = ?",
     )
-    .bind("legacy-attempt")
+    .bind("m-legacy-attempt")
     .fetch_one(&pool)
     .await
     .expect("read stored cursor token");
 
     assert_eq!(stored_token.as_deref(), None);
 
-    sqlx::query(
-        "INSERT INTO retention_orchestration_attempts
-         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
-         VALUES ('new-attempt', 'HostHeldPayloadReferences',
-                 'target-selection-binding', 'Reserved')",
-    )
-    .execute(&pool)
-    .await
-    .expect("seed migrated row");
-
     let repository = SqliteRetentionOrchestrationRepository::new(pool);
+    for attempt_id in ["a-new-attempt", "z-new-attempt"] {
+        repository
+            .reserve(request(attempt_id))
+            .await
+            .expect("reserve a row with a stored token");
+    }
     let page = repository
         .audit_page(RetentionAuditPageQuery {
             cursor: None,
-            page_size: 1,
+            page_size: 2,
         })
         .await
         .expect("first audit page");
-    let legacy_cursor = page.next_page.expect("legacy next page cursor");
+    assert_eq!(page.records[1].attempt_id.as_str(), "m-legacy-attempt");
+    let legacy_cursor = page.next_page.expect("cursor pointing at the legacy row");
+    assert_eq!(
+        legacy_cursor.token,
+        retention_audit_cursor_token("m-legacy-attempt")
+    );
 
     let second = repository
         .audit_page(RetentionAuditPageQuery {
@@ -469,11 +470,21 @@ async fn existing_database_is_migrated_to_stored_cursor_tokens() {
         })
         .await
         .expect("second audit page");
-    assert!(
-        second
-            .records
-            .iter()
-            .all(|record| record.attempt_id.as_str() != "legacy-attempt")
+    assert_eq!(second.records[0].attempt_id.as_str(), "z-new-attempt");
+    assert!(second.next_page.is_none());
+
+    let unmatched = repository
+        .audit_page(RetentionAuditPageQuery {
+            cursor: Some(RetentionAuditCursor {
+                token: retention_audit_cursor_token("missing-attempt"),
+            }),
+            page_size: 1,
+        })
+        .await
+        .expect_err("unmatched token must not resolve to a legacy row");
+    assert_eq!(
+        unmatched.to_string(),
+        "operation precondition failed: retention audit cursor token does not match an ordering key"
     );
 }
 
