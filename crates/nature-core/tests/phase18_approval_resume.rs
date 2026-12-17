@@ -333,14 +333,28 @@ async fn spawn_decide(
     .expect("join decide")
 }
 
-/// Synchronization point for a resume spawned right before this call on the current-thread
-/// runtime (every test here uses the default `#[tokio::test]` flavor): one `yield_now` re-queues
-/// the test task at the back of the run queue, so the scheduler polls every queued task once.
-/// The spawned resume runs its first poll up to its first await point, which `resume` makes the
-/// per-Task guard wait (nothing is awaited before it), and parks there while the holder keeps
-/// the guard. This observes the wait by scheduling semantics, not by a timing guess.
-async fn let_spawned_resume_reach_the_guard() {
-    tokio::task::yield_now().await;
+/// Spawns a resume and returns once its first poll has completed, on the current-thread runtime
+/// (every test here uses the default `#[tokio::test]` flavor). The spawned task first sends on
+/// `entered` (synchronous: it only queues the test task's waker) and then, inside the same
+/// poll, runs synchronously into `resume` up to its first await point, the per-Task guard wait
+/// (`resume` awaits nothing before `lock_owned()`), where it parks while another caller holds
+/// the guard. Polls are not interleaved on one thread, so when the scheduler resumes the test
+/// task after `entered`, the resume is parked on the guard.
+async fn spawn_resume_parked_on_guard<F>(resume: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = entered_tx.send(());
+        resume.await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the spawned resume must start")
+        .expect("the spawned resume must not be dropped before it starts");
+    handle
 }
 
 /// Worktree Port whose observation is fixed by the test, or fails like an unavailable host.
@@ -1591,15 +1605,15 @@ async fn a07_two_resume_instances_over_one_ledger_execute_once_and_keep_the_winn
     });
     entered.notified().await;
     let b_stack = stack_with_locks(&pool, locks);
-    let b = tokio::spawn(async move {
+    let b = spawn_resume_parked_on_guard(async move {
         b_stack
             .resume(resume_request(
                 execution_request("ticket-b", NOW),
                 CancellationToken::new(),
             ))
             .await
-    });
-    let_spawned_resume_reach_the_guard().await;
+    })
+    .await;
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM operations").await,
         0,
@@ -1748,7 +1762,7 @@ async fn a06_cancelling_while_waiting_for_the_task_guard_returns_promptly() {
     let waiting = {
         let stack = shared.clone();
         let cancellation = cancellation.clone();
-        tokio::spawn(async move {
+        spawn_resume_parked_on_guard(async move {
             stack
                 .resume(resume_request(
                     execution_request("ticket-b", NOW),
@@ -1757,9 +1771,8 @@ async fn a06_cancelling_while_waiting_for_the_task_guard_returns_promptly() {
                 .await
                 .expect("waiting resume completes")
         })
+        .await
     };
-    // Park the second resume on the guard before cancelling it.
-    let_spawned_resume_reach_the_guard().await;
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
