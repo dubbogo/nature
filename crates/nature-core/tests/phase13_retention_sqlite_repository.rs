@@ -1,0 +1,123 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 13 SQLite repository adapter acceptance tests (spec section 17.13).
+
+use nature_core::adapters::storage::sqlite::open;
+use nature_core::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
+use nature_core::contracts::errors::StorageError;
+use nature_core::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
+use nature_core::contracts::ports::{
+    RetentionExecutionResultInput, RetentionOrchestrationOutcomeRepository,
+    RetentionOrchestrationRepository, RetentionOrchestrationRequest,
+    RetentionOrchestrationReservationDecision, RetentionOrchestrationState,
+    RetentionOrchestrationSubmissionDecision,
+};
+use tempfile::TempDir;
+
+async fn repository() -> (SqliteRetentionOrchestrationRepository, TempDir) {
+    let temp = TempDir::new().expect("temporary directory");
+    let pool = open(&temp.path().join("nature.db"))
+        .await
+        .expect("open SQLite");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("run migrations");
+    (SqliteRetentionOrchestrationRepository::new(pool), temp)
+}
+
+fn request() -> RetentionOrchestrationRequest {
+    RetentionOrchestrationRequest {
+        attempt_id: RetentionExecutionAttemptId::new("attempt"),
+        sanitized_plan: "HostHeldPayloadReferences".to_owned(),
+        target_selection_digest: "target-digest".to_owned(),
+    }
+}
+
+fn input(outcome: RetentionExecutionOutcome) -> RetentionExecutionResultInput {
+    RetentionExecutionResultInput {
+        attempt_id: RetentionExecutionAttemptId::new("attempt"),
+        sanitized_plan: "HostHeldPayloadReferences".to_owned(),
+        target_selection_digest: "target-digest".to_owned(),
+        completed_at_millis: 42,
+        outcome: Some(outcome),
+        failure_reason: (outcome == RetentionExecutionOutcome::Failed)
+            .then(|| "sanitized-failure-evidence".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn reserve_is_idempotent_for_the_same_binding() {
+    let (repository, _temp) = repository().await;
+
+    assert_eq!(
+        repository.reserve(request()).await.expect("first reserve"),
+        RetentionOrchestrationReservationDecision::Granted
+    );
+    assert_eq!(
+        repository.reserve(request()).await.expect("repeat reserve"),
+        RetentionOrchestrationReservationDecision::Existing {
+            state: RetentionOrchestrationState::Reserved
+        }
+    );
+}
+
+#[tokio::test]
+async fn reserve_rejects_a_different_binding() {
+    let (repository, _temp) = repository().await;
+    repository.reserve(request()).await.expect("reserve");
+    let mut conflicting = request();
+    conflicting.target_selection_digest = "other-digest".to_owned();
+
+    assert_eq!(
+        repository.reserve(conflicting).await.expect_err("conflict"),
+        StorageError::RetentionBindingConflict
+    );
+}
+
+#[tokio::test]
+async fn submit_records_the_first_outcome_once() {
+    let (repository, _temp) = repository().await;
+    repository.reserve(request()).await.expect("reserve");
+
+    assert_eq!(
+        repository
+            .submit(input(RetentionExecutionOutcome::Succeeded))
+            .await
+            .expect("submit"),
+        RetentionOrchestrationSubmissionDecision::Recorded
+    );
+    assert_eq!(
+        repository
+            .submit(input(RetentionExecutionOutcome::Failed))
+            .await
+            .expect("duplicate submit"),
+        RetentionOrchestrationSubmissionDecision::AlreadyCompleted {
+            outcome: RetentionExecutionOutcome::Succeeded
+        }
+    );
+}
+
+#[tokio::test]
+async fn unknown_outcome_is_persisted_as_unknown() {
+    let (repository, _temp) = repository().await;
+    repository.reserve(request()).await.expect("reserve");
+    repository
+        .submit(input(RetentionExecutionOutcome::Unknown))
+        .await
+        .expect("submit Unknown");
+
+    let status = repository
+        .status(&RetentionExecutionAttemptId::new("attempt"))
+        .await
+        .expect("status");
+
+    assert_eq!(
+        status.map(|status| (status.state, status.outcome)),
+        Some((
+            RetentionOrchestrationState::Unknown,
+            Some(RetentionExecutionOutcome::Unknown)
+        ))
+    );
+}
