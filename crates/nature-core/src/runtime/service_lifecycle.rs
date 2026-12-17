@@ -190,22 +190,43 @@ impl ServiceLifecycle {
         });
 
         shutdown.cancelled().await;
+        // One deadline covers background tasks, the HTTP server and the hooks: a task that
+        // ignores its token must not keep the process alive past the configured bound.
+        let deadline = tokio::time::Instant::now() + self.shutdown_timeout;
         self.ingress.cancel();
         background.cancel();
-        for handle in handles {
-            let _ = handle.await;
+        for mut handle in handles {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                tracing::error!("background task exceeded the shutdown deadline; aborting it");
+                handle.abort();
+                return Err(ServiceLifecycleError::ShutdownTimeout);
+            }
         }
-        let _ = server.await;
+        let mut server = server;
+        if tokio::time::timeout_at(deadline, &mut server)
+            .await
+            .is_err()
+        {
+            tracing::error!("HTTP server exceeded the shutdown deadline; aborting it");
+            server.abort();
+            return Err(ServiceLifecycleError::ShutdownTimeout);
+        }
 
         let hooks = self.hooks;
-        let timeout = self.shutdown_timeout;
-        let completed = tokio::time::timeout(timeout, async {
+        let completed = tokio::time::timeout_at(deadline, async {
             for hook in hooks {
                 hook.shutdown().await;
             }
         })
         .await;
-        completed.map_err(|_| ServiceLifecycleError::ShutdownTimeout)
+        if completed.is_err() {
+            tracing::error!("shutdown hook exceeded the shutdown deadline");
+            return Err(ServiceLifecycleError::ShutdownTimeout);
+        }
+        Ok(())
     }
 }
 

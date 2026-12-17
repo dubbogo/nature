@@ -57,7 +57,7 @@ pub const RETENTION_ORCHESTRATION_API_SCHEMA: &str = r#"{
 ///
 /// The HTTP transport never parses credentials. The host converts its own authorization result
 /// into this state before routes call the Phase 14 API.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TrustedHostAuthorizationExtractor {
     /// Authentication and authorization succeeded.
     Authorized,
@@ -123,7 +123,9 @@ pub fn router_with_audit(
     projection: RetentionAuditProjection,
 ) -> axum::Router {
     let state = Arc::new((authorization, api, projection));
-    axum::Router::new()
+    // Extractors run before the handler body, so an in-handler check cannot keep an unauthorized
+    // request from being parsed. The protected routes sit behind one layer that rejects first.
+    let protected = axum::Router::new()
         .route(
             "/api/trusted-host/retention-orchestration/audit",
             axum::routing::get(audit_page),
@@ -136,11 +138,29 @@ pub fn router_with_audit(
             "/api/trusted-host/retention-orchestration/outcomes",
             axum::routing::post(submit),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            authorize_trusted_host,
+        ))
+        .with_state(state);
+    axum::Router::new()
         .route(
             "/api/schema/trusted-host/retention-orchestration",
             axum::routing::get(schema),
         )
-        .with_state(state)
+        .merge(protected)
+}
+
+/// Rejects before any extractor of the protected routes runs.
+async fn authorize_trusted_host(
+    axum::extract::State(state): axum::extract::State<TransportState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if state.0 == TrustedHostAuthorizationExtractor::Unauthorized {
+        return axum::response::IntoResponse::into_response(RetentionHttpError::unauthorized());
+    }
+    next.run(request).await
 }
 
 async fn audit_page(
@@ -211,8 +231,8 @@ async fn submit(
     >,
 ) -> Result<(axum::http::StatusCode, axum::Json<serde_json::Value>), RetentionHttpError> {
     let authorization = require_authorized(state.0)?;
-    // The body is parsed only after authorization: an unauthorized caller learns nothing about
-    // whether its input was well formed.
+    // Defence in depth: the route layer already rejected unauthorized callers before any
+    // extractor ran, so an unauthorized caller never reaches this line.
     let axum::Json(request) = extraction.map_err(RetentionHttpError::from)?;
     let outcome = parse_outcome(&request)?;
     let input = RetentionExecutionResultInput {

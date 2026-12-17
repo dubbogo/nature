@@ -290,13 +290,14 @@ async fn a05_snapshot_excludes_expired_leases() {
     .with_now_millis(10);
     let snapshot = monitor.snapshot().await.expect("runtime snapshot");
     assert_eq!(snapshot.queue.held_resources, 1);
+    // Keys are caller-defined and never echoed; only the opaque class is reported.
     assert_eq!(
         snapshot
             .resources
             .iter()
             .map(|lease| lease.key.as_str())
             .collect::<Vec<_>>(),
-        ["active"]
+        ["resource:other"]
     );
 }
 

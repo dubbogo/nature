@@ -250,7 +250,8 @@ pub async fn build_persistent(
             .chain(composition.fallback.task())
             .map(str::to_string)
             .collect(),
-    );
+    )
+    .with_clock(Arc::new(system_epoch_millis));
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
     composition.health = Some(health.clone());
@@ -386,6 +387,14 @@ fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
 /// here cannot drift apart.
 fn llm_engine_id(provider: ProviderKind) -> &'static str {
     crate::kernel::routing::llm_engine_id(provider.as_str())
+}
+
+/// Wall clock in epoch milliseconds, so the status snapshot only reports unexpired leases.
+fn system_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 /// Forwards Watchdog timeouts to the SSE feed; nothing but the Task identity crosses.

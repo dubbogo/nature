@@ -27,6 +27,7 @@ pub struct RuntimeStatusMonitor<
     preferred_engines: Vec<String>,
     fallback_engines: Vec<String>,
     now_millis: u64,
+    clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     recent_error_source: F,
     injected_error: E,
 }
@@ -65,6 +66,7 @@ impl<T, L> RuntimeStatusMonitor<T, L> {
             preferred_engines,
             fallback_engines,
             now_millis: 0,
+            clock: None,
             recent_error_source: is_failed,
             injected_error: Box::new(|| None as Option<RuntimeRecentError>),
         }
@@ -89,8 +91,19 @@ where
     }
 
     /// Sets the clock used to identify currently valid resource leases.
+    ///
+    /// A clock supplied with [`Self::with_clock`] takes precedence over this fixed value.
     pub fn with_now_millis(mut self, now_millis: u64) -> Self {
         self.now_millis = now_millis;
+        self
+    }
+
+    /// Injects the clock (epoch milliseconds) used to identify currently valid resource leases.
+    ///
+    /// Without a clock the monitor compares against a fixed value, which would report expired
+    /// leases as held forever; production wiring must supply the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
         self
     }
 }
@@ -104,6 +117,7 @@ where
     E: Fn() -> Option<RuntimeRecentError> + Send + Sync + 'static,
 {
     async fn snapshot(&self) -> Result<RuntimeSnapshot, RuntimeSnapshotError> {
+        let now_millis = self.clock.as_ref().map_or(self.now_millis, |clock| clock());
         let tasks = self
             .tasks
             .list()
@@ -116,7 +130,7 @@ where
             .map_err(RuntimeSnapshotError::from_storage)?
             .into_iter()
             .filter(|lease| {
-                lease.expires_at_millis > self.now_millis
+                lease.expires_at_millis > now_millis
                     && lease.key.len() <= 255
                     && lease.owner_task_id.len() <= 255
             })
@@ -196,12 +210,17 @@ fn is_failed(status: TaskStatus) -> bool {
     status == TaskStatus::Failed
 }
 
+/// Replaces a caller-defined resource key with an opaque class.
+///
+/// Keys are free-form input and may carry credentials or prompt-like text, so the snapshot never
+/// echoes them; only whether the key looked like a path is reported.
 fn sanitize_resource_key(key: &str) -> String {
     if key.contains('/') || key.contains('\\') {
-        "resource:path".to_string()
+        "resource:path"
     } else {
-        key.to_string()
+        "resource:other"
     }
+    .to_string()
 }
 
 /// Read-only view of the Task Lane's in-process queue metrics.
