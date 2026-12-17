@@ -7,7 +7,7 @@ English | [简体中文](0186-phase16-trusted-host-audit-projection.md)
 
 - Proposal Name: `phase16_trusted_host_audit_projection`
 - Start Date: 2026-12-17
-- RFC PR: [dubbogo/nature#0186](https://github.com/dubbogo/nature/pull/0186)
+- RFC PR: [dubbogo/nature#197](https://github.com/dubbogo/nature/pull/197)
 - Tracking Issue: [dubbogo/nature#194](https://github.com/dubbogo/nature/issues/194)
 
 # Summary
