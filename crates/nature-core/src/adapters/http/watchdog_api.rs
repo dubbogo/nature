@@ -5,8 +5,14 @@
 
 use std::convert::Infallible;
 
+use axum::Router;
+use axum::extract::State;
 use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use futures_util::StreamExt;
 use futures_util::stream::Stream;
+use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -67,16 +73,87 @@ pub struct TaskWatchdogEventStream {
     stream: ReceiverStream<TaskWatchdogEvent>,
 }
 
+/// Fan-out of watchdog events to any number of SSE subscribers.
+///
+/// The Phase 6 channel is single-consumer, which cannot serve one stream per connection, so the
+/// production route subscribes each connection to this feed instead.
+#[derive(Clone, Debug)]
+pub struct TaskWatchdogFeed {
+    sender: broadcast::Sender<TaskWatchdogEvent>,
+}
+
+impl TaskWatchdogFeed {
+    /// Creates a feed that buffers up to `capacity` events per subscriber.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            sender: broadcast::channel(capacity).0,
+        }
+    }
+
+    /// Publishes one event to every connected subscriber, in publication order.
+    pub fn publish(&self, event: TaskWatchdogEvent) {
+        let _ = self.sender.send(event);
+    }
+
+    /// Number of currently connected subscribers.
+    pub fn subscriber_count(&self) -> usize {
+        self.sender.receiver_count()
+    }
+}
+
+/// Creates the Task Watchdog SSE route.
+///
+/// The stream ends when `shutdown` fires, so graceful shutdown is never held open by an idle
+/// subscriber; dropping the response releases the subscriber.
+pub fn watchdog_router(feed: TaskWatchdogFeed, shutdown: CancellationToken) -> Router {
+    Router::new()
+        .route("/api/watchdog/events", get(events))
+        .with_state((feed, shutdown))
+}
+
+async fn events(State((feed, shutdown)): State<(TaskWatchdogFeed, CancellationToken)>) -> Response {
+    let receiver = feed.sender.subscribe();
+    let stream = futures_util::stream::unfold(
+        (receiver, shutdown),
+        |(mut receiver, shutdown)| async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return None,
+                    event = receiver.recv() => match event {
+                        Ok(event) => {
+                            return Some((
+                                Ok::<_, Infallible>(sse_event(event)),
+                                (receiver, shutdown),
+                            ));
+                        }
+                        // A slow subscriber loses the oldest events but keeps its position;
+                        // the stream itself stays ordered.
+                        Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                            tracing::debug!(dropped, "slow watchdog subscriber skipped events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                }
+            }
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
+fn sse_event(event: TaskWatchdogEvent) -> Event {
+    Event::default()
+        .event(event.event_type())
+        .data(event.task_id())
+}
+
 impl TaskWatchdogEventStream {
     /// Builds the Axum SSE response. Dropping the response cancels the source receiver.
     pub fn into_response(
         self,
     ) -> Sse<impl Stream<Item = Result<Event, Infallible>> + Send + 'static> {
-        Sse::new(futures_util::StreamExt::map(self.stream, |event| {
-            Ok(Event::default()
-                .event(event.event_type())
-                .data(event.task_id()))
-        }))
+        Sse::new(self.stream.map(|event| Ok(sse_event(event))))
     }
 
     /// Returns the ordered receiving channel, for protocol adapter tests.

@@ -270,6 +270,69 @@ async fn a05_malformed_json_is_rejected_before_submission() {
 }
 
 #[tokio::test]
+async fn a07_unauthorized_requests_are_rejected_before_any_extractor_runs() {
+    let repository = Arc::new(RecordingOutcomeRepository::default());
+    let unauthorized_app = router(
+        TrustedHostAuthorizationExtractor::Unauthorized,
+        RetentionOrchestrationApi::new(RetentionOrchestrationHostService::new(
+            Arc::new(NoopReservationRepository),
+            repository.clone(),
+        )),
+    );
+    let (authorized_app, _authorized_repository) = api(RecordingOutcomeRepository::default());
+    let unauthorized = json!({ "error": "unauthorized" });
+    let audit = "/api/trusted-host/retention-orchestration/audit?page_size=not-a-number";
+
+    // The same query is a 422 once authorized, which proves the rejection exists and that
+    // authorization is what runs first for the unauthorized caller.
+    let (status, _) = send(
+        authorized_app,
+        Request::get(audit).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let cases = [
+        (
+            "rejected query",
+            Request::get(audit).body(Body::empty()).unwrap(),
+        ),
+        (
+            "malformed body",
+            Request::post("/api/trusted-host/retention-orchestration/outcomes")
+                .header("content-type", "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+        ),
+        (
+            "missing content type",
+            Request::post("/api/trusted-host/retention-orchestration/outcomes")
+                .body(Body::from("{}"))
+                .unwrap(),
+        ),
+    ];
+    for (name, request) in cases {
+        let (status, body) = send(unauthorized_app.clone(), request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{name} must be 401");
+        assert_eq!(body, unauthorized, "{name} must carry the sanitized body");
+    }
+    assert!(
+        repository
+            .submissions
+            .lock()
+            .expect("submit lock")
+            .is_empty()
+    );
+    assert!(
+        repository
+            .status_calls
+            .lock()
+            .expect("status lock")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a06_schema_is_versioned_and_machine_readable() {
     let (app, _repository) = api(RecordingOutcomeRepository::default());
 

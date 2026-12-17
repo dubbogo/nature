@@ -5,7 +5,10 @@
 //!
 //! The service starts runtime work only after the HTTP listener is bound, so a failed bind cannot
 //! leave watchdogs running against no ingress. Shutdown runs in the reverse order: stop ingress,
-//! stop background work, and then run resource-release hooks within one bounded budget.
+//! wait for aborted tasks, and then run resource-release hooks; every stage has a bounded budget.
+//! The budgets bound the wall clock only while the runtime keeps polling: a background task that
+//! blocks its runtime thread synchronously (`std::thread::sleep`, a blocking foreign call) cannot
+//! be preempted, so tasks must run such work on a dedicated thread or a blocking pool.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -57,6 +60,8 @@ pub struct ServiceLifecycle {
     tasks: Vec<ServiceTask>,
     hooks: Vec<Arc<dyn ServiceShutdownHook>>,
     shutdown_timeout: Duration,
+    /// Fires when HTTP intake stops; long-lived responses such as SSE must end when it fires.
+    ingress: CancellationToken,
 }
 
 impl Clone for ServiceLifecycle {
@@ -67,6 +72,7 @@ impl Clone for ServiceLifecycle {
             tasks: Vec::new(),
             hooks: self.hooks.clone(),
             shutdown_timeout: self.shutdown_timeout,
+            ingress: self.ingress.clone(),
         }
     }
 }
@@ -91,7 +97,22 @@ impl ServiceLifecycle {
             tasks: Vec::new(),
             hooks: Vec::new(),
             shutdown_timeout: Duration::from_secs(10),
+            ingress: CancellationToken::new(),
         }
+    }
+
+    /// Supplies the token that ends HTTP intake and any long-lived response on shutdown.
+    ///
+    /// Routes that stream without a natural end must hold this token, otherwise graceful shutdown
+    /// waits on them indefinitely.
+    pub fn with_ingress_shutdown(mut self, ingress: CancellationToken) -> Self {
+        self.ingress = ingress;
+        self
+    }
+
+    /// Returns the assembled HTTP router, for composition-level reachability tests.
+    pub fn router(&self) -> axum::Router {
+        self.router.clone()
     }
 
     /// Sets the bounded shutdown timeout.
@@ -109,6 +130,10 @@ impl ServiceLifecycle {
     }
 
     /// Adds one cancellable background task, such as the Watchdog.
+    ///
+    /// The task must not block its runtime thread synchronously: the blocked thread cannot be
+    /// preempted, which delays shutdown on a current-thread runtime (the production entry) and
+    /// delays the task's own deadline on every runtime until it yields.
     pub fn with_task(
         mut self,
         task: impl FnOnce(
@@ -158,8 +183,7 @@ impl ServiceLifecycle {
             .map(|task| tokio::spawn(task(background.clone())))
             .collect();
 
-        let ingress = CancellationToken::new();
-        let ingress_for_server = ingress.clone();
+        let ingress_for_server = self.ingress.clone();
         let router = self.router.clone();
         let server = tokio::spawn(async move {
             let result = axum::serve(listener, router)
@@ -173,22 +197,90 @@ impl ServiceLifecycle {
         });
 
         shutdown.cancelled().await;
-        ingress.cancel();
+        // Background tasks and the HTTP server share one deadline: a task that ignores its
+        // token must not keep the process alive past the configured bound. The hooks reuse
+        // that deadline unless a forced stop consumed it (see below).
+        let deadline = tokio::time::Instant::now() + self.shutdown_timeout;
+        self.ingress.cancel();
         background.cancel();
-        for handle in handles {
-            let _ = handle.await;
+        let mut exceeded = false;
+        let mut aborted: Vec<(usize, tokio::task::JoinHandle<()>)> = Vec::new();
+        let mut server_aborted = false;
+        for (index, mut handle) in handles.into_iter().enumerate() {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    task = index,
+                    "background task exceeded the shutdown deadline; aborting it"
+                );
+                handle.abort();
+                aborted.push((index, handle));
+                exceeded = true;
+            }
         }
-        let _ = server.await;
+        let mut server = server;
+        if tokio::time::timeout_at(deadline, &mut server)
+            .await
+            .is_err()
+        {
+            tracing::error!("HTTP server exceeded the shutdown deadline; aborting it");
+            server.abort();
+            server_aborted = true;
+            exceeded = true;
+        }
 
+        // After a forced stop every remaining stage gets its own bounded budget, so a stage
+        // that cannot finish (a task blocked in user code) cannot starve the next one:
+        // shutdown stays bounded by three times the timeout (stop, cancellation drain, hooks).
+        let fresh = |exceeded: bool| {
+            if exceeded {
+                tokio::time::Instant::now() + self.shutdown_timeout
+            } else {
+                deadline
+            }
+        };
+        // `abort()` only schedules cancellation: the task stops at its next yield and runs
+        // its destructors afterwards. Wait for every aborted handle so a hook never releases
+        // a resource a task is still dropping.
+        let drain_deadline = fresh(exceeded);
+        for (index, mut handle) in aborted {
+            if tokio::time::timeout_at(drain_deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    task = index,
+                    "aborted background task did not finish within the drain budget"
+                );
+                exceeded = true;
+            }
+        }
+        if server_aborted
+            && tokio::time::timeout_at(drain_deadline, &mut server)
+                .await
+                .is_err()
+        {
+            tracing::error!("aborted HTTP server did not finish within the drain budget");
+            exceeded = true;
+        }
         let hooks = self.hooks;
-        let timeout = self.shutdown_timeout;
-        let completed = tokio::time::timeout(timeout, async {
-            for hook in hooks {
+        let hooks_deadline = fresh(exceeded);
+        let completed = tokio::time::timeout_at(hooks_deadline, async {
+            for hook in &hooks {
                 hook.shutdown().await;
             }
         })
         .await;
-        completed.map_err(|_| ServiceLifecycleError::ShutdownTimeout)
+        if completed.is_err() {
+            tracing::error!("shutdown hook exceeded the shutdown deadline");
+            exceeded = true;
+        }
+        if exceeded {
+            return Err(ServiceLifecycleError::ShutdownTimeout);
+        }
+        Ok(())
     }
 }
 
