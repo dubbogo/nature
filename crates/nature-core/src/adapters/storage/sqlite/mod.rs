@@ -10,6 +10,7 @@ pub mod operation_reviews;
 pub mod pool;
 pub mod recovery;
 pub mod resource_locks;
+pub mod retention_orchestration;
 pub mod sandbox_tickets;
 
 use std::time::Duration;

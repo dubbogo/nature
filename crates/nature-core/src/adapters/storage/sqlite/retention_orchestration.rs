@@ -1,0 +1,206 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQLite adapters for Phase 13 durable retention orchestration repositories.
+
+use sqlx::SqlitePool;
+
+use crate::contracts::errors::StorageError;
+use crate::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
+use crate::contracts::ports::{
+    RetentionExecutionResultInput, RetentionOrchestrationOutcomeRepository,
+    RetentionOrchestrationRepository, RetentionOrchestrationRequest,
+    RetentionOrchestrationReservationDecision, RetentionOrchestrationState,
+    RetentionOrchestrationStatus, RetentionOrchestrationSubmissionDecision,
+};
+
+use super::{begin_immediate, busy_as_conflict};
+
+/// Durable SQLite repository for Phase 12 retention orchestration ports.
+#[derive(Debug, Clone)]
+pub struct SqliteRetentionOrchestrationRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteRetentionOrchestrationRepository {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl RetentionOrchestrationRepository for SqliteRetentionOrchestrationRepository {
+    async fn reserve(
+        &self,
+        request: RetentionOrchestrationRequest,
+    ) -> Result<RetentionOrchestrationReservationDecision, StorageError> {
+        let mut transaction = begin_immediate(&self.pool).await?;
+        let stored = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT sanitized_plan, target_selection_digest, reserved_state
+             FROM retention_orchestration_attempts WHERE attempt_id = ?",
+        )
+        .bind(request.attempt_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let Some((stored_plan, stored_digest, stored_state)) = stored else {
+            sqlx::query(
+                "INSERT INTO retention_orchestration_attempts
+                 (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+                 VALUES (?, ?, ?, 'Reserved')",
+            )
+            .bind(request.attempt_id.as_str())
+            .bind(&request.sanitized_plan)
+            .bind(&request.target_selection_digest)
+            .execute(&mut *transaction)
+            .await
+            .map_err(busy_as_conflict)?;
+            transaction.commit().await.map_err(busy_as_conflict)?;
+            return Ok(RetentionOrchestrationReservationDecision::Granted);
+        };
+
+        transaction.rollback().await.map_err(busy_as_conflict)?;
+        if stored_plan != request.sanitized_plan || stored_digest != request.target_selection_digest
+        {
+            return Err(StorageError::RetentionBindingConflict);
+        }
+        Ok(RetentionOrchestrationReservationDecision::Existing {
+            state: parse_state(&stored_state)?,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRepository {
+    async fn submit(
+        &self,
+        input: RetentionExecutionResultInput,
+    ) -> Result<RetentionOrchestrationSubmissionDecision, StorageError> {
+        let outcome = input
+            .outcome
+            .ok_or_else(|| StorageError::PreconditionFailed {
+                reason: "retention outcome is required".to_string(),
+            })?;
+        let completed_at = i64::try_from(input.completed_at_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "retention completed_at_millis exceeds SQLite integer range".to_string(),
+            }
+        })?;
+        let mut transaction = begin_immediate(&self.pool).await?;
+        let stored = sqlx::query_as::<_, (String, String)>(
+            "SELECT sanitized_plan, target_selection_digest
+             FROM retention_orchestration_attempts WHERE attempt_id = ?",
+        )
+        .bind(input.attempt_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let Some((stored_plan, stored_digest)) = stored else {
+            transaction.rollback().await.map_err(busy_as_conflict)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: "retention attempt reservation is missing".to_string(),
+            });
+        };
+        if stored_plan != input.sanitized_plan || stored_digest != input.target_selection_digest {
+            transaction.rollback().await.map_err(busy_as_conflict)?;
+            return Err(StorageError::RetentionBindingConflict);
+        }
+
+        let existing = sqlx::query_scalar::<_, String>(
+            "SELECT outcome FROM retention_orchestration_outcomes WHERE attempt_id = ?",
+        )
+        .bind(input.attempt_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(busy_as_conflict)?;
+        if let Some(existing) = existing {
+            transaction.rollback().await.map_err(busy_as_conflict)?;
+            return Ok(RetentionOrchestrationSubmissionDecision::AlreadyCompleted {
+                outcome: parse_outcome(&existing)?,
+            });
+        }
+
+        sqlx::query(
+            "INSERT INTO retention_orchestration_outcomes
+             (attempt_id, outcome, failure_reason, completed_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(input.attempt_id.as_str())
+        .bind(outcome.as_str())
+        .bind(&input.failure_reason)
+        .bind(completed_at)
+        .execute(&mut *transaction)
+        .await
+        .map_err(busy_as_conflict)?;
+        let state = if outcome == RetentionExecutionOutcome::Unknown {
+            "Unknown"
+        } else {
+            "Completed"
+        };
+        let updated = sqlx::query(
+            "UPDATE retention_orchestration_attempts
+             SET reserved_state = ? WHERE attempt_id = ? AND reserved_state = 'Reserved'",
+        )
+        .bind(state)
+        .bind(input.attempt_id.as_str())
+        .execute(&mut *transaction)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if updated != 1 {
+            transaction.rollback().await.map_err(busy_as_conflict)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: "retention attempt is no longer Reserved".to_string(),
+            });
+        }
+        transaction.commit().await.map_err(busy_as_conflict)?;
+        Ok(RetentionOrchestrationSubmissionDecision::Recorded)
+    }
+
+    async fn status(
+        &self,
+        attempt_id: &RetentionExecutionAttemptId,
+    ) -> Result<Option<RetentionOrchestrationStatus>, StorageError> {
+        let stored = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT reserved_state, outcome
+             FROM retention_orchestration_attempts AS attempts
+             LEFT JOIN retention_orchestration_outcomes AS outcomes
+               ON outcomes.attempt_id = attempts.attempt_id
+             WHERE attempts.attempt_id = ?",
+        )
+        .bind(attempt_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        stored
+            .map(|(state, outcome)| {
+                Ok(RetentionOrchestrationStatus {
+                    attempt_id: attempt_id.clone(),
+                    state: parse_state(&state)?,
+                    outcome: outcome.map(|value| parse_outcome(&value)).transpose()?,
+                })
+            })
+            .transpose()
+    }
+}
+
+fn parse_state(value: &str) -> Result<RetentionOrchestrationState, StorageError> {
+    match value {
+        "Reserved" => Ok(RetentionOrchestrationState::Reserved),
+        "Completed" => Ok(RetentionOrchestrationState::Completed),
+        "Unknown" => Ok(RetentionOrchestrationState::Unknown),
+        _ => Err(StorageError::Corrupt {
+            reason: format!("unrecognized retention orchestration state {value}"),
+        }),
+    }
+}
+
+fn parse_outcome(value: &str) -> Result<RetentionExecutionOutcome, StorageError> {
+    RetentionExecutionOutcome::parse(value).ok_or_else(|| StorageError::Corrupt {
+        reason: format!("unrecognized retention execution outcome {value}"),
+    })
+}
