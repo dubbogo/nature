@@ -3,6 +3,7 @@ CREATE TABLE retention_orchestration_attempts (
     attempt_id TEXT PRIMARY KEY,
     sanitized_plan TEXT NOT NULL,
     target_selection_digest TEXT NOT NULL,
+    retention_audit_cursor_token TEXT NOT NULL,
     reserved_state TEXT NOT NULL CHECK (reserved_state IN
         ('Reserved', 'Completed', 'Unknown'))
 );

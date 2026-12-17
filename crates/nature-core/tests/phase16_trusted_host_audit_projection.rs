@@ -438,9 +438,12 @@ async fn negative_completion_time_fails_closed() {
     let pool = open(&path).await.expect("open verification pool");
     sqlx::query(
         "INSERT INTO retention_orchestration_attempts
-         (attempt_id, sanitized_plan, target_selection_digest, reserved_state)
+         (attempt_id, sanitized_plan, target_selection_digest,
+          retention_audit_cursor_token, reserved_state)
          VALUES ('attempt', 'HostHeldPayloadReferences',
-                 'target-selection-binding', 'Reserved')",
+                 'target-selection-binding',
+                 '9f2e5ac37f0e02fa4a25df1d94d58c4b018e69c2',
+                 'Reserved')",
     )
     .execute(&pool)
     .await
