@@ -230,6 +230,15 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - API 只提供授权后的只读 status 与显式 outcome 提交，不新增执行权、调度、重试或副作用。
 - 先落地规格与 RFC，再并行推进 API 契约、实现与收口报告。
 
+## Phase 15 — Trusted Host HTTP Transport
+
+当前状态：规格与 RFC 推进中，实现未开始。
+
+- 目标是把 Phase 14 可信宿主 API 暴露为最小 Axum HTTP 边界。
+- 宿主先完成认证与授权，HTTP 层只在获得 `TrustedHostAuthorization` 后访问 API。
+- 只提供 status 与 explicit outcome 两个端点，不新增执行权、调度、重试或副作用。
+- 先落地规格与 RFC，再实现 HTTP 契约与行为测试，最后收口。
+
 ## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。

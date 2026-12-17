@@ -1774,6 +1774,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Host Integration Boundary | Runtime domain contracts | Phase 12（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
 | Durable Host Repository Persistence | 现有 SQLite / sqlx | Phase 13（不新增依赖或存储驱动；仅实现 Phase 12 契约的持久化 Adapter） |
 | Trusted Host API Boundary | 现有 runtime / storage 契约 | Phase 14（不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
+| Trusted Host HTTP Transport | 现有 Axum | Phase 15（仅暴露 Phase 14 status / outcome API；不新增 Runtime 执行权或外部副作用） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2099,6 +2100,23 @@ Runtime 执行器、调度器、后台任务、默认保留策略、HTTP API、C
 Phase 14 不新增依赖、认证协议、权限模型、Runtime 执行器、调度器、目标选择、
 不可逆删除、失败证据正文、外部副作用、公共未认证 API 或 `Unknown` 自动重试。
 
+### Phase 15：Trusted Host HTTP Transport
+
+目标：把 Phase 14 的可信宿主 API 暴露为最小 Axum HTTP 边界。宿主先完成认证与授权，
+再构造 `TrustedHostAuthorization`；HTTP 层只提供 orchestration status 查询与显式
+outcome 提交，不新增执行权、调度、重试、目标选择、删除或外部副作用。
+
+交付：
+
+- HTTP route / request / response contract。
+- 授权前置于 Phase 14 API 访问的 middleware / extractor 边界。
+- status 与 explicit outcome 两个端点。
+- 未授权、非法请求、只读 status、first-outcome、`Unknown` 行为测试。
+- Phase 15 收口报告。
+
+Phase 15 不实现 Runtime 执行器、调度器、目标选择、不可逆删除、失败证据正文、
+`Unknown` 自动重试、公共未认证 API 或生产部署能力。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2348,6 +2366,17 @@ Phase 14 不新增依赖、认证协议、权限模型、Runtime 执行器、调
 - `Unknown` outcome 提交后，API 不得提供重新授权、自动重试或状态改写入口。
 - API 层不得存储认证凭据、完整失败证据、模型输出或未选择的目标路径。
 - 真实认证协议、授权系统、部署入口、目标选择与不可逆删除为 `NOT_RUN`。
+
+### 17.15 Phase 15
+
+- 未认证或未授权 HTTP 请求必须返回统一拒绝响应，且不得泄露 attempt 是否存在。
+- 授权失败不得调用 Phase 14 API、Repository 或 orchestration service。
+- 授权后的 status 端点必须只读，不改变 Phase 13 持久化事实。
+- 授权后的 outcome 端点必须复用 Phase 14 binding 校验与 first-outcome 幂等语义。
+- `Unknown` outcome 提交后，HTTP 层不得提供重试、重新授权或状态改写入口。
+- 非法请求必须被拒绝，不得部分写入持久化状态。
+- HTTP 日志与错误响应不得包含凭据、完整失败证据、模型输出或未选择目标路径。
+- 真实认证协议、授权系统、TLS、部署入口、目标选择与不可逆删除为 `NOT_RUN`。
 
 ## 18. Phase 0 执行任务
 
