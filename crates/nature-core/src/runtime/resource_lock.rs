@@ -72,8 +72,10 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
             .map(|_| ())
     }
 
-    /// Acquires locks after a bounded, cancellable wait. No partial locks survive cancellation.
+    /// Acquires locks after a bounded, cancellable wait.
     ///
+    /// Each attempt is all-or-nothing, so a cancelled or timed-out wait never holds partial
+    /// locks and never releases anything: leases the Task already held are left untouched.
     /// The wait budget is measured on the real clock; `now_millis` only feeds the lease TTL.
     /// Cancellation is reported as [`LockError::Cancelled`] and an elapsed budget as
     /// [`LockError::Timeout`].
@@ -86,7 +88,6 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
         cancellation: CancellationToken,
     ) -> Result<(), LockError> {
         if cancellation.is_cancelled() {
-            self.repository.release_all(&task_id).await?;
             return Err(LockError::Cancelled {
                 task_id: task_id.to_string(),
             });
@@ -109,7 +110,6 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
                 Ok(()) => return Ok(()),
                 Err(conflict @ LockError::Conflict { .. }) => {
                     if cancellation.is_cancelled() {
-                        self.repository.release_all(&task_id).await?;
                         return Err(LockError::Cancelled {
                             task_id: task_id.to_string(),
                         });
@@ -128,7 +128,6 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
                     let remaining = deadline - now;
                     tokio::select! {
                         _ = cancellation.cancelled() => {
-                            self.repository.release_all(&task_id).await?;
                             return Err(LockError::Cancelled {
                                 task_id: task_id.to_string(),
                             });

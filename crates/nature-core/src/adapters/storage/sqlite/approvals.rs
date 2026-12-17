@@ -9,7 +9,7 @@ use sqlx::SqlitePool;
 use crate::adapters::storage::sqlite::{begin_immediate, busy_as_conflict};
 use crate::contracts::errors::{ApprovalError, StorageError};
 use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
-use crate::contracts::ports::{ApprovalRecord, ApprovalRepository};
+use crate::contracts::ports::{ApprovalDecision, ApprovalRecord, ApprovalRepository};
 
 /// Creates and loads durable approval records.
 #[derive(Debug)]
@@ -167,7 +167,7 @@ impl ApprovalRepository for SqliteApprovalRepository {
         approval_id: &ApprovalId,
         task_id: &TaskId,
         granted: bool,
-    ) -> Result<(), StorageError> {
+    ) -> Result<ApprovalDecision, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let decision = if granted { "approved" } else { "denied" };
         let updated = sqlx::query(
@@ -196,9 +196,11 @@ impl ApprovalRepository for SqliteApprovalRepository {
                     resource: format!("approval {} decision", approval_id.as_str()),
                 });
             }
+            tx.commit().await.map_err(busy_as_conflict)?;
+            return Ok(ApprovalDecision::AlreadyDecided);
         }
         tx.commit().await.map_err(busy_as_conflict)?;
-        Ok(())
+        Ok(ApprovalDecision::Applied)
     }
 
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {

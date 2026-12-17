@@ -8,16 +8,16 @@ use tokio_util::sync::CancellationToken;
 use crate::contracts::errors::{ApprovalError, LockError, StorageError};
 use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use crate::contracts::ports::{
-    ApprovalRecord, ApprovalRepository, OperationExecutionRequest, OperationRepository,
-    ResourceLockRepository, TaskRepository, TaskTransition, WorktreeSnapshot, WorktreeStatePort,
-    WorktreeStateValidator, WorktreeValidation,
+    ApprovalDecision, ApprovalRecord, ApprovalRepository, OperationExecutionRequest,
+    OperationRepository, ResourceLockRepository, TaskRepository, TaskTransition, WorktreeSnapshot,
+    WorktreeStatePort, WorktreeStateValidator, WorktreeValidation,
 };
 use crate::kernel::scoped_token::RevocationState;
 use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::scoped_token::ScopedTokenValue;
 use crate::runtime::resource_lock::ResourceLockManager;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tracing::error;
 
 /// State produced by an approval decision.
@@ -95,12 +95,35 @@ pub struct ResumeRequest {
     pub cancellation: CancellationToken,
 }
 
+/// Process-wide, in-process resume guards keyed by Task.
+///
+/// Entries hold only a `Weak` reference, so a Task whose guard nobody holds or waits for is
+/// evicted on the next lookup. The registry serializes resume calls inside one process only:
+/// resuming the same Task from several processes against one database is out of scope (the
+/// service is single-instance). Durable guards against double execution are the Task being
+/// `Running`, the approval being `consumed` and the Operation conditional update.
+static RESUME_GUARDS: OnceLock<Mutex<HashMap<TaskId, Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn task_guard(task_id: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
+    let registry = RESUME_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guards = registry.lock().expect("resume guard registry");
+    guards.retain(|_, guard| guard.strong_count() > 0);
+    if let Some(guard) = guards.get(task_id).and_then(Weak::upgrade) {
+        return guard;
+    }
+    let guard = Arc::new(tokio::sync::Mutex::new(()));
+    guards.insert(task_id.clone(), Arc::downgrade(&guard));
+    guard
+}
+
 /// Resumes a granted Task through the only path that may consume its ticket.
 ///
-/// Calls are serialized per Task in-process: concurrent resumes of one Task cannot both pass
-/// the pre-checks and then have the loser release the winner's Task-owned locks. This guard is
-/// a single-process convenience only; the durable guard against double execution remains the
-/// Operation conditional update inside `begin_execution`.
+/// Calls are serialized per Task process-wide (see [`RESUME_GUARDS`]), across every
+/// `ApprovalResume` instance over the same ledger: concurrent resumes of one Task cannot both
+/// pass the pre-checks and then have the loser release the winner's Task-owned locks. This
+/// guard is in-process only; the durable guards remain the Operation conditional update inside
+/// `begin_execution`, the `consumed` approval and the Task being `Running`.
 #[derive(Debug)]
 pub struct ApprovalResume<A, T, L, W, O> {
     approvals: A,
@@ -109,7 +132,6 @@ pub struct ApprovalResume<A, T, L, W, O> {
     worktree: W,
     operations: O,
     tokens: Arc<Mutex<ScopedTokenManager>>,
-    guards: Arc<Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Parameters for atomically entering the approval-waiting state.
@@ -232,7 +254,10 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     /// The approval row is marked first; the resume path requires both `approved` and
     /// `Queued`, so a crash between the two writes leaves the Task suspended without authority.
     /// Ledger failures are surfaced as [`ApprovalError::Storage`], never as an illegal
-    /// transition.
+    /// transition. Idempotent end to end: retrying the same decision after it fully committed
+    /// returns the same outcome without a second event; retrying after only the approval was
+    /// recorded (Task still `WaitingApproval`) applies the Task transition; a different
+    /// decision, or a Task in any other state, is a `Conflict`.
     pub async fn decide(
         &self,
         task_id: &TaskId,
@@ -246,9 +271,44 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
                 approval_id: approval_id.to_string(),
             });
         }
-        self.approvals
+        let decision = self
+            .approvals
             .mark_decided(approval_id, task_id, granted)
             .await?;
+        let outcome = if granted {
+            ApprovalOutcome::Granted
+        } else {
+            ApprovalOutcome::Denied
+        };
+        let target = if granted {
+            TaskStatus::Queued
+        } else {
+            TaskStatus::NeedsHumanCheck
+        };
+        if decision == ApprovalDecision::AlreadyDecided {
+            // The approval already carries this decision. If the Task transition committed too,
+            // the retry is a no-op; if it never committed the Task is still `WaitingApproval`
+            // and the transition is applied now. Any other state disagrees with the record.
+            let task = self.tasks.get(task_id).await?;
+            if task.status == target {
+                self.tokens
+                    .lock()
+                    .expect("token manager lock")
+                    .apply_task_status(task_id, target);
+                return Ok(outcome);
+            }
+            if task.status != TaskStatus::WaitingApproval {
+                return Err(ApprovalError::Storage(StorageError::Conflict {
+                    resource: format!(
+                        "task {} is {} but approval {} was already {}",
+                        task_id,
+                        task.status,
+                        approval_id,
+                        if granted { "granted" } else { "denied" }
+                    ),
+                }));
+            }
+        }
         self.tokens
             .lock()
             .expect("token manager lock")
@@ -257,11 +317,7 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             .commit_transition(TaskTransition {
                 task_id: task_id.clone(),
                 from: TaskStatus::WaitingApproval,
-                to: if granted {
-                    TaskStatus::Queued
-                } else {
-                    TaskStatus::NeedsHumanCheck
-                },
+                to: target,
                 event_kind: "approval_resolved".to_string(),
                 event_payload: format!(
                     r#"{{"approval_id":"{}","granted":{granted}}}"#,
@@ -276,19 +332,8 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
         self.tokens
             .lock()
             .expect("token manager lock")
-            .apply_task_status(
-                task_id,
-                if granted {
-                    TaskStatus::Queued
-                } else {
-                    TaskStatus::NeedsHumanCheck
-                },
-            );
-        Ok(if granted {
-            ApprovalOutcome::Granted
-        } else {
-            ApprovalOutcome::Denied
-        })
+            .apply_task_status(task_id, target);
+        Ok(outcome)
     }
 }
 
@@ -345,7 +390,6 @@ where
             worktree,
             operations,
             tokens,
-            guards: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -362,11 +406,15 @@ where
             return Ok(ResumeOutcome::Cancelled);
         }
         let task_id = request.execution.operation.task_id.clone();
-        let guard = {
-            let mut guards = self.guards.lock().expect("resume guard map");
-            Arc::clone(guards.entry(task_id.clone()).or_default())
+        let guard = task_guard(&task_id);
+        // Waiting for another resume of this Task must stay cancellable.
+        let _serialized = tokio::select! {
+            acquired = guard.lock_owned() => acquired,
+            _ = request.cancellation.cancelled() => return Ok(ResumeOutcome::Cancelled),
         };
-        let _serialized = guard.lock_owned().await;
+        if request.cancellation.is_cancelled() {
+            return Ok(ResumeOutcome::Cancelled);
+        }
         let task = self.tasks.get(&task_id).await?;
         if task.status != TaskStatus::Running {
             return Ok(ResumeOutcome::TaskNotRunning {

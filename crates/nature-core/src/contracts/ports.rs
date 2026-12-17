@@ -420,6 +420,15 @@ pub trait ResourceLockRepository: Send + Sync {
     async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError>;
 }
 
+/// Outcome of recording a human decision on an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// The approval moved `requested -> approved|denied` in this call.
+    Applied,
+    /// The approval already carried exactly this decision; nothing changed.
+    AlreadyDecided,
+}
+
 /// Durable approval record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRecord {
@@ -471,7 +480,7 @@ pub trait ApprovalRepository: Send + Sync {
         approval_id: &ApprovalId,
         task_id: &TaskId,
         granted: bool,
-    ) -> Result<(), StorageError>;
+    ) -> Result<ApprovalDecision, StorageError>;
 }
 
 /// Lifetime of a one-shot execution ticket (spec section 10.5).
