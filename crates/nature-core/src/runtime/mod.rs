@@ -15,6 +15,7 @@ pub mod operation_review_host;
 pub mod outbox_publisher;
 pub mod resource_lock;
 pub mod retention_execution_attempt;
+pub mod retention_orchestration_api;
 pub mod retention_orchestration_host;
 
 pub mod service_lifecycle;

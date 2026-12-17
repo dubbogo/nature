@@ -222,7 +222,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 14 — Trusted Host API Boundary
 
-当前状态：规格与 RFC 推进中，实现未开始。
+当前状态：规格与 RFC 已交付，API 契约与实现推进中。
 
 - 目标是在 Phase 13 持久化之上定义可信宿主可调用的最小 API 边界。
 - 认证、授权、目标选择、不可逆删除与失败证据继续由可信宿主持有。
