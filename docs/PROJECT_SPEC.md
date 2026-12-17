@@ -1773,6 +1773,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Retention Execution Outcome Boundary | Runtime domain contracts | Phase 11（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
 | Host Integration Boundary | Runtime domain contracts | Phase 12（不新增依赖、存储 schema、执行器、调度器、HTTP API、CLI、SDK、外部副作用或部署能力） |
 | Durable Host Repository Persistence | 现有 SQLite / sqlx | Phase 13（不新增依赖或存储驱动；仅实现 Phase 12 契约的持久化 Adapter） |
+| Trusted Host API Boundary | 现有 runtime / storage 契约 | Phase 14（不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2081,6 +2082,23 @@ Phase 13 不新增依赖或存储驱动，不实现认证授权、目标选择�
 Runtime 执行器、调度器、后台任务、默认保留策略、HTTP API、CLI、SDK、部署能力或
 `Unknown` 自动重试。
 
+### Phase 14：Trusted Host API Boundary
+
+目标：在 Phase 13 持久化已恢复的 reservation 与 outcome 之上，定义可信宿主可调用的
+最小 API 边界。API 只提供认证与授权后的只读状态查询和显式 outcome 提交；认证、
+授权、目标选择、不可逆删除与失败证据继续由可信宿主实现。
+
+交付：
+
+- Trusted-host API request / response contract。
+- 授权检查前置的 orchestration status 查询。
+- 授权检查前置的 explicit outcome 提交。
+- 复用 Phase 13 repository 原子性、binding、幂等与 `Unknown` 语义的 API 测试。
+- Phase 14 收口报告。
+
+Phase 14 不新增依赖、认证协议、权限模型、Runtime 执行器、调度器、目标选择、
+不可逆删除、失败证据正文、外部副作用、公共未认证 API 或 `Unknown` 自动重试。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2320,6 +2338,16 @@ Runtime 执行器、调度器、后台任务、默认保留策略、HTTP API、C
 - 认证授权、目标选择、不可逆删除、失败证据正文、部署路径与真实宿主流程为 `NOT_RUN`。
 - Phase 13 不新增依赖或存储驱动，不实现 Runtime 执行器、调度器、后台任务、HTTP API、CLI、
   SDK 或 `Unknown` 自动重试。
+
+### 17.14 Phase 14
+
+- 未认证或未授权的 API 请求必须在进入 orchestration service 或 Repository 前拒绝。
+- 授权失败不得产生 reservation、outcome、review facts 或 Task 状态变化。
+- 授权后的 status 查询必须只读，且不改变 Phase 13 持久化事实。
+- 授权后的 outcome 提交必须复用 Phase 13 binding 校验与 first-outcome 幂等语义。
+- `Unknown` outcome 提交后，API 不得提供重新授权、自动重试或状态改写入口。
+- API 层不得存储认证凭据、完整失败证据、模型输出或未选择的目标路径。
+- 真实认证协议、授权系统、部署入口、目标选择与不可逆删除为 `NOT_RUN`。
 
 ## 18. Phase 0 执行任务
 
