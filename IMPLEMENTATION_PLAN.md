@@ -195,19 +195,21 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   validation、sanitized failure reason、纯内存原子 reservation registry 与幂等 result
   submission；取消 / 超时 / 部分失败 / 崩溃统一归类 `Unknown` 并禁止重新授权或推断成功。
 
-## 固定门禁（每个阶段都必须绿）
-
 ## Phase 12 — Host Integration Boundary
 
-当前状态：契约待实现。
+当前状态：Phase 12 实现与测试已交付，收口见
+[docs/PHASE12_REPORT.md](docs/PHASE12_REPORT.md)。
 
-- 基于 [RFC 0127](docs/rfcs/0127-phase12-host-integration-boundary.md) 定义可信宿主编排
-  Phase 9～11 契约的稳定集成边界。
-- 交付 trusted-host orchestration request / status contract、durable reservation repository Port
-  与 outcome persistence Port（仅契约）。
-- Repository 失败不得授予执行权；同一 attempt 幂等；绑定冲突拒绝；`Unknown` 永久不可重新授权。
-- 本阶段仍不实现宿主认证授权、目标选择、不可逆删除、存储 schema、执行器、调度器、HTTP API、
-  CLI 或 SDK。
+- `RetentionOrchestrationRequest` 与 `RetentionOrchestrationStatus` 定义可信宿主已认证请求、
+  plan / attempt binding 校验与只读状态投影。
+- `RetentionOrchestrationRepository` 和 `RetentionOrchestrationOutcomeRepository` 只定义
+  durable reservation 与 outcome persistence Port，不落库。
+- `RetentionOrchestrationHostService` 不改写 review facts、不改 Task 状态、不自动重试
+  `Unknown`，Repository 失败不授予执行权。
+- 认证授权、目标选择、不可逆删除、失败证据正文、持久化 Adapter 和部署路径均为 `NOT_RUN`
+  边界，不属于本阶段交付。
+
+## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
 
