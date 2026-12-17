@@ -18,7 +18,7 @@ use crate::runtime::retention_orchestration_host::{
 /// authenticating the caller and authorizing retention orchestration access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TrustedHostAuthorization {
-    authorized: bool,
+    _private: (),
 }
 
 impl TrustedHostAuthorization {
@@ -26,7 +26,7 @@ impl TrustedHostAuthorization {
     ///
     /// Hosts construct this value only after authentication and authorization succeed.
     pub fn authorized() -> Self {
-        Self { authorized: true }
+        Self { _private: () }
     }
 }
 
@@ -45,10 +45,9 @@ impl RetentionOrchestrationApi {
     /// Returns a read-only status projection after authorization.
     pub async fn status(
         &self,
-        authorization: &TrustedHostAuthorization,
+        _authorization: &TrustedHostAuthorization,
         attempt_id: &RetentionExecutionAttemptId,
     ) -> Result<Option<RetentionOrchestrationStatus>, RetentionOrchestrationApiError> {
-        let _ = authorization;
         self.service
             .status(attempt_id)
             .await
@@ -58,10 +57,9 @@ impl RetentionOrchestrationApi {
     /// Submits one explicit outcome after authorization.
     pub async fn submit(
         &self,
-        authorization: &TrustedHostAuthorization,
+        _authorization: &TrustedHostAuthorization,
         outcome: RetentionExecutionResultInput,
     ) -> Result<RetentionOrchestrationSubmissionDecision, RetentionOrchestrationApiError> {
-        let _ = authorization;
         self.service
             .submit(outcome)
             .await
