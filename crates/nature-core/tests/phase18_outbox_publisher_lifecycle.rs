@@ -184,14 +184,16 @@ async fn a02_failed_delivery_stays_pending_and_retries_with_bounded_backoff() {
     assert_eq!(stats.delivery_failures, 3, "failures must be observable");
     assert_eq!(stats.attempts, 4);
     assert_eq!(stats.published, 1);
-    // Backoff: 20ms, 40ms, 80ms (capped). Allow scheduler slack below and above, but a busy loop
-    // would show near-zero gaps and an unbounded delay would exceed the cap.
+    // Backoff: 20ms, 40ms, 80ms (capped). Each gap has its own lower bound, which already proves
+    // the delay doubles; wall-clock gaps are not required to be strictly increasing because
+    // scheduler latency can stretch an earlier gap past a later one. A busy loop would show
+    // near-zero gaps and an unbounded delay would exceed the cap.
     let gaps: Vec<Duration> = attempts
         .windows(2)
         .map(|pair| pair[1].1.duration_since(pair[0].1))
         .collect();
     assert!(
-        gaps[0] >= Duration::from_millis(15) && gaps[1] > gaps[0],
+        gaps[0] >= Duration::from_millis(15) && gaps[1] >= Duration::from_millis(35),
         "retry delay must grow: {gaps:?}"
     );
     assert!(
