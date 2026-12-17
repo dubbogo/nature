@@ -15,11 +15,11 @@ use nature_core::adapters::storage::sqlite::resource_locks::SqliteResourceLockRe
 use nature_core::contracts::errors::{ApprovalError, LockError, StorageError};
 use nature_core::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId, TaskStatus};
 use nature_core::contracts::ports::{
-    ApprovalRecord, ApprovalRepository, CommittedTaskTransition, CreateTaskRequest,
-    OperationCompletion, OperationExecutionRequest, OperationRecord, OperationRepository,
-    ResourceLease, ResourceLeaseRequest, ResourceLeaseStatus, ResourceLockRepository,
-    TICKET_TTL_MILLIS, TaskRecord, TaskRepository, TaskTransition, WorktreeSnapshot,
-    WorktreeStatePort,
+    ApprovalDecision, ApprovalRecord, ApprovalRepository, CommittedTaskTransition,
+    CreateTaskRequest, OperationCompletion, OperationExecutionRequest, OperationRecord,
+    OperationRepository, ResourceLease, ResourceLeaseRequest, ResourceLeaseStatus,
+    ResourceLockRepository, TICKET_TTL_MILLIS, TaskRecord, TaskRepository, TaskTransition,
+    WorktreeSnapshot, WorktreeStatePort,
 };
 use nature_core::kernel::scoped_token::ScopedTokenManager;
 use nature_core::runtime::approval_gate::{
@@ -213,9 +213,110 @@ fn tokens() -> Arc<Mutex<ScopedTokenManager>> {
 /// that run concurrent resumes (and observe guard waiters) are serialized against each other.
 static CONCURRENT_RESUME_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Bounded barrier wait: unserialized callers arrive together and pass at once; a serialized
+/// second caller cannot arrive, so the first one continues alone after the bound.
+async fn bounded_barrier_wait(barrier: &tokio::sync::Barrier) {
+    let _ = tokio::time::timeout(RACING_READ_BOUND, barrier.wait()).await;
+}
+
+const RACING_READ_BOUND: Duration = Duration::from_millis(250);
+
+/// Approval repository double that holds every caller at the approval read and again after
+/// `mark_decided` until the expected number arrived, so unserialized `decide` calls overlap.
+struct BarrierApprovals {
+    inner: SqliteApprovalRepository,
+    readers: Arc<tokio::sync::Barrier>,
+    decided: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait]
+impl ApprovalRepository for BarrierApprovals {
+    async fn create(&self, approval: ApprovalRecord) -> Result<(), StorageError> {
+        self.inner.create(approval).await
+    }
+
+    async fn enter_waiting(
+        &self,
+        approval: ApprovalRecord,
+        revoked_tokens: Vec<String>,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        self.inner
+            .enter_waiting(approval, revoked_tokens, timestamp_millis)
+            .await
+    }
+
+    async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {
+        let approval = self.inner.get(approval_id).await;
+        self.readers.wait().await;
+        approval
+    }
+
+    async fn mark_decided(
+        &self,
+        approval_id: &ApprovalId,
+        task_id: &TaskId,
+        granted: bool,
+    ) -> Result<ApprovalDecision, StorageError> {
+        let decision = self.inner.mark_decided(approval_id, task_id, granted).await;
+        bounded_barrier_wait(&self.decided).await;
+        decision
+    }
+}
+
+/// Task ledger double that releases `get` once the expected number of callers have read the
+/// Task, so unserialized `decide` calls provably overlap between the read and the transition.
+/// The wait is bounded: a serialized second caller cannot arrive, so the first one continues
+/// alone after the bound; unserialized callers arrive together and never reach the bound.
+struct RacingTasks {
+    inner: SqliteTaskLedger,
+    readers: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait]
+impl TaskRepository for RacingTasks {
+    async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+        self.inner.create(task).await
+    }
+
+    async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
+        let task = self.inner.get(task_id).await;
+        bounded_barrier_wait(&self.readers).await;
+        task
+    }
+
+    async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
+        self.inner.list().await
+    }
+
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        self.inner.commit_transition(transition).await
+    }
+}
+
+type RacingGate = ApprovalGate<BarrierApprovals, RacingTasks>;
+
+fn racing_gate(pool: &SqlitePool) -> RacingGate {
+    ApprovalGate::new(
+        BarrierApprovals {
+            inner: SqliteApprovalRepository::new(pool.clone()),
+            readers: Arc::new(tokio::sync::Barrier::new(2)),
+            decided: Arc::new(tokio::sync::Barrier::new(2)),
+        },
+        RacingTasks {
+            inner: SqliteTaskLedger::new(pool.clone()),
+            readers: Arc::new(tokio::sync::Barrier::new(2)),
+        },
+        tokens(),
+    )
+}
+
 /// Runs one `decide` on a spawned task so callers can race decisions.
 async fn spawn_decide(
-    gate: Arc<ApprovalGate<SqliteApprovalRepository, SqliteTaskLedger>>,
+    gate: Arc<RacingGate>,
     granted: bool,
 ) -> Result<ApprovalOutcome, ApprovalError> {
     tokio::spawn(async move {
@@ -1714,15 +1815,12 @@ async fn a06_cancelled_lock_wait_leaves_leases_the_task_already_held_untouched()
     );
 }
 
-#[tokio::test]
+// Both callers must run at the same time to race the approval read and the Task transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a03_concurrent_decide_retries_of_one_decision_agree() {
     let (first_pool, _first_temp) = pool().await;
     seed_task(&first_pool, "task", TaskStatus::Running).await;
-    let gate = Arc::new(ApprovalGate::new(
-        SqliteApprovalRepository::new(first_pool.clone()),
-        SqliteTaskLedger::new(first_pool.clone()),
-        tokens(),
-    ));
+    let gate = Arc::new(racing_gate(&first_pool));
     gate.request(ApprovalRequest {
         task_id: TaskId::new("task"),
         attempt_id: AttemptId::new("attempt"),
@@ -1757,11 +1855,7 @@ async fn a03_concurrent_decide_retries_of_one_decision_agree() {
     // A concurrent different decision is still a conflict for exactly one caller.
     let (second_pool, _second_temp) = pool().await;
     seed_task(&second_pool, "task", TaskStatus::Running).await;
-    let gate = Arc::new(ApprovalGate::new(
-        SqliteApprovalRepository::new(second_pool.clone()),
-        SqliteTaskLedger::new(second_pool.clone()),
-        tokens(),
-    ));
+    let gate = Arc::new(racing_gate(&second_pool));
     gate.request(ApprovalRequest {
         task_id: TaskId::new("task"),
         attempt_id: AttemptId::new("attempt"),
