@@ -37,7 +37,7 @@ attempt id、绑定摘要、持久化 reservation 决策、首个显式 outcome�
 查询必须使用稳定排序键与不透明且经过校验的分页游标。游标不得编码凭据、目标路径或
 证据正文。page size 必须有显式上限。
 
-The projection may expose only:
+投影只允许暴露：
 
 - attempt id；
 - 脱敏 plan digest 与 target-selection digest；
