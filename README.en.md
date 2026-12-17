@@ -8,15 +8,16 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–7 are delivered**: the workspace skeleton, core contracts,
+**Phases 0–17 are delivered**: the workspace skeleton, core contracts,
 Task state machine, EffortRouter, architecture checker, dual engines, unified cancellation, tool
 registry, in-process Scoped Tokens, the local MCP Server, dual lanes with scheduling, persistence
-and safe recovery, Context / Memory / Worktree, and HTTP service with Sandbox are in place. See
-[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) for the Phase 6 close-out and
-[docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md) for the Phase 7 close-out. The registry holds
+and safe recovery, Context / Memory / Worktree, HTTP service with Sandbox, Operation Review,
+and trusted-host Retention / Audit boundaries are in place. See
+[docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md) through
+[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md) for the Phase 6–17 close-out. The registry holds
 `acp:claude-code` and `acp:codex`; configured model providers are registered by name, such as
 `llm:openai:chat` or `llm:openai-compatible:chat`. The permission boundary remains fail-closed:
-tool calls pass exposure and execution checks, but Phase 2 has no production ToolExecutor, so an
+tool calls pass exposure and execution checks, but no production ToolExecutor is configured, so an
 allowance returns an explicit "not configured" error.
 
 | Item | Location | Status |
@@ -36,6 +37,8 @@ allowance returns an explicit "not configured" error.
 | Context / Memory / Worktree | `crates/nature-core/src/` | Delivered in Phase 5 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Delivered in Phase 6 |
 | Service lifecycle and release readiness | `docs/DEPLOYMENT.md`, `docs/PHASE7_REPORT.md` | Phase 7 delivered |
+| Operation Review and human verification | `crates/nature-core/src/` | Delivered in Phase 8 |
+| Trusted-host Retention / Audit boundaries | `crates/nature-core/src/` | Delivered in Phases 9–17 |
 
 ## Design highlights
 
@@ -73,6 +76,7 @@ Dependencies point inward only: `contracts/` depends on no infrastructure crate,
 | Phase 6 | Service mode and sandbox |
 | Phase 7 | Deployment, observability, and end-to-end release |
 | Phase 8 | Operation Ledger human review and fail-closed closure |
+| Phases 9–17 | Trusted-host Operation Review, Retention, and Audit boundaries |
 
 Phases must be implemented in order: the next phase starts only after the previous one passes acceptance (see spec §16).
 

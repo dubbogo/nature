@@ -100,6 +100,8 @@ tests/fixtures/<case>/
 | `v44_phase8_denied` | spec | `phase = 8` with `tracing-subscriber`: rejected as outside the Phase 8 allowlist |
 | `v45_phase9_allowlist` | spec | Root manifest declares `phase = 9`: the cumulative Phase 8 set remains allowed and the summary names Phase 9 |
 | `v46_phase9_denied` | spec | `phase = 9` with `tracing-subscriber`: rejected as outside the Phase 9 allowlist |
+| `v47_phase17_allowlist` | spec | Root manifest declares `phase = 17`: the cumulative Phase 9 set remains allowed and the summary names Phase 17 |
+| `v48_phase17_denied` | spec | `phase = 17` with `tracing-subscriber`: rejected as outside the Phase 17 allowlist |
 
 ## Deltas from the oracle
 
