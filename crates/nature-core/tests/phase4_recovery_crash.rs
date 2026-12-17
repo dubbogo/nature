@@ -65,8 +65,10 @@ async fn seed_ticket(
         .expect("seed approval");
     sqlx::query(
         "INSERT INTO sandbox_tickets
-         (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name, args_hash, workdir, snapshot_hash, expires_at)
-         VALUES ('ticket', 'approval', 'attempt', ?, ?, 'session', 'tool', 'args', 'workdir', 'snapshot', ?)",
+         (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name, args_hash,
+          workdir, snapshot_hash, allow_network, binding_version, expires_at)
+         VALUES ('ticket', 'approval', 'attempt', ?, ?, 'session', 'tool', 'args', 'workdir',
+                 'snapshot', 0, 1, ?)",
     )
     .bind(task)
     .bind(operation)
@@ -138,6 +140,7 @@ fn execution_request(task: &str, ticket_id: &str) -> OperationExecutionRequest {
         session_id: "session".to_string(),
         workdir: "workdir".to_string(),
         snapshot_hash: "snapshot".to_string(),
+        allow_network: false,
         event_kind: "OperationExecuting".to_string(),
         event_payload: "{}".to_string(),
         outbox_event_id: Some("operation-outbox".to_string()),

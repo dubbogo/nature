@@ -515,12 +515,116 @@ impl OperationRepository for SqliteOperationLedger {
                 reason: format!("task {} is not Running", request.operation.task_id),
             });
         }
+        let operation = &request.operation;
+        let ticket_id = request.ticket_id.as_str();
+        let network = i64::from(request.allow_network);
+        // An empty binding field can never name an exact call; rejecting it here keeps legacy
+        // rows (whose binding columns default to '') out of reach even before the row is read.
+        if ticket_id.is_empty()
+            || operation.task_id.as_str().is_empty()
+            || operation.attempt_id.as_str().is_empty()
+            || request.approval_id.as_str().is_empty()
+            || operation.operation_id.as_str().is_empty()
+            || request.session_id.is_empty()
+            || operation.tool_name.is_empty()
+            || operation.args_hash.is_empty()
+            || request.workdir.is_empty()
+            || request.snapshot_hash.is_empty()
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "execution request for ticket {ticket_id} has an empty binding field"
+                ),
+            });
+        }
+        type TicketRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            Option<i64>,
+            i64,
+        );
+        let ticket = sqlx::query_as::<_, TicketRow>(
+            "SELECT task_id, attempt_id, approval_id, operation_id, session_id, tool_name, \
+                    args_hash, workdir, snapshot_hash, allow_network, binding_version, \
+                    consumed_at, expires_at \
+             FROM sandbox_tickets WHERE id = ?",
+        )
+        .bind(ticket_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some(row) = ticket else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::NotFound {
+                entity: "sandbox_ticket".to_string(),
+                id: ticket_id.to_string(),
+            });
+        };
+        let (
+            task_id,
+            attempt_id,
+            approval_id,
+            operation_id,
+            session_id,
+            tool_name,
+            args_hash,
+            workdir,
+            snapshot_hash,
+            allow_network,
+            binding_version,
+            consumed_at,
+            expires_at,
+        ) = row;
+        // Classify before the conditional write so a binding drift, a replay and an expiry stay
+        // distinguishable (drift is reported first: it is the security signal); only the write
+        // below decides who wins a race.
+        if binding_version != 1 || operation_id.is_none() {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::TicketInvalidOrConsumed);
+        }
+        if task_id != operation.task_id.as_str()
+            || attempt_id != operation.attempt_id.as_str()
+            || approval_id != request.approval_id.as_str()
+            || operation_id.as_deref() != Some(operation.operation_id.as_str())
+            || session_id != request.session_id
+            || tool_name != operation.tool_name
+            || args_hash != operation.args_hash
+            || workdir != request.workdir
+            || snapshot_hash != request.snapshot_hash
+            || allow_network != network
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::TicketInvalidOrConsumed);
+        }
+        if let Some(consumed_at) = consumed_at {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("sandbox ticket {ticket_id} consumed at {consumed_at}"),
+            });
+        }
+        if expires_at <= now {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("sandbox ticket {ticket_id} expired at {expires_at}"),
+            });
+        }
         let consumed = sqlx::query(
             "UPDATE sandbox_tickets
              SET consumed_at = ?
              WHERE id = ?
                AND consumed_at IS NULL
                AND expires_at > ?
+               AND binding_version = 1
                AND task_id = ?
                AND attempt_id = ?
                AND approval_id = ?
@@ -529,27 +633,31 @@ impl OperationRepository for SqliteOperationLedger {
                AND tool_name = ?
                AND args_hash = ?
                AND workdir = ?
-               AND snapshot_hash = ?",
+               AND snapshot_hash = ?
+               AND allow_network = ?",
         )
         .bind(now)
-        .bind(&request.ticket_id)
+        .bind(ticket_id)
         .bind(now)
-        .bind(request.operation.task_id.as_str())
-        .bind(request.operation.attempt_id.as_str())
+        .bind(operation.task_id.as_str())
+        .bind(operation.attempt_id.as_str())
         .bind(request.approval_id.as_str())
-        .bind(request.operation.operation_id.as_str())
+        .bind(operation.operation_id.as_str())
         .bind(&request.session_id)
-        .bind(request.operation.tool_name.as_str())
-        .bind(request.operation.args_hash.as_str())
+        .bind(&operation.tool_name)
+        .bind(&operation.args_hash)
         .bind(&request.workdir)
         .bind(&request.snapshot_hash)
+        .bind(network)
         .execute(&mut *tx)
         .await
         .map_err(map_row)?
         .rows_affected();
         if consumed != 1 {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::TicketInvalidOrConsumed);
+            return Err(StorageError::Conflict {
+                resource: format!("sandbox ticket {ticket_id} concurrent consumption"),
+            });
         }
         let inserted = sqlx::query(
             "INSERT INTO operations

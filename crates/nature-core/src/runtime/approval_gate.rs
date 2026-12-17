@@ -3,16 +3,19 @@
 
 //! Approval gate and Worktree-state validation (spec section 10).
 
-use crate::contracts::errors::{ApprovalError, StorageError};
+use tokio_util::sync::CancellationToken;
+
+use crate::contracts::errors::{ApprovalError, LockError, StorageError};
 use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use crate::contracts::ports::{
-    ApprovalRecord, ApprovalRepository, SandboxTicket, SandboxTicketRepository, TaskRepository,
-    TaskTransition, TicketBinding, WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator,
-    WorktreeValidation,
+    ApprovalRecord, ApprovalRepository, OperationExecutionRequest, OperationRepository,
+    ResourceLockRepository, TaskRepository, TaskTransition, WorktreeSnapshot, WorktreeStatePort,
+    WorktreeStateValidator, WorktreeValidation,
 };
 use crate::kernel::scoped_token::RevocationState;
 use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::scoped_token::ScopedTokenValue;
+use crate::runtime::resource_lock::ResourceLockManager;
 use std::sync::{Arc, Mutex};
 
 /// State produced by an approval decision.
@@ -24,6 +27,70 @@ pub enum ApprovalOutcome {
     Denied,
     /// Worktree validation failed; the Task moves to human review.
     NeedsHumanCheck,
+}
+
+/// Result of the single fail-closed resume entry (spec section 10.3-10.4).
+///
+/// Every variant except [`ResumeOutcome::Executing`] means "no execution authority was
+/// granted": the ticket is untouched and no external tool may be called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// Locks are held, the Worktree matched and the Operation is `Executing`.
+    Executing,
+    /// Worktree drift or unknowable Worktree state: the Task is now `NeedsHumanCheck`.
+    NeedsHumanCheck {
+        /// Sanitized reason recorded in the Task event.
+        reason: String,
+    },
+    /// Another Task holds a required resource; the Task stays `Running` for the scheduler.
+    LockConflict {
+        /// Contested resource key.
+        key: String,
+        /// Current holder.
+        owner: String,
+    },
+    /// The caller cancelled before the ticket was consumed.
+    Cancelled,
+    /// The Task is not `Running` (terminal or otherwise), so nothing was attempted.
+    TaskNotRunning {
+        /// Status found in the ledger.
+        status: TaskStatus,
+    },
+    /// The approval is missing, belongs to another Task or was never granted.
+    ApprovalNotGranted {
+        /// Approval identifier.
+        approval_id: String,
+    },
+}
+
+/// Inputs of one resume attempt.
+#[derive(Debug, Clone)]
+pub struct ResumeRequest {
+    /// Approval whose grant authorizes the resume.
+    pub approval_id: ApprovalId,
+    /// Resource keys the Task needs; acquired all-or-nothing before any validation.
+    pub resource_keys: Vec<String>,
+    /// Approved Worktree snapshot.
+    pub expected_snapshot: WorktreeSnapshot,
+    /// Workdir the snapshot was taken in.
+    pub workdir: String,
+    /// Upper bound on the lock wait supplied by the caller's clock.
+    pub lock_wait_timeout_millis: u64,
+    /// Fused consume-and-execute transaction to run once every check passed.
+    pub execution: OperationExecutionRequest,
+    /// Caller's cancellation token.
+    pub cancellation: CancellationToken,
+}
+
+/// Resumes a granted Task through the only path that may consume its ticket.
+#[derive(Debug)]
+pub struct ApprovalResume<A, T, L, W, O> {
+    approvals: A,
+    tasks: T,
+    locks: ResourceLockManager<L>,
+    worktree: W,
+    operations: O,
+    tokens: Arc<Mutex<ScopedTokenManager>>,
 }
 
 /// Parameters for atomically entering the approval-waiting state.
@@ -115,11 +182,12 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
         }
     }
 
-    /// Records a request and returns the Task to the scheduler.
+    /// Records a request and suspends the Task.
     ///
-    /// The repository adapter is responsible for the single `BEGIN IMMEDIATE` transaction that
-    /// moves the Task, inserts the approval and appends its ledger/outbox records. This runtime
-    /// method revokes in-process tokens only after the durable commit succeeds.
+    /// The repository adapter runs the single `BEGIN IMMEDIATE` transaction that moves exactly
+    /// one `Running` Task, inserts the approval and appends its ledger/outbox records; a missing
+    /// or non-Running Task is reported as the storage conflict or not-found it is, never as a
+    /// missing approval. In-process tokens are revoked only after the durable commit succeeds.
     pub async fn request(&self, request: ApprovalRequest) -> Result<(), ApprovalError> {
         let approval = ApprovalRecord {
             approval_id: request.approval_id.clone(),
@@ -132,10 +200,7 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
         };
         self.approvals
             .enter_waiting(approval, request.revoked_tokens, request.now_millis)
-            .await
-            .map_err(|_| ApprovalError::NotFound {
-                approval_id: request.approval_id.to_string(),
-            })?;
+            .await?;
         self.tokens
             .lock()
             .expect("token manager lock")
@@ -144,6 +209,9 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     }
 
     /// Applies a human decision and moves an approved Task back to the queue.
+    ///
+    /// The approval row is marked first; the resume path requires both `approved` and
+    /// `Queued`, so a crash between the two writes leaves the Task suspended without authority.
     pub async fn decide(
         &self,
         task_id: &TaskId,
@@ -157,6 +225,9 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
                 approval_id: approval_id.to_string(),
             });
         }
+        self.approvals
+            .mark_decided(approval_id, task_id, granted)
+            .await?;
         self.tokens
             .lock()
             .expect("token manager lock")
@@ -237,21 +308,131 @@ impl<P: WorktreeStatePort + Send + Sync> WorktreeStateValidator for SnapshotVali
     }
 }
 
-/// Issues a ticket only after all approval checks and pre-call preparation have succeeded.
-pub async fn issue_ticket<R: SandboxTicketRepository + Send + Sync>(
-    tickets: &R,
-    ticket: SandboxTicket,
-) -> Result<(), ApprovalError> {
-    tickets.issue(ticket).await
-}
-
-/// Consumes a ticket immediately before the external call; a second consume always fails.
-pub async fn consume_ticket<R>(
-    tickets: &R,
-    binding: &TicketBinding,
-) -> Result<ApprovalId, ApprovalError>
+impl<A, T, L, W, O> ApprovalResume<A, T, L, W, O>
 where
-    R: SandboxTicketRepository + Send + Sync,
+    A: ApprovalRepository + Send + Sync,
+    T: TaskRepository + Send + Sync,
+    L: ResourceLockRepository + Send + Sync,
+    W: WorktreeStateValidator + Send + Sync,
+    O: OperationRepository + Send + Sync,
 {
-    tickets.consume(binding).await
+    /// Creates the resume entry with its durable repositories and the in-process token manager.
+    pub fn new(
+        approvals: A,
+        tasks: T,
+        locks: ResourceLockManager<L>,
+        worktree: W,
+        operations: O,
+        tokens: Arc<Mutex<ScopedTokenManager>>,
+    ) -> Self {
+        Self {
+            approvals,
+            tasks,
+            locks,
+            worktree,
+            operations,
+            tokens,
+        }
+    }
+
+    /// Runs the fail-closed resume sequence for a granted Task.
+    ///
+    /// Order: cancellation -> Task `Running` -> approval granted for this Task -> all locks
+    /// -> Worktree snapshot -> one fused ticket-consume plus `Pending -> Executing`
+    /// transaction. Drift moves the Task to `NeedsHumanCheck` and releases the locks it just
+    /// took; every other failure leaves the Task and the ticket untouched. Nothing in this
+    /// method calls an external tool; the caller may only do so after `Executing`.
+    pub async fn resume(&self, request: ResumeRequest) -> Result<ResumeOutcome, ApprovalError> {
+        if request.cancellation.is_cancelled() {
+            return Ok(ResumeOutcome::Cancelled);
+        }
+        let task_id = request.execution.operation.task_id.clone();
+        let task = self.tasks.get(&task_id).await?;
+        if task.status != TaskStatus::Running {
+            return Ok(ResumeOutcome::TaskNotRunning {
+                status: task.status,
+            });
+        }
+        let approval = self.approvals.get(&request.approval_id).await?;
+        if approval.task_id != task_id {
+            return Err(ApprovalError::HashMismatch {
+                approval_id: request.approval_id.to_string(),
+            });
+        }
+        if approval.status != "approved" {
+            return Ok(ResumeOutcome::ApprovalNotGranted {
+                approval_id: request.approval_id.to_string(),
+            });
+        }
+        let acquired = self
+            .locks
+            .acquire_with_wait(
+                task_id.clone(),
+                request.resource_keys,
+                request.execution.timestamp_millis,
+                request.lock_wait_timeout_millis,
+                request.cancellation.clone(),
+            )
+            .await;
+        match acquired {
+            Ok(()) => {}
+            Err(LockError::Conflict { key, owner: _ }) if key == "cancelled" => {
+                return Ok(ResumeOutcome::Cancelled);
+            }
+            Err(LockError::Conflict { key, owner }) => {
+                return Ok(ResumeOutcome::LockConflict { key, owner });
+            }
+            Err(other) => return Err(ApprovalError::Lock(other)),
+        }
+        if request.cancellation.is_cancelled() {
+            self.locks.release_all(&task_id).await?;
+            return Ok(ResumeOutcome::Cancelled);
+        }
+        let validation = self
+            .worktree
+            .validate(&request.expected_snapshot, request.workdir)
+            .await;
+        let drift = match validation {
+            Ok(WorktreeValidation::Match) => None,
+            Ok(WorktreeValidation::Mismatch) => Some("worktree snapshot drifted".to_string()),
+            Err(_) => Some("worktree state could not be confirmed".to_string()),
+        };
+        if let Some(reason) = drift {
+            self.tasks
+                .commit_transition(TaskTransition {
+                    task_id: task_id.clone(),
+                    from: TaskStatus::Running,
+                    to: TaskStatus::NeedsHumanCheck,
+                    event_kind: "approval_resume_rejected".to_string(),
+                    event_payload: format!(
+                        r#"{{"approval_id":"{}","reason":"{reason}"}}"#,
+                        request.approval_id.as_str()
+                    ),
+                    outbox_event_id: format!(
+                        "approval-resume-rejected-{}",
+                        request.approval_id.as_str()
+                    ),
+                    outbox_topic: "task.approval".to_string(),
+                    timestamp_millis: request.execution.timestamp_millis,
+                })
+                .await?;
+            self.locks.release_all(&task_id).await?;
+            self.tokens
+                .lock()
+                .expect("token manager lock")
+                .apply_task_status(&task_id, TaskStatus::NeedsHumanCheck);
+            return Ok(ResumeOutcome::NeedsHumanCheck { reason });
+        }
+        if request.cancellation.is_cancelled() {
+            self.locks.release_all(&task_id).await?;
+            return Ok(ResumeOutcome::Cancelled);
+        }
+        match self.operations.begin_execution(request.execution).await {
+            Ok(()) => Ok(ResumeOutcome::Executing),
+            Err(error) => {
+                self.locks.release_all(&task_id).await?;
+                Err(ApprovalError::Storage(error))
+            }
+        }
+    }
 }

@@ -259,7 +259,12 @@ pub enum StorageError {
         /// Why the review request was not accepted.
         reason: String,
     },
-    /// The one-shot ticket is missing, expired, already consumed or not bound to this call.
+    /// The one-shot ticket is not bound to this exact call.
+    ///
+    /// This covers every persisted binding field (Task, Attempt, Approval, Operation, Session,
+    /// Tool, args, workdir, snapshot, network decision) and legacy tickets issued before the
+    /// complete binding existed. Missing, expired and already consumed tickets are reported by
+    /// their own variants so callers never collapse them into this one.
     #[error("ticket is invalid, expired or already consumed")]
     TicketInvalidOrConsumed,
 }
@@ -409,6 +414,21 @@ pub enum ApprovalError {
         /// Approval identifier.
         approval_id: String,
     },
+    /// The ticket binding is incomplete and cannot authorize any call.
+    #[error("ticket {ticket_id} has an incomplete binding")]
+    IncompleteBinding {
+        /// Ticket identifier.
+        ticket_id: String,
+    },
+    /// Persistence rejected or could not complete the request.
+    ///
+    /// Carried transparently so conflict, unavailability and corruption are never reported
+    /// as a missing approval.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Resource-lock acquisition failed on the resume path.
+    #[error(transparent)]
+    Lock(#[from] LockError),
 }
 
 /// Memory and Context errors.

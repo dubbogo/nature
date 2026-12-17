@@ -459,32 +459,32 @@ pub trait ApprovalRepository: Send + Sync {
 
     /// Loads an approval by id.
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError>;
+
+    /// Records a human decision on a `requested` approval.
+    ///
+    /// The conditional update must affect exactly one row; a missing, foreign or already
+    /// decided approval returns `StorageError::Conflict` and changes nothing.
+    async fn mark_decided(
+        &self,
+        approval_id: &ApprovalId,
+        task_id: &TaskId,
+        granted: bool,
+    ) -> Result<(), StorageError>;
 }
 
-/// Durable one-shot ticket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxTicket {
-    /// Ticket identifier.
-    pub id: String,
-    /// Approval it authorizes.
-    pub approval_id: ApprovalId,
-    /// Attempt whose call this ticket authorizes.
-    pub attempt_id: AttemptId,
-    /// Epoch-millisecond expiry.
-    pub expires_at_millis: u64,
-}
-
-/// Binding context required before a one-shot ticket may be consumed.
+/// Complete binding a one-shot ticket authorizes; every field must be non-empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketBinding {
-    /// Exact ticket identifier.
-    pub ticket_id: String,
     /// Task making the sensitive call.
     pub task_id: TaskId,
     /// Attempt making the sensitive call.
     pub attempt_id: AttemptId,
     /// Approval authorizing the call.
     pub approval_id: ApprovalId,
+    /// Operation the call will start.
+    pub operation_id: OperationId,
+    /// Session the call runs in.
+    pub session_id: String,
     /// Normalized tool name.
     pub tool_name: String,
     /// Canonical SHA-256 digest of operation arguments.
@@ -495,21 +495,31 @@ pub struct TicketBinding {
     pub snapshot_hash: String,
     /// Network permission approved for the call.
     pub allow_network: bool,
-    /// Epoch-millisecond consume time supplied by the caller's injected clock.
-    pub now_millis: u64,
+}
+
+/// Durable one-shot ticket carrying its complete binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxTicket {
+    /// Ticket identifier.
+    pub id: String,
+    /// Complete binding this ticket authorizes.
+    pub binding: TicketBinding,
+    /// Epoch-millisecond expiry.
+    pub expires_at_millis: u64,
 }
 
 /// Phase 4 approval-ticket persistence contract.
+///
+/// Consumption is not part of this contract on purpose: a ticket may only be consumed inside
+/// [`OperationRepository::begin_execution`], the single `BEGIN IMMEDIATE` transaction that also
+/// moves the Operation to `Executing`, so no path can burn a ticket without starting the call.
 #[async_trait::async_trait]
 pub trait SandboxTicketRepository: Send + Sync {
-    /// Issues exactly one unconsumed ticket.
-    async fn issue(&self, ticket: SandboxTicket) -> Result<(), ApprovalError>;
-
-    /// Atomically consumes an unexpired ticket.
+    /// Issues exactly one unconsumed ticket with its complete binding persisted.
     ///
-    /// A second call with the same id must return `AlreadyConsumed`; no external side effect
-    /// may occur before this method succeeds.
-    async fn consume(&self, binding: &TicketBinding) -> Result<ApprovalId, ApprovalError>;
+    /// An incomplete binding, or one whose Task/Attempt differ from the approval, is rejected
+    /// with [`ApprovalError::IncompleteBinding`] before anything is written.
+    async fn issue(&self, ticket: SandboxTicket) -> Result<(), ApprovalError>;
 }
 
 /// Durable side-effect operation.
@@ -576,6 +586,8 @@ pub struct OperationExecutionRequest {
     pub workdir: String,
     /// Snapshot digest the ticket must be bound to.
     pub snapshot_hash: String,
+    /// Network permission the ticket must be bound to.
+    pub allow_network: bool,
     /// Task event emitted when the operation enters `Executing`.
     pub event_kind: String,
     /// Canonical JSON payload of the event.
