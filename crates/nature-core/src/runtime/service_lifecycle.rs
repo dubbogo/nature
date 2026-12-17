@@ -197,6 +197,8 @@ impl ServiceLifecycle {
         self.ingress.cancel();
         background.cancel();
         let mut exceeded = false;
+        let mut aborted: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut server_aborted = false;
         for (index, mut handle) in handles.into_iter().enumerate() {
             if tokio::time::timeout_at(deadline, &mut handle)
                 .await
@@ -207,6 +209,7 @@ impl ServiceLifecycle {
                     "background task exceeded the shutdown deadline; aborting it"
                 );
                 handle.abort();
+                aborted.push(handle);
                 exceeded = true;
             }
         }
@@ -217,6 +220,7 @@ impl ServiceLifecycle {
         {
             tracing::error!("HTTP server exceeded the shutdown deadline; aborting it");
             server.abort();
+            server_aborted = true;
             exceeded = true;
         }
 
@@ -228,6 +232,29 @@ impl ServiceLifecycle {
         } else {
             deadline
         };
+        // `abort()` only schedules cancellation: the task stops at its next yield and runs
+        // its destructors afterwards. Wait for every aborted handle inside the hook budget so
+        // a hook never releases a resource a task is still dropping.
+        for (index, mut handle) in aborted.into_iter().enumerate() {
+            if tokio::time::timeout_at(hooks_deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    task = index,
+                    "aborted background task did not finish within the hook budget"
+                );
+                exceeded = true;
+            }
+        }
+        if server_aborted
+            && tokio::time::timeout_at(hooks_deadline, &mut server)
+                .await
+                .is_err()
+        {
+            tracing::error!("aborted HTTP server did not finish within the hook budget");
+            exceeded = true;
+        }
         let completed = tokio::time::timeout_at(hooks_deadline, async {
             for hook in &hooks {
                 hook.shutdown().await;

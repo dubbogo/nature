@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -227,4 +228,74 @@ async fn a05_service_configuration_is_validated() {
     assert!(service_config_from_values(Some("not-an-address"), None).is_err());
     assert!(service_config_from_values(None, Some("not-a-number")).is_err());
     assert!(service_config_from_values(None, Some("0")).is_err());
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+struct ObservingHook {
+    dropped: Arc<AtomicBool>,
+    steps: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+#[async_trait::async_trait]
+impl ServiceShutdownHook for ObservingHook {
+    async fn shutdown(&self) {
+        let observed = self.dropped.load(Ordering::SeqCst);
+        self.steps
+            .lock()
+            .expect("record shutdown step")
+            .push(if observed {
+                "hook:task_dropped"
+            } else {
+                "hook:task_alive"
+            });
+    }
+}
+
+#[tokio::test]
+async fn a08_hooks_run_only_after_aborted_tasks_are_dropped() {
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shutdown = CancellationToken::new();
+    let task_flag = dropped.clone();
+    let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
+        .with_shutdown_timeout(Duration::from_millis(200))
+        .unwrap()
+        .with_task(move |_token| {
+            Box::pin(async move {
+                let _guard = DropFlag(task_flag);
+                std::future::pending().await
+            })
+        })
+        .with_hook(Arc::new(ObservingHook {
+            dropped: dropped.clone(),
+            steps: steps.clone(),
+        }));
+
+    let run = tokio::spawn(service.serve(bind, shutdown.clone()));
+    shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("shutdown stays bounded")
+        .expect("service task");
+    assert!(matches!(
+        result,
+        Err(nature_core::runtime::service_lifecycle::ServiceLifecycleError::ShutdownTimeout)
+    ));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the aborted task finished its cancellation"
+    );
+    assert_eq!(
+        *steps.lock().expect("record shutdown step"),
+        vec!["hook:task_dropped"],
+        "resource-release hooks must not race the destructor of an aborted task"
+    );
 }
