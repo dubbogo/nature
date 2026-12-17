@@ -1,13 +1,13 @@
 ---
-title: "RFC 0181: Phase 15 — Trusted Host HTTP Transport"
-description: "RFC proposal: define a minimal HTTP transport for the trusted-host API."
+title: "RFC 0185: Phase 15 — Trusted Host HTTP Transport"
+description: "Phase 15 提案：为可信宿主 API 定义最小 HTTP 传输边界。"
 ---
 
-English | [简体中文](0181-phase15-trusted-host-http-transport.md)
+简体中文 | [English](0185-phase15-trusted-host-http-transport.en.md)
 
 - Proposal Name: `phase15_trusted_host_http_transport`
 - Start Date: 2026-12-17
-- RFC PR: [dubbogo/nature#PLACEHOLDER](https://github.com/dubbogo/nature/pull/PLACEHOLDER)
+- RFC PR: [dubbogo/nature#185](https://github.com/dubbogo/nature/pull/185)
 - Tracking Issue: [dubbogo/nature#181](https://github.com/dubbogo/nature/issues/181)
 
 # Summary
