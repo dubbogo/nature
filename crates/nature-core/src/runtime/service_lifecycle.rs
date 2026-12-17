@@ -5,8 +5,10 @@
 //!
 //! The service starts runtime work only after the HTTP listener is bound, so a failed bind cannot
 //! leave watchdogs running against no ingress. Shutdown runs in the reverse order: stop ingress,
-//! stop background work, wait for aborted tasks, and then run resource-release hooks; every
-//! stage has a bounded budget so shutdown can never hang.
+//! wait for aborted tasks, and then run resource-release hooks; every stage has a bounded budget.
+//! The budgets bound the wall clock only while the runtime keeps polling: a background task that
+//! blocks its runtime thread synchronously (`std::thread::sleep`, a blocking foreign call) cannot
+//! be preempted, so tasks must run such work on a dedicated thread or a blocking pool.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -128,6 +130,9 @@ impl ServiceLifecycle {
     }
 
     /// Adds one cancellable background task, such as the Watchdog.
+    ///
+    /// The task must not block its runtime thread synchronously: a blocked thread delays
+    /// shutdown and every deadline until it yields.
     pub fn with_task(
         mut self,
         task: impl FnOnce(

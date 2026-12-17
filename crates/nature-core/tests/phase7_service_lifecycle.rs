@@ -304,6 +304,7 @@ async fn a08_hooks_run_only_after_aborted_tasks_are_dropped() {
 async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (blocking_started, blocking_started_rx) = tokio::sync::oneshot::channel();
     let shutdown = CancellationToken::new();
     let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
         .with_shutdown_timeout(Duration::from_millis(200))
@@ -311,6 +312,7 @@ async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
         // Blocks a worker thread in user code: abort() cannot stop it before it returns.
         .with_task(|_token| {
             Box::pin(async move {
+                let _ = blocking_started.send(());
                 std::thread::sleep(Duration::from_millis(1500));
             })
         })
@@ -321,6 +323,10 @@ async fn a09_hooks_still_run_when_an_aborted_task_never_yields() {
         }));
 
     let run = tokio::spawn(service.serve(bind, shutdown.clone()));
+    // The drain can only be exhausted if the task is already blocked when shutdown starts.
+    blocking_started_rx
+        .await
+        .expect("the blocking task reports that it is about to block");
     shutdown.cancel();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(10), run)
