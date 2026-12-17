@@ -7,7 +7,7 @@ English | [简体中文](0000_example.md)
 
 - Proposal Name: (a unique identifier, for example `my_awesome_feature`)
 - Start Date: (today's date, YYYY-MM-DD)
-- RFC PR: [dubbogo/nature#158](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
 
 # Summary
 
