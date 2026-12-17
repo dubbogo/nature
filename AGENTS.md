@@ -31,7 +31,7 @@
 - `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/PHASE1_REPORT.md` 是 Phase 1 收口报告；`docs/PHASE2_REPORT.md` 与 `docs/PHASE3_REPORT.md` 是后续阶段收口报告；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
-- `tests/`：跨组件验收测试。`workspace/.gitkeep`：运行期数据目录占位。
+- `tests/`：跨组件验收测试。运行期数据目录由应用启动时创建，不入库。
 
 ## 架构不变量
 

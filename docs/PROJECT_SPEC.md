@@ -251,8 +251,6 @@ nature/
 │
 ├── tests/
 │
-└── workspace/
-    └── .gitkeep
 ```
 
 目录结构按阶段逐步实现。尚未进入的阶段不要求提前创建全部实现文件。
@@ -321,7 +319,7 @@ data_dir = "~/.nature/workspace"
 
 - 默认数据目录为 `~/.nature/workspace`。
 - 支持通过配置文件或命令行参数显式指定。
-- `nature/workspace/` 仅作为本地开发占位目录，不是生产环境默认数据目录。
+- 本地开发可通过配置显式指定 `workspace/` 作为数据目录，但它不是生产环境默认目录。
 - `.gitignore` 排除本地运行数据。
 - SQLite 数据库路径为 `${data_dir}/nature.db`。
 - Memory、Artifacts、Worktree 均位于配置的数据目录下。
@@ -2470,7 +2468,7 @@ API、CLI、SDK、签名游标、观测接入或生产部署能力。
 9. 实现 `kernel/effort_router.rs` 和单元测试。
 10. 定义 `set_effort` 的降级行为，并用 Mock Engine 测试。
 11. 实现 `tools/archcheck`：Rust 架构门禁二进制 + 录制语料，替代早期脚本实现。
-12. 创建 `workspace/.gitkeep`，并正确配置 `.gitignore`。
+12. 正确配置 `.gitignore`，确保运行期数据目录不入库。
 13. 测试不得访问用户默认数据目录。
 14. 严格遵守 Phase 0 依赖范围；`uuid` 仅在本阶段实际需要时引入，禁止引入 `tokio-util` 和 `sha2`。
 15. 确认 `rust-toolchain.toml` 位于项目根目录，固定 Rust Stable 版本并包含 `clippy`、`rustfmt` 组件。

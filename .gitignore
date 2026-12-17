@@ -41,9 +41,8 @@ lcov.info
 *.sqlite-wal
 *.sqlite-shm
 
-# 运行期工作目录：只提交占位文件
+# 运行期工作目录，不入库
 /workspace/*
-!/workspace/.gitkeep
 
 # 本地 Engine 配置与会话状态，使用受控的 HOME 指向仓库外目录
 /.codex/
