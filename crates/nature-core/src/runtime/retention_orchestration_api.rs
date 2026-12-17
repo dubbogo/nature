@@ -3,10 +3,12 @@
 
 //! Trusted-host API boundary for retention orchestration (spec Phase 14).
 
+use std::sync::Arc;
+
 use crate::contracts::models::RetentionExecutionAttemptId;
 use crate::contracts::ports::{
-    RetentionExecutionResultInput, RetentionOrchestrationStatus,
-    RetentionOrchestrationSubmissionDecision,
+    RetentionExecutionResultInput, RetentionOrchestrationOutcomeRepository,
+    RetentionOrchestrationStatus, RetentionOrchestrationSubmissionDecision,
 };
 use crate::runtime::retention_orchestration_host::{
     RetentionOrchestrationHostError, RetentionOrchestrationHostService,
@@ -40,6 +42,11 @@ impl RetentionOrchestrationApi {
     /// Creates the API boundary over the already assembled host service.
     pub fn new(service: RetentionOrchestrationHostService) -> Self {
         Self { service }
+    }
+
+    /// Returns the assembled outcome repository used by authorization-checked projections.
+    pub fn repository(&self) -> Arc<dyn RetentionOrchestrationOutcomeRepository> {
+        self.service.outcome_repository()
     }
 
     /// Returns a read-only status projection after authorization.

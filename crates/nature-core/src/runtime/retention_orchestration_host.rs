@@ -71,6 +71,14 @@ impl RetentionOrchestrationHostService {
             .await
             .map_err(RetentionOrchestrationHostError::Repository)
     }
+
+    /// Returns the assembled outcome repository used by trusted-host projections.
+    ///
+    /// The accessor is intentionally narrow: callers construct authorization-checked
+    /// read-only projections and must not receive a write surface.
+    pub fn outcome_repository(&self) -> Arc<dyn RetentionOrchestrationOutcomeRepository> {
+        Arc::clone(&self.outcome_repository)
+    }
 }
 
 /// Errors returned by the Phase 12 orchestration service.
