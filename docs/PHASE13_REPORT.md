@@ -11,9 +11,11 @@ Phase 13 已完成 Phase 12 宿主编排契约的 SQLite 持久化 Adapter、原
 - SQLite repository：issue [#160](https://github.com/dubbogo/nature/issues/160)、PR [#164](https://github.com/dubbogo/nature/pull/164)、合并 commit `177d1e1e4e81a8946663df90d4af5bc3e037524a`。
 - 原子与恢复矩阵：issue [#161](https://github.com/dubbogo/nature/issues/161)、PR [#165](https://github.com/dubbogo/nature/pull/165)、合并 commit `58da9de8fe4b79d7f9ee8101352fe584c02a1645`。
 - 收口报告：issue [#162](https://github.com/dubbogo/nature/issues/162)、PR [#166](https://github.com/dubbogo/nature/pull/166)、合并 commit `d885d6aa6825f9d00c867c71ffffc0aac1d52ab1`。
+- 基线表述修正：issue [#169](https://github.com/dubbogo/nature/issues/169)、PR [#170](https://github.com/dubbogo/nature/pull/170)。
 - 本地验证环境：Windows，`rustc 1.95.0`。
-- 最终 main 基线：`d885d6aa6825f9d00c867c71ffffc0aac1d52ab1`，run
-  [49945147219](https://github.com/dubbogo/nature/actions/runs/49945147219) PASS。
+- Phase 13 实现收口验证基线：`d885d6aa6825f9d00c867c71ffffc0aac1d52ab1`，run
+  [49945147219](https://github.com/dubbogo/nature/actions/runs/49945147219) PASS。后续合入
+  不会改变本阶段的验证事实，也不把新的 mutable main SHA 称为「最终基线」。
 
 ## 交付物
 
