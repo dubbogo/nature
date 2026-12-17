@@ -1051,7 +1051,7 @@ async fn a07_concurrent_resumes_of_one_task_execute_once_and_keep_the_winners_lo
 }
 
 #[tokio::test]
-async fn a06_task_that_already_holds_a_lease_is_refused_without_touching_it() {
+async fn a06_leases_outside_the_requested_set_are_refused_without_touching_them() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     SqliteResourceLockRepository::new(pool.clone())
@@ -1078,6 +1078,78 @@ async fn a06_task_that_already_holds_a_lease_is_refused_without_touching_it() {
     );
     assert_eq!(ticket_row(&pool, "ticket").await, None);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
+}
+
+async fn lease_expiry(pool: &SqlitePool, key: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT expires_at FROM resource_locks WHERE owner_task_id = 'task' AND key = ?",
+    )
+    .bind(key)
+    .fetch_one(pool)
+    .await
+    .expect("lease expiry")
+}
+
+#[tokio::test]
+async fn a06_scheduler_acquired_leases_are_confirmed_and_refreshed() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    // Spec §10.3 steps 7-8: the Scheduler already acquired exactly the requested keys, with a
+    // short lease, before the Task became Running.
+    SqliteResourceLockRepository::new(pool.clone())
+        .acquire_all(lock_request("task", &KEYS, NOW + 5))
+        .await
+        .expect("scheduler acquired the requested keys");
+    assert_eq!(lease_expiry(&pool, "worktree").await, (NOW + 5) as i64);
+    let outcome = stack(&pool, Some(snapshot()), false)
+        .resume(resume_request(
+            execution_request("ticket", NOW),
+            CancellationToken::new(),
+        ))
+        .await
+        .expect("ownership is confirmed");
+    assert_eq!(outcome, ResumeOutcome::Executing);
+    assert_eq!(
+        task_locks(&pool, "task").await,
+        1,
+        "still exactly the requested leases"
+    );
+    assert!(
+        lease_expiry(&pool, "worktree").await > (NOW + 5) as i64,
+        "the idempotent same-owner acquisition refreshes the TTL"
+    );
+    assert_eq!(
+        ticket_row(&pool, "ticket").await,
+        Some((40_000, 1, Some(NOW as i64), "write_file".to_string(), 0))
+    );
+}
+
+#[tokio::test]
+async fn a06_expired_leases_are_not_held_and_do_not_block_the_resume() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    SqliteResourceLockRepository::new(pool.clone())
+        .acquire_all(lock_request("task", &KEYS, 1))
+        .await
+        .expect("seed an expired lease");
+    let outcome = stack(&pool, Some(snapshot()), false)
+        .resume(resume_request(
+            execution_request("ticket", NOW),
+            CancellationToken::new(),
+        ))
+        .await
+        .expect("an expired lease is not ownership");
+    assert_eq!(outcome, ResumeOutcome::Executing);
+    assert_eq!(
+        task_locks(&pool, "task").await,
+        1,
+        "exactly the requested leases remain"
+    );
+    assert!(lease_expiry(&pool, "worktree").await > NOW as i64);
+    assert_eq!(
+        ticket_row(&pool, "ticket").await,
+        Some((40_000, 1, Some(NOW as i64), "write_file".to_string(), 0))
+    );
 }
 
 #[tokio::test]

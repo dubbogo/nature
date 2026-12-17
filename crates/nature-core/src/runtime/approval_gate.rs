@@ -56,10 +56,10 @@ pub enum ResumeOutcome {
         /// Wait budget that elapsed, in milliseconds.
         millis: u64,
     },
-    /// The Task already owns resource leases (another execution of the same Task is live or
-    /// leaked them); nothing was acquired, released or consumed.
+    /// The Task holds unexpired leases that are not part of this resume's request; nothing
+    /// was acquired, released or consumed.
     TaskHoldsResources {
-        /// First held resource key, in stable order.
+        /// First held key outside the requested set, in stable order.
         key: String,
     },
     /// The caller cancelled before the ticket was consumed.
@@ -401,6 +401,13 @@ where
     /// moves the Task to `NeedsHumanCheck` and releases the locks it just took; every other
     /// failure leaves the Task untouched and no ticket exists. Nothing in this method calls an
     /// external tool; the caller may only do so after [`ResumeOutcome::Executing`].
+    ///
+    /// Lock ownership (spec §10.3 steps 7-8, 12): a spec-conformant Scheduler re-acquires the
+    /// Task's locks before the Task becomes `Running`. When the Task already holds exactly
+    /// the requested keys, that is confirmed ownership and the idempotent same-owner
+    /// acquisition only refreshes the TTL; acquisition inside this method is the Scheduler's
+    /// step 7/8 entry point when it has not acquired them yet. Leases outside the requested
+    /// set, or none requested but some held, are refused without touching anything.
     pub async fn resume(&self, request: ResumeRequest) -> Result<ResumeOutcome, ApprovalError> {
         if request.cancellation.is_cancelled() {
             return Ok(ResumeOutcome::Cancelled);
@@ -441,9 +448,18 @@ where
                 approval_id: request.approval_id.to_string(),
             });
         }
-        // Leases are owned per Task: resuming under leases this Task already holds would make
-        // a later failure release another execution's locks. Refuse without touching them.
-        if let Some(key) = self.locks.held_keys(&task_id).await?.first() {
+        // Confirm ownership: every unexpired lease the Task holds must be part of this request.
+        let held = self
+            .locks
+            .held_keys(&task_id, request.execution.timestamp_millis)
+            .await?;
+        let mut requested = request.resource_keys.clone();
+        requested.sort();
+        requested.dedup();
+        if let Some(key) = held
+            .iter()
+            .find(|key| requested.binary_search(key).is_err())
+        {
             return Ok(ResumeOutcome::TaskHoldsResources { key: key.clone() });
         }
         let acquired = self

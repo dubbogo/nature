@@ -148,20 +148,24 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceLockManager<R> {
         self.repository.release_all(task_id).await
     }
 
-    /// Returns the resource keys the Task currently holds, in stable key order.
+    /// Returns the resource keys the Task currently holds and that have not expired at
+    /// `now_millis`, in stable key order.
     ///
-    /// Read-only: nothing is acquired or released. Callers use it to refuse a resume that
-    /// would run under leases another execution of the same Task already owns.
+    /// Read-only: nothing is acquired or released. The Port leaves expiry to the caller, so
+    /// this is where `expires_at_millis` is compared; an expired lease is not "held".
     pub async fn held_keys(
         &self,
         task_id: &TaskId,
+        now_millis: u64,
     ) -> Result<Vec<String>, crate::contracts::errors::StorageError> {
         let mut keys: Vec<String> = self
             .repository
             .active_leases()
             .await?
             .into_iter()
-            .filter(|lease| lease.owner_task_id == task_id.as_str())
+            .filter(|lease| {
+                lease.owner_task_id == task_id.as_str() && lease.expires_at_millis > now_millis
+            })
             .map(|lease| lease.key)
             .collect();
         keys.sort();
