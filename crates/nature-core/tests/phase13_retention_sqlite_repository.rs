@@ -202,8 +202,8 @@ async fn status_query_does_not_write_to_the_database() {
          WHERE attempts.attempt_id = 'attempt'",
     )
     .fetch_one(repository.pool())
-        .await
-        .expect("data version before");
+    .await
+    .expect("data version before");
 
     for _ in 0..3 {
         repository
@@ -220,8 +220,8 @@ async fn status_query_does_not_write_to_the_database() {
          WHERE attempts.attempt_id = 'attempt'",
     )
     .fetch_one(repository.pool())
-        .await
-        .expect("row after reads");
+    .await
+    .expect("row after reads");
     let outcome_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM retention_orchestration_outcomes WHERE attempt_id = 'attempt'",
     )
