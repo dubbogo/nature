@@ -57,6 +57,8 @@ pub struct ServiceLifecycle {
     tasks: Vec<ServiceTask>,
     hooks: Vec<Arc<dyn ServiceShutdownHook>>,
     shutdown_timeout: Duration,
+    /// Fires when HTTP intake stops; long-lived responses such as SSE must end when it fires.
+    ingress: CancellationToken,
 }
 
 impl Clone for ServiceLifecycle {
@@ -67,6 +69,7 @@ impl Clone for ServiceLifecycle {
             tasks: Vec::new(),
             hooks: self.hooks.clone(),
             shutdown_timeout: self.shutdown_timeout,
+            ingress: self.ingress.clone(),
         }
     }
 }
@@ -91,7 +94,22 @@ impl ServiceLifecycle {
             tasks: Vec::new(),
             hooks: Vec::new(),
             shutdown_timeout: Duration::from_secs(10),
+            ingress: CancellationToken::new(),
         }
+    }
+
+    /// Supplies the token that ends HTTP intake and any long-lived response on shutdown.
+    ///
+    /// Routes that stream without a natural end must hold this token, otherwise graceful shutdown
+    /// waits on them indefinitely.
+    pub fn with_ingress_shutdown(mut self, ingress: CancellationToken) -> Self {
+        self.ingress = ingress;
+        self
+    }
+
+    /// Returns the assembled HTTP router, for composition-level reachability tests.
+    pub fn router(&self) -> axum::Router {
+        self.router.clone()
     }
 
     /// Sets the bounded shutdown timeout.
@@ -158,8 +176,7 @@ impl ServiceLifecycle {
             .map(|task| tokio::spawn(task(background.clone())))
             .collect();
 
-        let ingress = CancellationToken::new();
-        let ingress_for_server = ingress.clone();
+        let ingress_for_server = self.ingress.clone();
         let router = self.router.clone();
         let server = tokio::spawn(async move {
             let result = axum::serve(listener, router)
@@ -173,7 +190,7 @@ impl ServiceLifecycle {
         });
 
         shutdown.cancelled().await;
-        ingress.cancel();
+        self.ingress.cancel();
         background.cancel();
         for handle in handles {
             let _ = handle.await;

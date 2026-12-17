@@ -210,8 +210,10 @@ async fn submit(
         axum::extract::rejection::JsonRejection,
     >,
 ) -> Result<(axum::http::StatusCode, axum::Json<serde_json::Value>), RetentionHttpError> {
-    let axum::Json(request) = extraction.map_err(RetentionHttpError::from)?;
     let authorization = require_authorized(state.0)?;
+    // The body is parsed only after authorization: an unauthorized caller learns nothing about
+    // whether its input was well formed.
+    let axum::Json(request) = extraction.map_err(RetentionHttpError::from)?;
     let outcome = parse_outcome(&request)?;
     let input = RetentionExecutionResultInput {
         attempt_id: RetentionExecutionAttemptId::new(request.attempt_id),

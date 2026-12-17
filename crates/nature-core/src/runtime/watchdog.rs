@@ -16,11 +16,20 @@ use crate::contracts::models::TaskStatus;
 use crate::contracts::ports::{TaskRepository, TaskTransition};
 use crate::domain::task_fsm::is_allowed;
 
+/// Observer of Watchdog timeouts.
+///
+/// It receives only the Task identity, so a transport subscriber never sees persistence payloads.
+pub trait TaskTimeoutSink: Send + Sync {
+    /// Reports one Task that the Watchdog has just moved to `Failed`.
+    fn timed_out(&self, task_id: &str);
+}
+
 /// Periodically times out eligible Tasks through the Task state machine.
 pub struct TaskWatchdog {
     repository: Arc<dyn TaskRepository>,
     interval: Duration,
     timeout: Duration,
+    timeout_sink: Option<Arc<dyn TaskTimeoutSink>>,
 }
 
 impl std::fmt::Debug for TaskWatchdog {
@@ -40,7 +49,17 @@ impl TaskWatchdog {
             repository,
             interval,
             timeout,
+            timeout_sink: None,
         }
+    }
+
+    /// Observes every Task the Watchdog times out, by task id, after the transition commits.
+    ///
+    /// The sink receives only the identity, so a transport subscriber never sees persistence
+    /// payloads.
+    pub fn with_timeout_sink(mut self, sink: Arc<dyn TaskTimeoutSink>) -> Self {
+        self.timeout_sink = Some(sink);
+        self
     }
 
     /// Runs until cancellation, recording each scan failure without stopping the process.
@@ -89,6 +108,9 @@ impl TaskWatchdog {
                     timestamp_millis: now_millis,
                 })
                 .await?;
+            if let Some(sink) = &self.timeout_sink {
+                sink.timed_out(task.task_id.as_str());
+            }
             timed_out.push(task);
         }
         Ok(timed_out)

@@ -15,17 +15,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::adapters::engines::acp::preset;
 use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
+use crate::adapters::http::{ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
+use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::ports::StartupReconciliation;
@@ -34,6 +37,9 @@ use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
+use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
+use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
 use crate::runtime::service_lifecycle::ServiceLifecycle;
 use crate::runtime::service_lifecycle::StorageReadiness;
 use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
@@ -58,8 +64,9 @@ pub struct Composition {
     outbox: Option<SqliteOutbox>,
     reconciliation: Option<SqliteStartupReconciliation>,
     task_manager: Option<TaskManager>,
-    monitoring: Option<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>,
+    monitoring: Option<Arc<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>>,
     watchdog: Option<Arc<TaskWatchdog>>,
+    watchdog_feed: Option<TaskWatchdogFeed>,
     health: Option<Arc<StorageReadiness>>,
     service: Option<ServiceLifecycle>,
     operation_review_host: Option<Arc<OperationReviewHostService>>,
@@ -119,13 +126,18 @@ impl Composition {
     /// Runtime status monitoring API, when persistence was wired.
     pub fn monitoring(
         &self,
-    ) -> Option<&RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>> {
+    ) -> Option<&Arc<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>> {
         self.monitoring.as_ref()
     }
 
     /// Task Watchdog, when persistence was wired.
     pub fn watchdog(&self) -> Option<&Arc<TaskWatchdog>> {
         self.watchdog.as_ref()
+    }
+
+    /// Fan-out that carries Watchdog timeouts to the Task Watchdog SSE route.
+    pub fn watchdog_feed(&self) -> Option<&TaskWatchdogFeed> {
+        self.watchdog_feed.as_ref()
     }
 
     /// Phase 7 storage readiness, when persistence was wired.
@@ -169,6 +181,7 @@ pub fn build(config: &Config) -> Composition {
         task_manager: None,
         monitoring: None,
         watchdog: None,
+        watchdog_feed: None,
         health: None,
         service: None,
         operation_review_host: None,
@@ -200,11 +213,15 @@ pub async fn build_persistent(
     reconciliation.reconcile_on_startup().await?;
     let task_ledger = SqliteTaskLedger::new(pool.clone());
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
-    let watchdog = Arc::new(TaskWatchdog::new(
-        Arc::new(task_ledger.clone()),
-        Duration::from_secs(5),
-        Duration::from_secs(300),
-    ));
+    let watchdog_feed = TaskWatchdogFeed::new(64);
+    let watchdog = Arc::new(
+        TaskWatchdog::new(
+            Arc::new(task_ledger.clone()),
+            Duration::from_secs(5),
+            Duration::from_secs(300),
+        )
+        .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
+    );
     let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
@@ -234,13 +251,30 @@ pub async fn build_persistent(
             .map(str::to_string)
             .collect(),
     );
-    composition.monitoring = Some(monitor);
     composition.watchdog = Some(watchdog.clone());
+    composition.watchdog_feed = Some(watchdog_feed.clone());
     composition.health = Some(health.clone());
-    let router =
-        crate::adapters::http::service_router(Arc::new(task_manager.clone()), health.clone());
+    // The main service ships no authenticator, so every trusted-host route fails closed. Wiring
+    // them anyway keeps the routes reachable and proves the rejection path is the one in force.
+    let retention_repository = Arc::new(SqliteRetentionOrchestrationRepository::new(pool.clone()));
+    let trusted_host_routes = crate::runtime::retention_orchestration_http::router(
+        TrustedHostAuthorizationExtractor::Unauthorized,
+        RetentionOrchestrationApi::new(RetentionOrchestrationHostService::new(
+            retention_repository.clone(),
+            retention_repository,
+        )),
+    );
+    let ingress = CancellationToken::new();
+    let monitor = Arc::new(monitor);
+    let router = ServiceRouter::new(Arc::new(task_manager.clone()), health.clone())
+        .with_runtime_status(monitor.clone())
+        .with_watchdog_feed(watchdog_feed, ingress.clone())
+        .with_trusted_host_routes(trusted_host_routes)
+        .build();
+    composition.monitoring = Some(monitor);
     let publisher_for_service = publisher.clone();
     let service = ServiceLifecycle::new(router, health)
+        .with_ingress_shutdown(ingress)
         .with_task(move |background| Box::pin(async move { watchdog.run(background).await }))
         .with_task(move |background| {
             Box::pin(async move { publisher_for_service.run(background).await })
@@ -353,6 +387,16 @@ fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
 fn llm_engine_id(provider: ProviderKind) -> &'static str {
     crate::kernel::routing::llm_engine_id(provider.as_str())
 }
+
+/// Forwards Watchdog timeouts to the SSE feed; nothing but the Task identity crosses.
+struct FeedSink(TaskWatchdogFeed);
+
+impl crate::runtime::watchdog::TaskTimeoutSink for FeedSink {
+    fn timed_out(&self, task_id: &str) {
+        self.0.publish(TaskWatchdogEvent::timeout(task_id));
+    }
+}
+
 #[derive(Debug)]
 struct EmptyRuntimeQueueState;
 
