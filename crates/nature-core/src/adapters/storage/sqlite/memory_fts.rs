@@ -322,7 +322,8 @@ fn markdown_sha256(record: &MemoryRecord) -> String {
     hasher.update(record.title.as_bytes());
     hasher.update([0_u8]);
     hasher.update(record.body.as_bytes());
-    format!("{:x}", hasher.finalize())
+    let digest = hasher.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn kind_string(kind: MemoryKind) -> &'static str {

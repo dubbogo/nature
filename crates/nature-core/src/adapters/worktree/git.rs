@@ -126,7 +126,10 @@ impl WorktreeStatePort for GitWorktreeAdapter {
         }
         Ok(WorktreeSnapshot {
             head,
-            state_hash: format!("{:x}", hasher.finalize()),
+            state_hash: {
+                let digest = hasher.finalize();
+                digest.iter().map(|byte| format!("{byte:02x}")).collect()
+            },
         })
     }
 }
