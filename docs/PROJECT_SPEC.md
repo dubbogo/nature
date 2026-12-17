@@ -1772,6 +1772,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Trusted Host API Boundary | 现有 runtime / storage 契约 | Phase 14（不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host HTTP Transport | 现有 Axum | Phase 15（仅暴露 Phase 14 status / outcome API；不新增 Runtime 执行权或外部副作用） |
 | Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
+| Trusted Host Audit HTTP Transport | 现有 Axum | Phase 17（仅暴露 Phase 16 审计投影；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2134,6 +2135,25 @@ Phase 16 不新增依赖、存储 schema、迁移、认证协议、权限模型�
 公共未认证 API、CLI、SDK 或生产部署能力。投影不得提供任何写入口，也不得修改
 reservation、outcome、review facts 或 Task 状态。
 
+### Phase 17：Trusted Host Audit HTTP Transport
+
+目标：把 Phase 16 的只读、脱敏、分页审计投影暴露为最小可信宿主 HTTP 传输边界。
+宿主先完成认证与授权，再构造既有 `TrustedHostAuthorization`；HTTP 层只提供 audit
+page 查询，不新增执行权、调度、重试、目标选择、删除或外部副作用。
+
+交付：
+
+- audit page 的 HTTP route / query / response contract。
+- 复用 Phase 15 授权前置的 extractor 边界。
+- 只读 audit page 一个端点。
+- 未授权、非法 page size、非法或未知 cursor 的显式错误行为测试。
+- 授权分页、脱敏、只读性与 schema 版本行为测试。
+- Phase 17 收口报告。
+
+Phase 17 不新增依赖、存储 schema、迁移、认证协议、权限模型、Runtime 执行器、调度器、
+目标选择、不可逆删除、失败证据正文、外部副作用、`Unknown` 自动重试、公共未认证
+API、CLI、SDK、签名游标、观测接入或生产部署能力。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2407,6 +2427,17 @@ reservation、outcome、review facts 或 Task 状态。
 - 重启后投影结果必须与 Phase 13 持久化事实一致。
 - `Unknown` outcome 在投影中只呈现为持久化状态，不得生成重试、重新授权或状态改写入口。
 - 真实认证协议、授权系统、TLS、部署入口、目标选择与不可逆删除为 `NOT_RUN`。
+
+### 17.17 Phase 17
+
+- 未认证或未授权请求必须统一拒绝，且不泄露 attempt 是否存在。
+- 授权失败不得调用 Phase 16 audit projection 或 Repository。
+- 授权后的 audit page 请求必须只读，不修改 reservation、outcome、review facts 或 Task 状态。
+- 非法 page size、非法 cursor 格式与未知 cursor 必须映射为显式 HTTP 错误，不得回退到第一页。
+- 分页响应必须保留稳定排序、不透明 `next_page` 与脱敏字段语义。
+- 响应和日志不得包含凭据、原始目标路径、原始 plan、宿主授权详情、完整失败证据、
+  Prompt、模型输出或 Session 记录。
+- 真实认证协议、授权系统、TLS、部署入口、生产审计消费与不可逆删除为 `NOT_RUN`。
 
 ## 18. Phase 0 执行任务
 
