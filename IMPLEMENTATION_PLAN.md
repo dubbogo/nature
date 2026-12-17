@@ -213,7 +213,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 13 — Durable Host Repository Persistence
 
-当前状态：规格与 RFC 已定义，实现待开工。
+当前状态：Phase 13 实现与测试已交付，收口见
+[docs/PHASE13_REPORT.md](docs/PHASE13_REPORT.md)。
 
 - 目标是为 Phase 12 的 `RetentionOrchestrationRepository` 与
   `RetentionOrchestrationOutcomeRepository` 提供现有 SQLite 技术栈下的持久化 Adapter。
