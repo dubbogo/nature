@@ -209,8 +209,6 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 认证授权、目标选择、不可逆删除、失败证据正文、持久化 Adapter 和部署路径均为 `NOT_RUN`
   边界，不属于本阶段交付。
 
-## 固定门禁（每个阶段都必须绿）
-
 ## Phase 13 — Durable Host Repository Persistence
 
 当前状态：Phase 13 实现与测试已交付，收口见
@@ -221,6 +219,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 写路径必须使用 `BEGIN IMMEDIATE`，保持 reservation、binding 与 first-outcome 语义。
 - 不新增依赖、执行器、调度器、外部副作用、HTTP API、CLI、SDK 或 `Unknown` 自动重试。
 - 实现前先按 storage schema、原子行为矩阵、重启恢复三个可并行调研方向拆分任务。
+
+## 固定门禁（每个阶段都必须绿）
 
 `tools/archcheck` 是阶段推进的硬门禁，任何阶段都不得以「先合入、稍后补」的方式绕过。
 

@@ -10,9 +10,10 @@ Phase 13 已完成 Phase 12 宿主编排契约的 SQLite 持久化 Adapter、原
 - Storage schema：issue [#159](https://github.com/dubbogo/nature/issues/159)、PR [#163](https://github.com/dubbogo/nature/pull/163)、合并 commit `ad700c2b11b85f654165ce270a04cbf088bb77ff`。
 - SQLite repository：issue [#160](https://github.com/dubbogo/nature/issues/160)、PR [#164](https://github.com/dubbogo/nature/pull/164)、合并 commit `177d1e1e4e81a8946663df90d4af5bc3e037524a`。
 - 原子与恢复矩阵：issue [#161](https://github.com/dubbogo/nature/issues/161)、PR [#165](https://github.com/dubbogo/nature/pull/165)、合并 commit `58da9de8fe4b79d7f9ee8101352fe584c02a1645`。
+- 收口报告：issue [#162](https://github.com/dubbogo/nature/issues/162)、PR [#166](https://github.com/dubbogo/nature/pull/166)、合并 commit `d885d6aa6825f9d00c867c71ffffc0aac1d52ab1`。
 - 本地验证环境：Windows，`rustc 1.95.0`。
-- 最终 main 基线：`58da9de8fe4b79d7f9ee8101352fe584c02a1645`，run
-  [49944013664](https://github.com/dubbogo/nature/actions/runs/49944013664) PASS。
+- 最终 main 基线：`d885d6aa6825f9d00c867c71ffffc0aac1d52ab1`，run
+  [49945147219](https://github.com/dubbogo/nature/actions/runs/49945147219) PASS。
 
 ## 交付物
 
@@ -63,6 +64,11 @@ PR #165 的第一次 test 失败是测试断言使用 `PRAGMA data_version` 且�
 | main run `49942114399` | merge `177d1e1e4e81a8946663df90d4af5bc3e037524a` | fmt / clippy / test / architecture | PASS |
 | PR #165 run `49943512653` | head `9144132ed0c12e59e04a450b85076cb90b139239` | PR snapshot / fmt / clippy / test / architecture | PASS |
 | main run `49944013664` | merge `58da9de8fe4b79d7f9ee8101352fe584c02a1645` | fmt / clippy / test / architecture | PASS |
+| main run `49945147219` | merge `d885d6aa6825f9d00c867c71ffffc0aac1d52ab1` | fmt / clippy / test / architecture | PASS |
+
+`.sqlx/` 当前只包含占位文件与说明：本阶段使用运行时 `sqlx::query` 与
+`sqlx::migrate!`，没有编译期 `query!` 宏，因此没有需要 `cargo sqlx prepare` 生成的查询
+元数据。CI 的 `SQLX_OFFLINE=true` 测试与离线门禁均已通过。
 
 ## NOT_RUN 边界
 
