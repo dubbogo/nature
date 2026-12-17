@@ -134,8 +134,11 @@ impl Composition {
     }
 
     /// Phase 7 service lifecycle, when persistence was wired.
-    pub fn service(&self) -> Option<ServiceLifecycle> {
-        self.service.clone()
+    ///
+    /// Hands the lifecycle out by value: its background tasks (Watchdog, Outbox publisher) are
+    /// `FnOnce`, so a clone would silently run the service without them. It can be taken once.
+    pub fn service(&mut self) -> Option<ServiceLifecycle> {
+        self.service.take()
     }
 
     /// Phase 9 trusted-host Operation Review service, when persistence was wired.
@@ -181,7 +184,7 @@ pub async fn build_persistent(
 ) -> Result<
     (
         Composition,
-        crate::runtime::outbox_publisher::OutboxPublisher,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
     ),
     crate::contracts::errors::StorageError,
 > {
@@ -209,7 +212,11 @@ pub async fn build_persistent(
         Arc::new(OperationReviewHostService::new(operation_review_repository));
     let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
-    let publisher = OutboxPublisher::new(std::sync::Arc::new(outbox.clone()));
+    let publisher = std::sync::Arc::new(
+        OutboxPublisher::new(std::sync::Arc::new(outbox.clone()))
+            .with_timing(OUTBOX_PUBLISHER_TIMING)
+            .expect("outbox publisher timing is a valid constant"),
+    );
     let monitor = RuntimeStatusMonitor::new(
         task_ledger.clone(),
         resource_locks,
@@ -232,8 +239,12 @@ pub async fn build_persistent(
     composition.health = Some(health.clone());
     let router =
         crate::adapters::http::service_router(Arc::new(task_manager.clone()), health.clone());
+    let publisher_for_service = publisher.clone();
     let service = ServiceLifecycle::new(router, health)
-        .with_task(move |background| Box::pin(async move { watchdog.run(background).await }));
+        .with_task(move |background| Box::pin(async move { watchdog.run(background).await }))
+        .with_task(move |background| {
+            Box::pin(async move { publisher_for_service.run(background).await })
+        });
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
@@ -243,6 +254,16 @@ pub async fn build_persistent(
     composition.reconciliation = Some(reconciliation);
     Ok((composition, publisher))
 }
+
+/// Poll and retry cadence of the Outbox publisher (spec §16 Phase 18: bounded polling and
+/// bounded failure backoff; both stay far below the service shutdown budget so cancellation is
+/// observed promptly).
+const OUTBOX_PUBLISHER_TIMING: crate::runtime::outbox_publisher::PublisherTiming =
+    crate::runtime::outbox_publisher::PublisherTiming {
+        poll_interval: Duration::from_millis(500),
+        retry_backoff: Duration::from_millis(500),
+        max_backoff: Duration::from_secs(30),
+    };
 
 /// Engines this phase can offer.
 ///
