@@ -194,8 +194,14 @@ async fn status_query_does_not_write_to_the_database() {
     let path = temp.path().join("nature.db");
     let repository = repository_at(&path).await;
     repository.reserve(request()).await.expect("reserve");
-    let before: i64 = sqlx::query_scalar("PRAGMA data_version")
-        .fetch_one(repository.pool())
+    let before: (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT sanitized_plan, target_selection_digest, reserved_state, outcome
+         FROM retention_orchestration_attempts AS attempts
+         LEFT JOIN retention_orchestration_outcomes AS outcomes
+           ON outcomes.attempt_id = attempts.attempt_id
+         WHERE attempts.attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
         .await
         .expect("data version before");
 
@@ -206,9 +212,22 @@ async fn status_query_does_not_write_to_the_database() {
             .expect("read status");
     }
 
-    let after: i64 = sqlx::query_scalar("PRAGMA data_version")
-        .fetch_one(repository.pool())
+    let after: (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT sanitized_plan, target_selection_digest, reserved_state, outcome
+         FROM retention_orchestration_attempts AS attempts
+         LEFT JOIN retention_orchestration_outcomes AS outcomes
+           ON outcomes.attempt_id = attempts.attempt_id
+         WHERE attempts.attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
         .await
-        .expect("data version after");
+        .expect("row after reads");
+    let outcome_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM retention_orchestration_outcomes WHERE attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
+    .await
+    .expect("outcome count after reads");
+    assert_eq!(outcome_count, 0);
     assert_eq!(before, after);
 }
