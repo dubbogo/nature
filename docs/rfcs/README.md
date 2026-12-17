@@ -61,7 +61,7 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 - [0176-phase14-trusted-host-api-boundary.md](0176-phase14-trusted-host-api-boundary.md)：Phase 14 可信宿主 API 边界。
 - [0185-phase15-trusted-host-http-transport.md](0185-phase15-trusted-host-http-transport.md)：Phase 15 可信宿主 HTTP 传输边界。
 - [0186-phase16-trusted-host-audit-projection.md](0186-phase16-trusted-host-audit-projection.md)：Phase 16 可信宿主审计投影边界。
-- [0187-phase17-trusted-host-audit-http-transport.md](0187-phase17-trusted-host-audit-http-transport.md)：Phase 17 可信宿主审计 HTTP 传输边界。
+- [0205-phase17-trusted-host-audit-http-transport.md](0205-phase17-trusted-host-audit-http-transport.md)：Phase 17 可信宿主审计 HTTP 传输边界。
 
 ## 公开内容与引用
 
@@ -91,3 +91,4 @@ git grep -n -E 'https?://[^ ]*(antfin|yuque|intranet)[^ ]*' -- docs
 - 明确写出缺点、备选方案与兼容性风险。
 - 影响公开行为的实现细节要具体。
 - 把未决问题当作设计的一部分，而不是留到评审后补。
+

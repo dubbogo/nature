@@ -1,5 +1,5 @@
 ---
-title: "RFC 0187: Phase 17 — Trusted Host Audit HTTP Transport"
+title: "RFC 0205: Phase 17 — Trusted Host Audit HTTP Transport"
 description: "Phase 17 提案：为可信宿主审计投影定义最小 HTTP 传输边界。"
 ---
 
@@ -63,3 +63,4 @@ HTTP 引入查询解析、状态码映射和传输测试。该端点也可能被
 # Future possibilities
 
 后续阶段可以在单独完成可信评审后增加签名游标审计元数据、观测接入或 SDK 生成。
+

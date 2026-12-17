@@ -1,5 +1,5 @@
 ---
-title: "RFC 0187: Phase 17 — Trusted Host Audit HTTP Transport"
+title: "RFC 0205: Phase 17 — Trusted Host Audit HTTP Transport"
 description: "RFC proposal: define a minimal HTTP transport for the trusted-host audit projection."
 ---
 
@@ -76,3 +76,4 @@ limiting, SDK generation, signed cursors, and observability integration require 
 
 Later phases may add signed cursor audit metadata, observability integration, or SDK generation
 after separate trust reviews.
+

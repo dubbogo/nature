@@ -80,7 +80,7 @@ above without an RFC, maintainers may require one before review continues.
 - [0012-dual-engine.en.md](0012-dual-engine.en.md): Dual-engine adapters.
 - [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
 - [0126-phase11-retention-execution-outcome-boundary.en.md](0126-phase11-retention-execution-outcome-boundary.en.md): Phase 11 erasure execution outcome boundary.
-- [0187-phase17-trusted-host-audit-http-transport.en.md](0187-phase17-trusted-host-audit-http-transport.en.md): Phase 17 trusted-host audit HTTP transport boundary.
+- [0205-phase17-trusted-host-audit-http-transport.en.md](0205-phase17-trusted-host-audit-http-transport.en.md): Phase 17 trusted-host audit HTTP transport boundary.
 
 ## Public content and references
 
@@ -121,3 +121,4 @@ git grep -n -E 'https?://[^ ]*(antfin|yuque|intranet)[^ ]*' -- docs
 - State drawbacks, alternatives and compatibility risks explicitly.
 - Be concrete about implementation details that affect public behaviour.
 - Treat open questions as part of the design, not as something to fill in after review.
+

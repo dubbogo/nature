@@ -259,7 +259,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 目标是把 Phase 16 审计投影暴露为最小可信宿主 HTTP 边界。
 - 宿主先完成认证与授权，HTTP 层只在获得 `TrustedHostAuthorization` 后访问 Phase 16 投影。
 - 只提供 audit page 一个端点，不新增执行权、调度、重试或副作用。
-- 入口前置：合并本阶段规格与 RFC 0187 后，才能创建实现 issue。
+- 入口前置：合并本阶段规格与 RFC 0205 后，才能创建实现 issue。
 - 交付顺序：先 HTTP 契约与行为测试，再实现路由、DTO 与错误映射，最后收口报告。
 
 ## 固定门禁（每个阶段都必须绿）
@@ -280,3 +280,4 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
   `Cargo.toml` 的 `phase` 与 `tools/archcheck` 的 `PHASE_SCOPES` 一起改到位（否则架构检查会拒绝）。
 - **规格优先**：实现与规格冲突时先改规格（同 PR），不得在代码里静默偏离。
 - **不伪造验证**：未运行的检查必须明说；脚本化夹具通过不代表真实 Engine / 宿主已验证。
+
