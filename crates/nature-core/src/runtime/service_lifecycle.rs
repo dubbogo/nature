@@ -131,8 +131,9 @@ impl ServiceLifecycle {
 
     /// Adds one cancellable background task, such as the Watchdog.
     ///
-    /// The task must not block its runtime thread synchronously: a blocked thread delays
-    /// shutdown and every deadline until it yields.
+    /// The task must not block its runtime thread synchronously: the blocked thread cannot be
+    /// preempted, which delays shutdown on a current-thread runtime (the production entry) and
+    /// delays the task's own deadline on every runtime until it yields.
     pub fn with_task(
         mut self,
         task: impl FnOnce(
