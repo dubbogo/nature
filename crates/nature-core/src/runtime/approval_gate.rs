@@ -105,9 +105,6 @@ pub struct ResumeRequest {
 static RESUME_GUARDS: OnceLock<Mutex<HashMap<TaskId, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-/// Number of callers currently blocked in [`task_guard_wait`] per Task (acceptance-test probe).
-static RESUME_GUARD_WAITERS: OnceLock<Mutex<HashMap<TaskId, usize>>> = OnceLock::new();
-
 fn task_guard(task_id: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
     let registry = RESUME_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guards = registry.lock().expect("resume guard registry");
@@ -120,29 +117,16 @@ fn task_guard(task_id: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
     guard
 }
 
-/// Waits for the Task guard, counting the waiter while blocked; cancellable.
+/// Waits for the Task guard; cancellable.
 async fn task_guard_wait(
     task_id: &TaskId,
     cancellation: &CancellationToken,
 ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     let guard = task_guard(task_id);
-    let waiters = RESUME_GUARD_WAITERS.get_or_init(|| Mutex::new(HashMap::new()));
-    *waiters
-        .lock()
-        .expect("resume guard waiters")
-        .entry(task_id.clone())
-        .or_insert(0) += 1;
     let acquired = tokio::select! {
         acquired = guard.lock_owned() => Some(acquired),
         _ = cancellation.cancelled() => None,
     };
-    let mut waiters = waiters.lock().expect("resume guard waiters");
-    if let Some(count) = waiters.get_mut(task_id) {
-        *count -= 1;
-        if *count == 0 {
-            waiters.remove(task_id);
-        }
-    }
     acquired
 }
 
@@ -435,24 +419,6 @@ where
             operations,
             tokens,
         }
-    }
-
-    /// Number of callers currently blocked waiting for this Task's guard.
-    ///
-    /// Exists for acceptance tests that must observe "the second resume is waiting on the
-    /// guard" before acting; it is not part of the contract and may be removed.
-    #[doc(hidden)]
-    pub fn resume_guard_waiters(task_id: &TaskId) -> usize {
-        RESUME_GUARD_WAITERS
-            .get()
-            .and_then(|waiters| {
-                waiters
-                    .lock()
-                    .expect("resume guard waiters")
-                    .get(task_id)
-                    .copied()
-            })
-            .unwrap_or(0)
     }
 
     /// Runs the fail-closed resume sequence for a granted Task.

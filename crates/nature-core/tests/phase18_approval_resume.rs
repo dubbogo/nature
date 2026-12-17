@@ -210,7 +210,7 @@ fn tokens() -> Arc<Mutex<ScopedTokenManager>> {
 }
 
 /// The process-wide guard registry is keyed by Task id and every test uses `"task"`, so tests
-/// that run concurrent resumes (and observe guard waiters) are serialized against each other.
+/// that park a resume on the guard while another one runs are serialized against each other.
 static CONCURRENT_RESUME_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Bounded barrier wait: unserialized callers arrive together and pass at once; a serialized
@@ -321,7 +321,7 @@ async fn spawn_decide(
 ) -> Result<ApprovalOutcome, ApprovalError> {
     tokio::spawn(async move {
         gate.decide(
-            &TaskId::new("task"),
+            &TaskId::new(DECIDE_TASK),
             &ApprovalId::new("approval"),
             granted,
             3,
@@ -333,15 +333,14 @@ async fn spawn_decide(
     .expect("join decide")
 }
 
-/// Waits (bounded) until exactly one resume is blocked on the `task` guard.
-async fn wait_for_guard_waiters() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while Stack::resume_guard_waiters(&TaskId::new("task")) == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the second resume must reach the guard wait");
+/// Synchronization point for a resume spawned right before this call on the current-thread
+/// runtime (every test here uses the default `#[tokio::test]` flavor): one `yield_now` re-queues
+/// the test task at the back of the run queue, so the scheduler polls every queued task once.
+/// The spawned resume runs its first poll up to its first await point, which `resume` makes the
+/// per-Task guard wait (nothing is awaited before it), and parks there while the holder keeps
+/// the guard. This observes the wait by scheduling semantics, not by a timing guess.
+async fn let_spawned_resume_reach_the_guard() {
+    tokio::task::yield_now().await;
 }
 
 /// Worktree Port whose observation is fixed by the test, or fails like an unavailable host.
@@ -1600,7 +1599,7 @@ async fn a07_two_resume_instances_over_one_ledger_execute_once_and_keep_the_winn
             ))
             .await
     });
-    wait_for_guard_waiters().await;
+    let_spawned_resume_reach_the_guard().await;
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM operations").await,
         0,
@@ -1759,8 +1758,8 @@ async fn a06_cancelling_while_waiting_for_the_task_guard_returns_promptly() {
                 .expect("waiting resume completes")
         })
     };
-    // Observe that the second resume is blocked on the guard before cancelling it.
-    wait_for_guard_waiters().await;
+    // Park the second resume on the guard before cancelling it.
+    let_spawned_resume_reach_the_guard().await;
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
@@ -1815,15 +1814,19 @@ async fn a06_cancelled_lock_wait_leaves_leases_the_task_already_held_untouched()
     );
 }
 
+const DECIDE_TASK: &str = "decide-task";
+const DECIDE_TASK_ATTEMPT: &str = "attempt-decide-task";
+
 // Both callers must run at the same time to race the approval read and the Task transition.
+// Uses its own Task id: the per-Task guard registry is process-wide and shared by every test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a03_concurrent_decide_retries_of_one_decision_agree() {
     let (first_pool, _first_temp) = pool().await;
-    seed_task(&first_pool, "task", TaskStatus::Running).await;
+    seed_task(&first_pool, DECIDE_TASK, TaskStatus::Running).await;
     let gate = Arc::new(racing_gate(&first_pool));
     gate.request(ApprovalRequest {
-        task_id: TaskId::new("task"),
-        attempt_id: AttemptId::new("attempt"),
+        task_id: TaskId::new(DECIDE_TASK),
+        attempt_id: AttemptId::new(DECIDE_TASK_ATTEMPT),
         approval_id: ApprovalId::new("approval"),
         worktree_head: snapshot().head,
         snapshot_hash: "snapshot-hash".to_string(),
@@ -1850,15 +1853,15 @@ async fn a03_concurrent_decide_retries_of_one_decision_agree() {
         .await,
         1
     );
-    assert_eq!(task_status(&first_pool, "task").await, "queued");
+    assert_eq!(task_status(&first_pool, DECIDE_TASK).await, "queued");
 
     // A concurrent different decision is still a conflict for exactly one caller.
     let (second_pool, _second_temp) = pool().await;
-    seed_task(&second_pool, "task", TaskStatus::Running).await;
+    seed_task(&second_pool, DECIDE_TASK, TaskStatus::Running).await;
     let gate = Arc::new(racing_gate(&second_pool));
     gate.request(ApprovalRequest {
-        task_id: TaskId::new("task"),
-        attempt_id: AttemptId::new("attempt"),
+        task_id: TaskId::new(DECIDE_TASK),
+        attempt_id: AttemptId::new(DECIDE_TASK_ATTEMPT),
         approval_id: ApprovalId::new("approval"),
         worktree_head: snapshot().head,
         snapshot_hash: "snapshot-hash".to_string(),
