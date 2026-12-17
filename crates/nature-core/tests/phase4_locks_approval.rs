@@ -257,7 +257,13 @@ async fn a09_approved_tasks_return_to_the_scheduler_queue() {
         )),
     );
     let outcome = gate
-        .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 2)
+        .decide(
+            &TaskId::new("task"),
+            &ApprovalId::new("approval"),
+            true,
+            2,
+            CancellationToken::new(),
+        )
         .await
         .expect("approve");
     assert_eq!(outcome, ApprovalOutcome::Granted);

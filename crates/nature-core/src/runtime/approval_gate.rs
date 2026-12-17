@@ -95,15 +95,18 @@ pub struct ResumeRequest {
     pub cancellation: CancellationToken,
 }
 
-/// Process-wide, in-process resume guards keyed by Task.
+/// Process-wide, in-process approval guards keyed by Task.
 ///
 /// Entries hold only a `Weak` reference, so a Task whose guard nobody holds or waits for is
-/// evicted on the next lookup. The registry serializes resume calls inside one process only:
-/// resuming the same Task from several processes against one database is out of scope (the
+/// evicted on the next lookup. The registry serializes `resume` and `decide` calls inside one
+/// process only: driving the same Task from several processes against one database is out of scope (the
 /// service is single-instance). Durable guards against double execution are the Task being
 /// `Running`, the approval being `consumed` and the Operation conditional update.
 static RESUME_GUARDS: OnceLock<Mutex<HashMap<TaskId, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
+
+/// Number of callers currently blocked in [`task_guard_wait`] per Task (acceptance-test probe).
+static RESUME_GUARD_WAITERS: OnceLock<Mutex<HashMap<TaskId, usize>>> = OnceLock::new();
 
 fn task_guard(task_id: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
     let registry = RESUME_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -115,6 +118,32 @@ fn task_guard(task_id: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
     let guard = Arc::new(tokio::sync::Mutex::new(()));
     guards.insert(task_id.clone(), Arc::downgrade(&guard));
     guard
+}
+
+/// Waits for the Task guard, counting the waiter while blocked; cancellable.
+async fn task_guard_wait(
+    task_id: &TaskId,
+    cancellation: &CancellationToken,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let guard = task_guard(task_id);
+    let waiters = RESUME_GUARD_WAITERS.get_or_init(|| Mutex::new(HashMap::new()));
+    *waiters
+        .lock()
+        .expect("resume guard waiters")
+        .entry(task_id.clone())
+        .or_insert(0) += 1;
+    let acquired = tokio::select! {
+        acquired = guard.lock_owned() => Some(acquired),
+        _ = cancellation.cancelled() => None,
+    };
+    let mut waiters = waiters.lock().expect("resume guard waiters");
+    if let Some(count) = waiters.get_mut(task_id) {
+        *count -= 1;
+        if *count == 0 {
+            waiters.remove(task_id);
+        }
+    }
+    acquired
 }
 
 /// Resumes a granted Task through the only path that may consume its ticket.
@@ -257,19 +286,34 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     /// transition. Idempotent end to end: retrying the same decision after it fully committed
     /// returns the same outcome without a second event; retrying after only the approval was
     /// recorded (Task still `WaitingApproval`) applies the Task transition; a different
-    /// decision, or a Task in any other state, is a `Conflict`.
+    /// decision, or a Task in any other state, is a `Conflict`. Calls are serialized per
+    /// Task through the same process-wide guard as `resume`, so concurrent retries of one
+    /// decision both observe the committed result; waiting for the guard is cancellable.
     pub async fn decide(
         &self,
         task_id: &TaskId,
         approval_id: &ApprovalId,
         granted: bool,
         now_millis: u64,
+        cancellation: CancellationToken,
     ) -> Result<ApprovalOutcome, ApprovalError> {
         let approval = self.approvals.get(approval_id).await?;
         if approval.task_id != *task_id {
             return Err(ApprovalError::HashMismatch {
                 approval_id: approval_id.to_string(),
             });
+        }
+        // Serialize concurrent retries of the same approval: the loser must observe the
+        // winner's committed decision, not race it into a transition Conflict.
+        let Some(_serialized) = task_guard_wait(&approval.task_id, &cancellation).await else {
+            return Err(ApprovalError::Lock(LockError::Cancelled {
+                task_id: approval.task_id.to_string(),
+            }));
+        };
+        if cancellation.is_cancelled() {
+            return Err(ApprovalError::Lock(LockError::Cancelled {
+                task_id: approval.task_id.to_string(),
+            }));
         }
         let decision = self
             .approvals
@@ -393,6 +437,24 @@ where
         }
     }
 
+    /// Number of callers currently blocked waiting for this Task's guard.
+    ///
+    /// Exists for acceptance tests that must observe "the second resume is waiting on the
+    /// guard" before acting; it is not part of the contract and may be removed.
+    #[doc(hidden)]
+    pub fn resume_guard_waiters(task_id: &TaskId) -> usize {
+        RESUME_GUARD_WAITERS
+            .get()
+            .and_then(|waiters| {
+                waiters
+                    .lock()
+                    .expect("resume guard waiters")
+                    .get(task_id)
+                    .copied()
+            })
+            .unwrap_or(0)
+    }
+
     /// Runs the fail-closed resume sequence for a granted Task.
     ///
     /// Order: cancellation -> Task `Running` -> approval granted for this Task and matching
@@ -408,16 +470,19 @@ where
     /// acquisition only refreshes the TTL; acquisition inside this method is the Scheduler's
     /// step 7/8 entry point when it has not acquired them yet. Leases outside the requested
     /// set, or none requested but some held, are refused without touching anything.
+    ///
+    /// Lease lifecycle: after ownership confirmation this method owns the Task's leases for
+    /// the rest of the call (including leases the Scheduler acquired in step 7) and releases
+    /// them on every non-`Executing` outcome, because the Task will not execute; when
+    /// `begin_execution` fails the Task stays `Running` without leases and the Watchdog
+    /// closes it. Only `Executing` leaves the leases held.
     pub async fn resume(&self, request: ResumeRequest) -> Result<ResumeOutcome, ApprovalError> {
         if request.cancellation.is_cancelled() {
             return Ok(ResumeOutcome::Cancelled);
         }
         let task_id = request.execution.operation.task_id.clone();
-        let guard = task_guard(&task_id);
-        // Waiting for another resume of this Task must stay cancellable.
-        let _serialized = tokio::select! {
-            acquired = guard.lock_owned() => acquired,
-            _ = request.cancellation.cancelled() => return Ok(ResumeOutcome::Cancelled),
+        let Some(_serialized) = task_guard_wait(&task_id, &request.cancellation).await else {
+            return Ok(ResumeOutcome::Cancelled);
         };
         if request.cancellation.is_cancelled() {
             return Ok(ResumeOutcome::Cancelled);
@@ -525,7 +590,9 @@ where
                 .lock()
                 .expect("token manager lock")
                 .apply_task_status(&task_id, TaskStatus::NeedsHumanCheck);
-            self.locks.release_all(&task_id).await?;
+            // The transition is already committed; a release failure is logged, never used to
+            // hide the recorded outcome.
+            self.release_quietly(&task_id).await;
             return Ok(ResumeOutcome::NeedsHumanCheck { reason });
         }
         if request.cancellation.is_cancelled() {

@@ -209,6 +209,40 @@ fn tokens() -> Arc<Mutex<ScopedTokenManager>> {
     Arc::new(Mutex::new(ScopedTokenManager::new()))
 }
 
+/// The process-wide guard registry is keyed by Task id and every test uses `"task"`, so tests
+/// that run concurrent resumes (and observe guard waiters) are serialized against each other.
+static CONCURRENT_RESUME_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs one `decide` on a spawned task so callers can race decisions.
+async fn spawn_decide(
+    gate: Arc<ApprovalGate<SqliteApprovalRepository, SqliteTaskLedger>>,
+    granted: bool,
+) -> Result<ApprovalOutcome, ApprovalError> {
+    tokio::spawn(async move {
+        gate.decide(
+            &TaskId::new("task"),
+            &ApprovalId::new("approval"),
+            granted,
+            3,
+            CancellationToken::new(),
+        )
+        .await
+    })
+    .await
+    .expect("join decide")
+}
+
+/// Waits (bounded) until exactly one resume is blocked on the `task` guard.
+async fn wait_for_guard_waiters() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Stack::resume_guard_waiters(&TaskId::new("task")) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the second resume must reach the guard wait");
+}
+
 /// Worktree Port whose observation is fixed by the test, or fails like an unavailable host.
 #[derive(Clone)]
 struct FixedWorktree {
@@ -400,9 +434,15 @@ async fn a03_grant_then_resume_relocks_validates_worktree_and_issues_and_consume
     .await
     .expect("enter waiting");
     assert_eq!(
-        gate.decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 3)
-            .await
-            .expect("grant"),
+        gate.decide(
+            &TaskId::new("task"),
+            &ApprovalId::new("approval"),
+            true,
+            3,
+            CancellationToken::new()
+        )
+        .await
+        .expect("grant"),
         ApprovalOutcome::Granted
     );
     assert_eq!(task_status(&pool, "task").await, "queued");
@@ -745,6 +785,7 @@ async fn a06_lock_conflict_and_timeout_do_not_resume_or_issue_a_ticket() {
 
 #[tokio::test]
 async fn a06_cancellation_before_or_during_resume_has_no_side_effect() {
+    let _serialized = CONCURRENT_RESUME_TESTS.lock().await;
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     let cancelled = CancellationToken::new();
@@ -809,6 +850,7 @@ async fn a06_non_running_task_is_reported_by_status_and_never_resumed() {
 
 #[tokio::test]
 async fn a07_concurrent_callers_with_one_ticket_id_succeed_exactly_once() {
+    let _serialized = CONCURRENT_RESUME_TESTS.lock().await;
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     let operations = Arc::new(SqliteOperationLedger::new(pool.clone()));
@@ -998,6 +1040,7 @@ async fn a11_corrupt_task_status_is_not_reported_as_not_found() {
 
 #[tokio::test]
 async fn a07_concurrent_resumes_of_one_task_execute_once_and_keep_the_winners_locks() {
+    let _serialized = CONCURRENT_RESUME_TESTS.lock().await;
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     let resume = Arc::new(stack(&pool, Some(snapshot()), false));
@@ -1207,7 +1250,13 @@ async fn a03_decide_is_retryable_after_a_failed_task_transition() {
         .await
         .expect("enter waiting");
     let failed = failing
-        .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 3)
+        .decide(
+            &TaskId::new("task"),
+            &ApprovalId::new("approval"),
+            true,
+            3,
+            CancellationToken::new(),
+        )
         .await
         .expect_err("the Task transition fails");
     assert!(matches!(
@@ -1223,7 +1272,13 @@ async fn a03_decide_is_retryable_after_a_failed_task_transition() {
     );
     assert_eq!(
         retry
-            .decide(&TaskId::new("task"), &ApprovalId::new("approval"), true, 4)
+            .decide(
+                &TaskId::new("task"),
+                &ApprovalId::new("approval"),
+                true,
+                4,
+                CancellationToken::new()
+            )
             .await
             .expect("retrying the same decision succeeds"),
         ApprovalOutcome::Granted
@@ -1232,7 +1287,13 @@ async fn a03_decide_is_retryable_after_a_failed_task_transition() {
     assert!(
         matches!(
             retry
-                .decide(&TaskId::new("task"), &ApprovalId::new("approval"), false, 5)
+                .decide(
+                    &TaskId::new("task"),
+                    &ApprovalId::new("approval"),
+                    false,
+                    5,
+                    CancellationToken::new()
+                )
                 .await,
             Err(ApprovalError::Storage(StorageError::Conflict { .. }))
         ),
@@ -1268,6 +1329,7 @@ async fn a03_decide_is_idempotent_end_to_end() {
                 &ApprovalId::new("approval"),
                 granted,
                 now,
+                CancellationToken::new(),
             )
             .await
         }
@@ -1410,13 +1472,14 @@ fn parking_operations(
 
 #[tokio::test]
 async fn a07_two_resume_instances_over_one_ledger_execute_once_and_keep_the_winners_locks() {
+    let _serialized = CONCURRENT_RESUME_TESTS.lock().await;
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     // Instance A parks inside acquire_all: it has passed the held-lease check but owns nothing
     // yet. Instance B is a different ApprovalResume over the same ledger. With a per-instance
     // guard B runs all the way to Executing, and A's later failure releases B's leases; the
     // process-wide guard keeps B waiting instead.
-    let (locks, entered, release) = parking_locks(&pool);
+    let (locks, entered, release) = parking_locks(&pool, true);
     let a_stack = stack_with_locks(&pool, locks.clone());
     let a = tokio::spawn(async move {
         a_stack
@@ -1436,9 +1499,7 @@ async fn a07_two_resume_instances_over_one_ledger_execute_once_and_keep_the_winn
             ))
             .await
     });
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
+    wait_for_guard_waiters().await;
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM operations").await,
         0,
@@ -1469,6 +1530,7 @@ async fn a07_two_resume_instances_over_one_ledger_execute_once_and_keep_the_winn
 struct ParkingLocks {
     pool: SqlitePool,
     park_first: Arc<std::sync::atomic::AtomicBool>,
+    fail_release: Arc<std::sync::atomic::AtomicBool>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -1502,6 +1564,12 @@ impl ResourceLockRepository for ParkingLocks {
     }
 
     async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError> {
+        if self.fail_release.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LockError::NotOwner {
+                task_id: task_id.to_string(),
+                key: "injected release failure".to_string(),
+            });
+        }
         SqliteResourceLockRepository::new(self.pool.clone())
             .release_all(task_id)
             .await
@@ -1522,13 +1590,14 @@ type ParkingLockStack = ApprovalResume<
     SqliteOperationLedger,
 >;
 
-fn parking_locks(pool: &SqlitePool) -> (ParkingLocks, Arc<Notify>, Arc<Notify>) {
+fn parking_locks(pool: &SqlitePool, park_first: bool) -> (ParkingLocks, Arc<Notify>, Arc<Notify>) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     (
         ParkingLocks {
             pool: pool.clone(),
-            park_first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            park_first: Arc::new(std::sync::atomic::AtomicBool::new(park_first)),
+            fail_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             entered: entered.clone(),
             release: release.clone(),
         },
@@ -1555,6 +1624,7 @@ fn stack_with_locks(pool: &SqlitePool, locks: ParkingLocks) -> ParkingLockStack 
 
 #[tokio::test]
 async fn a06_cancelling_while_waiting_for_the_task_guard_returns_promptly() {
+    let _serialized = CONCURRENT_RESUME_TESTS.lock().await;
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
     let (parking, entered, release) = parking_operations(&pool, true);
@@ -1588,10 +1658,8 @@ async fn a06_cancelling_while_waiting_for_the_task_guard_returns_promptly() {
                 .expect("waiting resume completes")
         })
     };
-    // Let the second resume reach the guard wait (the first holds the guard).
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
+    // Observe that the second resume is blocked on the guard before cancelling it.
+    wait_for_guard_waiters().await;
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
@@ -1644,4 +1712,110 @@ async fn a06_cancelled_lock_wait_leaves_leases_the_task_already_held_untouched()
         1,
         "a cancelled wait must not release leases the Task already held"
     );
+}
+
+#[tokio::test]
+async fn a03_concurrent_decide_retries_of_one_decision_agree() {
+    let (first_pool, _first_temp) = pool().await;
+    seed_task(&first_pool, "task", TaskStatus::Running).await;
+    let gate = Arc::new(ApprovalGate::new(
+        SqliteApprovalRepository::new(first_pool.clone()),
+        SqliteTaskLedger::new(first_pool.clone()),
+        tokens(),
+    ));
+    gate.request(ApprovalRequest {
+        task_id: TaskId::new("task"),
+        attempt_id: AttemptId::new("attempt"),
+        approval_id: ApprovalId::new("approval"),
+        worktree_head: snapshot().head,
+        snapshot_hash: "snapshot-hash".to_string(),
+        now_millis: 2,
+        revoked_tokens: Vec::new(),
+    })
+    .await
+    .expect("enter waiting");
+    let (left, right) = tokio::join!(
+        spawn_decide(gate.clone(), true),
+        spawn_decide(gate.clone(), true)
+    );
+    assert_eq!(left.expect("first grant"), ApprovalOutcome::Granted);
+    assert_eq!(
+        right.expect("concurrent retry"),
+        ApprovalOutcome::Granted,
+        "a concurrent retry of the same decision must see the committed outcome"
+    );
+    assert_eq!(
+        count(
+            &first_pool,
+            "SELECT COUNT(*) FROM task_events WHERE kind = 'approval_resolved'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(task_status(&first_pool, "task").await, "queued");
+
+    // A concurrent different decision is still a conflict for exactly one caller.
+    let (second_pool, _second_temp) = pool().await;
+    seed_task(&second_pool, "task", TaskStatus::Running).await;
+    let gate = Arc::new(ApprovalGate::new(
+        SqliteApprovalRepository::new(second_pool.clone()),
+        SqliteTaskLedger::new(second_pool.clone()),
+        tokens(),
+    ));
+    gate.request(ApprovalRequest {
+        task_id: TaskId::new("task"),
+        attempt_id: AttemptId::new("attempt"),
+        approval_id: ApprovalId::new("approval"),
+        worktree_head: snapshot().head,
+        snapshot_hash: "snapshot-hash".to_string(),
+        now_millis: 2,
+        revoked_tokens: Vec::new(),
+    })
+    .await
+    .expect("enter waiting");
+    let (granted, denied) = tokio::join!(
+        spawn_decide(gate.clone(), true),
+        spawn_decide(gate.clone(), false)
+    );
+    match (granted, denied) {
+        (Ok(_), Err(ApprovalError::Storage(StorageError::Conflict { .. })))
+        | (Err(ApprovalError::Storage(StorageError::Conflict { .. })), Ok(_)) => {}
+        other => panic!("exactly one decision wins, the other conflicts: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a05_failed_release_after_the_drift_commit_still_reports_needs_human_check() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    let (locks, _, _) = parking_locks(&pool, false);
+    locks
+        .fail_release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The Worktree cannot be confirmed, so `resume` commits `NeedsHumanCheck`; the release
+    // that follows must not hide the committed outcome.
+    let stack: ParkingLockStack = ApprovalResume::new(
+        SqliteApprovalRepository::new(pool.clone()),
+        FlakyTasks {
+            inner: SqliteTaskLedger::new(pool.clone()),
+            fail_commit: false,
+        },
+        ResourceLockManager::new(locks, ResourceLockPolicy::default()),
+        SnapshotValidator::new(FixedWorktree { snapshot: None }),
+        SqliteOperationLedger::new(pool.clone()),
+        tokens(),
+    );
+    let outcome = stack
+        .resume(resume_request(
+            execution_request("ticket", NOW),
+            CancellationToken::new(),
+        ))
+        .await
+        .expect("the committed transition must not be hidden by a release failure");
+    assert!(
+        matches!(outcome, ResumeOutcome::NeedsHumanCheck { .. }),
+        "got {outcome:?}"
+    );
+    assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
 }
