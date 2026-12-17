@@ -44,7 +44,7 @@ struct RecordingAuditRepository {
     audit_calls: Mutex<Vec<RetentionAuditPageQuery>>,
     submissions: Mutex<Vec<RetentionExecutionResultInput>>,
     output: RetentionAuditPage,
-    error: Option<StorageError>,
+    error: Mutex<Option<StorageError>>,
 }
 
 #[async_trait::async_trait]
@@ -71,10 +71,8 @@ impl RetentionOrchestrationOutcomeRepository for RecordingAuditRepository {
         query: RetentionAuditPageQuery,
     ) -> Result<RetentionAuditPage, StorageError> {
         self.audit_calls.lock().expect("audit lock").push(query);
-        if let Some(StorageError::PreconditionFailed { reason }) = &self.error {
-            return Err(StorageError::PreconditionFailed {
-                reason: reason.clone(),
-            });
+        if let Some(error) = self.error.lock().expect("error lock").take() {
+            return Err(error);
         }
         Ok(self.output.clone())
     }
@@ -153,7 +151,7 @@ async fn a01_unauthorized_audit_page_does_not_reach_the_projection() {
             audit_calls: Mutex::new(Vec::new()),
             submissions: Mutex::new(Vec::new()),
             output: audit_page(),
-            error: None,
+            error: Mutex::new(None),
         },
     );
 
@@ -182,7 +180,7 @@ async fn a02_authorized_audit_page_is_sanitized_and_read_only() {
             audit_calls: Mutex::new(Vec::new()),
             submissions: Mutex::new(Vec::new()),
             output: audit_page(),
-            error: None,
+            error: Mutex::new(None),
         },
     );
 
@@ -226,7 +224,7 @@ async fn a03_invalid_page_size_is_explicitly_rejected() {
             audit_calls: Mutex::new(Vec::new()),
             submissions: Mutex::new(Vec::new()),
             output: audit_page(),
-            error: None,
+            error: Mutex::new(None),
         },
     );
 
@@ -253,9 +251,9 @@ async fn a04_invalid_and_unknown_cursors_are_explicitly_rejected() {
         audit_calls: Mutex::new(Vec::new()),
         submissions: Mutex::new(Vec::new()),
         output: audit_page(),
-        error: Some(StorageError::PreconditionFailed {
+        error: Mutex::new(Some(StorageError::PreconditionFailed {
             reason: "retention audit cursor token is invalid".to_owned(),
-        }),
+        })),
     };
     let (malformed_app, repository) = app(true, malformed);
     let response = send(
@@ -271,9 +269,9 @@ async fn a04_invalid_and_unknown_cursors_are_explicitly_rejected() {
         audit_calls: Mutex::new(Vec::new()),
         submissions: Mutex::new(Vec::new()),
         output: audit_page(),
-        error: Some(StorageError::PreconditionFailed {
+        error: Mutex::new(Some(StorageError::PreconditionFailed {
             reason: "retention audit cursor token does not match an ordering key".to_owned(),
-        }),
+        })),
     };
     let (app, repository) = app(true, unknown);
     let response = send(
@@ -286,5 +284,29 @@ async fn a04_invalid_and_unknown_cursors_are_explicitly_rejected() {
     .await;
     assert_eq!(response.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(response.1, json!({"error": "invalid_request"}));
+    assert_eq!(repository.audit_calls.lock().expect("audit lock").len(), 1);
+}
+
+#[tokio::test]
+async fn a05_repository_failure_is_reported_as_service_unavailable() {
+    let (app, repository) = app(
+        true,
+        RecordingAuditRepository {
+            audit_calls: Mutex::new(Vec::new()),
+            submissions: Mutex::new(Vec::new()),
+            output: audit_page(),
+            error: Mutex::new(Some(StorageError::Unavailable {
+                reason: "database is offline".to_owned(),
+            })),
+        },
+    );
+    let response = send(
+        app,
+        "/api/trusted-host/retention-orchestration/audit?page_size=1",
+    )
+    .await;
+
+    assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.1, json!({"error": "service_unavailable"}));
     assert_eq!(repository.audit_calls.lock().expect("audit lock").len(), 1);
 }

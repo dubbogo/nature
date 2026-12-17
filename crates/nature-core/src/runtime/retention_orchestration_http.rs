@@ -9,6 +9,7 @@ use super::retention_orchestration_api::{RetentionOrchestrationApi, TrustedHostA
 use super::retention_orchestration_audit::{
     RetentionAuditProjection, RetentionAuditProjectionError,
 };
+use crate::contracts::errors::StorageError;
 use crate::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
 use crate::contracts::ports::{
     RetentionAuditCursor, RetentionExecutionResultInput, RetentionOrchestrationState,
@@ -335,11 +336,23 @@ impl RetentionHttpError {
         }
     }
 
-    fn from_audit(_error: RetentionAuditProjectionError) -> Self {
+    fn from_audit(error: RetentionAuditProjectionError) -> Self {
+        let is_invalid_request = matches!(
+            error,
+            RetentionAuditProjectionError::Repository(StorageError::PreconditionFailed { .. })
+        );
         Self {
-            status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            status: if is_invalid_request {
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            },
             body: RetentionOrchestrationErrorResponseDto {
-                error: "invalid_request",
+                error: if is_invalid_request {
+                    "invalid_request"
+                } else {
+                    "service_unavailable"
+                },
             },
         }
     }
