@@ -13,6 +13,7 @@ use nature_core::contracts::ports::{
     RetentionOrchestrationReservationDecision, RetentionOrchestrationState,
     RetentionOrchestrationSubmissionDecision,
 };
+use std::sync::Arc;
 use tempfile::TempDir;
 
 async fn repository() -> (SqliteRetentionOrchestrationRepository, TempDir) {
@@ -25,6 +26,15 @@ async fn repository() -> (SqliteRetentionOrchestrationRepository, TempDir) {
         .await
         .expect("run migrations");
     (SqliteRetentionOrchestrationRepository::new(pool), temp)
+}
+
+async fn repository_at(path: &std::path::Path) -> SqliteRetentionOrchestrationRepository {
+    let pool = open(path).await.expect("open SQLite");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("run migrations");
+    SqliteRetentionOrchestrationRepository::new(pool)
 }
 
 fn request() -> RetentionOrchestrationRequest {
@@ -120,4 +130,104 @@ async fn unknown_outcome_is_persisted_as_unknown() {
             Some(RetentionExecutionOutcome::Unknown)
         ))
     );
+}
+
+#[tokio::test]
+async fn concurrent_first_reserve_has_exactly_one_winner() {
+    let temp = TempDir::new().expect("temporary directory");
+    let path = temp.path().join("nature.db");
+    let repository = repository_at(&path).await;
+    let repository = Arc::new(repository);
+    let first = repository.clone();
+    let second = repository.clone();
+
+    let (first, second) = tokio::join!(first.reserve(request()), second.reserve(request()));
+
+    let first = first.expect("first reserve");
+    let second = second.expect("second reserve");
+    assert_eq!(
+        vec![first, second]
+            .into_iter()
+            .filter(|decision| *decision == RetentionOrchestrationReservationDecision::Granted)
+            .count(),
+        1
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM retention_orchestration_attempts WHERE attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
+    .await
+    .expect("count attempts");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn reserved_state_and_unknown_outcome_survive_pool_reopen() {
+    let temp = TempDir::new().expect("temporary directory");
+    let path = temp.path().join("nature.db");
+    let repository = repository_at(&path).await;
+    repository.reserve(request()).await.expect("reserve");
+    repository
+        .submit(input(RetentionExecutionOutcome::Unknown))
+        .await
+        .expect("submit Unknown");
+    drop(repository);
+
+    let reopened = repository_at(&path).await;
+    let status = reopened
+        .status(&RetentionExecutionAttemptId::new("attempt"))
+        .await
+        .expect("read persisted status");
+
+    assert_eq!(
+        status.map(|status| (status.state, status.outcome)),
+        Some((
+            RetentionOrchestrationState::Unknown,
+            Some(RetentionExecutionOutcome::Unknown)
+        ))
+    );
+}
+
+#[tokio::test]
+async fn status_query_does_not_write_to_the_database() {
+    let temp = TempDir::new().expect("temporary directory");
+    let path = temp.path().join("nature.db");
+    let repository = repository_at(&path).await;
+    repository.reserve(request()).await.expect("reserve");
+    let before: (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT sanitized_plan, target_selection_digest, reserved_state, outcome
+         FROM retention_orchestration_attempts AS attempts
+         LEFT JOIN retention_orchestration_outcomes AS outcomes
+           ON outcomes.attempt_id = attempts.attempt_id
+         WHERE attempts.attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
+    .await
+    .expect("data version before");
+
+    for _ in 0..3 {
+        repository
+            .status(&RetentionExecutionAttemptId::new("attempt"))
+            .await
+            .expect("read status");
+    }
+
+    let after: (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT sanitized_plan, target_selection_digest, reserved_state, outcome
+         FROM retention_orchestration_attempts AS attempts
+         LEFT JOIN retention_orchestration_outcomes AS outcomes
+           ON outcomes.attempt_id = attempts.attempt_id
+         WHERE attempts.attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
+    .await
+    .expect("row after reads");
+    let outcome_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM retention_orchestration_outcomes WHERE attempt_id = 'attempt'",
+    )
+    .fetch_one(repository.pool())
+    .await
+    .expect("outcome count after reads");
+    assert_eq!(outcome_count, 0);
+    assert_eq!(before, after);
 }
