@@ -7,11 +7,16 @@ use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
+use crate::contracts::ports::RETENTION_AUDIT_SCHEMA_VERSION;
 use crate::contracts::ports::{
+    RetentionAuditCursor, RetentionAuditPage, RetentionAuditPageQuery, RetentionAuditRecord,
     RetentionExecutionResultInput, RetentionOrchestrationOutcomeRepository,
     RetentionOrchestrationRepository, RetentionOrchestrationRequest,
     RetentionOrchestrationReservationDecision, RetentionOrchestrationState,
     RetentionOrchestrationStatus, RetentionOrchestrationSubmissionDecision,
+};
+use crate::kernel::retention_audit::{
+    retention_audit_cursor_token, retention_audit_digest, validate_retention_audit_cursor_token,
 };
 
 use super::{begin_immediate, busy_as_conflict};
@@ -185,6 +190,95 @@ impl RetentionOrchestrationOutcomeRepository for SqliteRetentionOrchestrationRep
                 })
             })
             .transpose()
+    }
+
+    async fn audit_page(
+        &self,
+        query: RetentionAuditPageQuery,
+    ) -> Result<RetentionAuditPage, StorageError> {
+        query.validate()?;
+        let cursor_attempt_id = match &query.cursor {
+            None => Ok(None),
+            Some(cursor) => {
+                validate_retention_audit_cursor_token(&cursor.token)?;
+                let ordering_keys = sqlx::query_scalar::<_, String>(
+                    "SELECT attempt_id FROM retention_orchestration_attempts ORDER BY attempt_id",
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(busy_as_conflict)?;
+                ordering_keys
+                    .into_iter()
+                    .find(|attempt_id| retention_audit_cursor_token(attempt_id) == cursor.token)
+                    .map(|attempt_id| Ok(Some(attempt_id)))
+                    .unwrap_or_else(|| {
+                        Err(StorageError::PreconditionFailed {
+                            reason: "retention audit cursor token does not match an ordering key"
+                                .to_owned(),
+                        })
+                    })
+            }
+        }?;
+
+        let stored =
+            sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<i64>)>(
+                r#"
+            SELECT attempts.attempt_id, attempts.sanitized_plan,
+                   attempts.target_selection_digest,
+                   reserved_state, outcome, completed_at
+            FROM retention_orchestration_attempts AS attempts
+            LEFT JOIN retention_orchestration_outcomes AS outcomes
+              ON outcomes.attempt_id = attempts.attempt_id
+            WHERE (? IS NULL OR attempts.attempt_id > ?)
+            ORDER BY attempts.attempt_id ASC
+            LIMIT ?
+            "#,
+            )
+            .bind(cursor_attempt_id.as_deref())
+            .bind(cursor_attempt_id.as_deref())
+            .bind(i64::try_from(query.page_size + 1).map_err(|_| {
+                StorageError::PreconditionFailed {
+                    reason: "retention audit page size exceeds SQLite integer range".to_owned(),
+                }
+            })?)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(busy_as_conflict)?;
+
+        let has_next = stored.len() > query.page_size;
+        let records = stored
+            .into_iter()
+            .take(query.page_size)
+            .map(
+                |(
+                    attempt_id,
+                    sanitized_plan,
+                    target_selection_digest,
+                    state,
+                    outcome,
+                    completed_at,
+                )| {
+                    Ok(RetentionAuditRecord {
+                        attempt_id: RetentionExecutionAttemptId::new(attempt_id.clone()),
+                        sanitized_plan_digest: retention_audit_digest(&sanitized_plan),
+                        target_selection_digest: retention_audit_digest(&target_selection_digest),
+                        reservation_decision: parse_state(&state)?,
+                        outcome: outcome.map(|value| parse_outcome(&value)).transpose()?,
+                        completed_at_millis: completed_at
+                            .and_then(|value| u64::try_from(value).ok()),
+                        schema_version: RETENTION_AUDIT_SCHEMA_VERSION,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_page = has_next
+            .then(|| {
+                records.last().map(|record| RetentionAuditCursor {
+                    token: retention_audit_cursor_token(record.attempt_id.as_str()),
+                })
+            })
+            .flatten();
+        Ok(RetentionAuditPage { records, next_page })
     }
 }
 

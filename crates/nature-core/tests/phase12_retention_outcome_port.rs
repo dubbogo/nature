@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::models::{RetentionExecutionAttemptId, RetentionExecutionOutcome};
 use nature_core::contracts::ports::{
-    RetentionExecutionResultInput, RetentionOrchestrationOutcomeRepository,
-    RetentionOrchestrationRepository, RetentionOrchestrationRequest,
-    RetentionOrchestrationReservationDecision, RetentionOrchestrationState,
-    RetentionOrchestrationStatus, RetentionOrchestrationSubmissionDecision,
+    RetentionAuditPage, RetentionAuditPageQuery, RetentionExecutionResultInput,
+    RetentionOrchestrationOutcomeRepository, RetentionOrchestrationRepository,
+    RetentionOrchestrationRequest, RetentionOrchestrationReservationDecision,
+    RetentionOrchestrationState, RetentionOrchestrationStatus,
+    RetentionOrchestrationSubmissionDecision,
 };
 use nature_core::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
 
@@ -61,6 +62,16 @@ impl RetentionOrchestrationOutcomeRepository for RecordingOutcomeRepository {
             .status_output
             .clone()
             .filter(|status| &status.attempt_id == attempt_id))
+    }
+
+    async fn audit_page(
+        &self,
+        _query: RetentionAuditPageQuery,
+    ) -> Result<RetentionAuditPage, StorageError> {
+        Ok(RetentionAuditPage {
+            records: Vec::new(),
+            next_page: None,
+        })
     }
 }
 

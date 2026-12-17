@@ -13,6 +13,7 @@ pub mod context_budget;
 pub mod effort_router;
 pub mod json_digest;
 pub mod permission;
+pub mod retention_audit;
 pub mod routing;
 pub mod scoped_token;
 pub mod tool_name;
