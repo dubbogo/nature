@@ -69,6 +69,8 @@ $env:NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
   需要精确状态的客户端应通过 Task API 重新同步。
 - **运行状态快照**：只包含 Task 状态计数、队列、Engine 标识、脱敏后的资源键与最近错误；不含 Prompt、
   模型输出、凭据或路径。快照失败返回不带原因的 503。
+  其中 Task Lane 的队列状态尚未接入生产装配，`queue` 块里的容量是配置常量、计数恒为 0，属于占位；
+  Task 状态计数、资源与最近错误来自真实持久化状态。
 - 表中的“本地进程 `NOT_RUN`”指：路由可达性、SSE 真实回环监听与优雅停机由 Composition 级测试
   （`phase18_service_router_composition`，Linux 回环）证明，但本文没有以发行版二进制做过人工启动验证。
   该测试在回环 TCP 不可用的宿主上（例如被本机网络驱动拦截的 Windows 环境）会在 A-05 用例超时失败，
