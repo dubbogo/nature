@@ -195,14 +195,18 @@ impl ServiceLifecycle {
         let deadline = tokio::time::Instant::now() + self.shutdown_timeout;
         self.ingress.cancel();
         background.cancel();
-        for mut handle in handles {
+        let mut exceeded = false;
+        for (index, mut handle) in handles.into_iter().enumerate() {
             if tokio::time::timeout_at(deadline, &mut handle)
                 .await
                 .is_err()
             {
-                tracing::error!("background task exceeded the shutdown deadline; aborting it");
+                tracing::error!(
+                    task = index,
+                    "background task exceeded the shutdown deadline; aborting it"
+                );
                 handle.abort();
-                return Err(ServiceLifecycleError::ShutdownTimeout);
+                exceeded = true;
             }
         }
         let mut server = server;
@@ -212,18 +216,28 @@ impl ServiceLifecycle {
         {
             tracing::error!("HTTP server exceeded the shutdown deadline; aborting it");
             server.abort();
-            return Err(ServiceLifecycleError::ShutdownTimeout);
+            exceeded = true;
         }
 
         let hooks = self.hooks;
-        let completed = tokio::time::timeout_at(deadline, async {
-            for hook in hooks {
+        // Resource release still has to happen after a forced stop, so it gets a fresh bounded
+        // budget once the shared deadline is gone; shutdown stays bounded by twice the timeout.
+        let hooks_deadline = if exceeded {
+            tokio::time::Instant::now() + self.shutdown_timeout
+        } else {
+            deadline
+        };
+        let completed = tokio::time::timeout_at(hooks_deadline, async {
+            for hook in &hooks {
                 hook.shutdown().await;
             }
         })
         .await;
         if completed.is_err() {
             tracing::error!("shutdown hook exceeded the shutdown deadline");
+            exceeded = true;
+        }
+        if exceeded {
             return Err(ServiceLifecycleError::ShutdownTimeout);
         }
         Ok(())

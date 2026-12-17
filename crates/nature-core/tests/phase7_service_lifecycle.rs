@@ -184,6 +184,44 @@ async fn a06_background_task_ignoring_cancellation_is_aborted_at_the_deadline() 
 }
 
 #[tokio::test]
+async fn a07_forced_stop_still_aborts_everything_and_runs_hooks() {
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = Arc::new(RecordingHook {
+        steps: steps.clone(),
+        delay: None,
+    });
+    let shutdown = CancellationToken::new();
+    let service = ServiceLifecycle::new(axum::Router::new(), Arc::new(AlwaysReady))
+        .with_shutdown_timeout(Duration::from_millis(200))
+        .unwrap()
+        .with_task(|_token| Box::pin(std::future::pending()))
+        .with_task(|_token| Box::pin(std::future::pending()))
+        .with_hook(hook);
+
+    let run = tokio::spawn(service.serve(bind, shutdown.clone()));
+    shutdown.cancel();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("shutdown stays bounded")
+        .expect("service task");
+    assert!(matches!(
+        result,
+        Err(nature_core::runtime::service_lifecycle::ServiceLifecycleError::ShutdownTimeout)
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stuck tasks must not extend shutdown past the bound"
+    );
+    assert_eq!(
+        *steps.lock().expect("record shutdown step"),
+        vec!["hook"],
+        "resource-release hooks still run after a forced stop"
+    );
+}
+
+#[tokio::test]
 async fn a05_service_configuration_is_validated() {
     assert!(service_config_from_values(Some("127.0.0.1:8080"), Some("10")).is_ok());
     assert!(service_config_from_values(Some("not-an-address"), None).is_err());
