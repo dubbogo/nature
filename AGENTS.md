@@ -40,14 +40,15 @@
 9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
 10. **取消传播**：从 Phase 1 起统一使用 `CancellationToken`，传播到所有长生命周期异步流程（ACP 子进程、ModelProvider 请求与流式响应、Tool Loop、Session 生命周期），并定义取消时的资源清理顺序。Phase 0 不要求实现该机制。
 
-## 阶段边界（Phase 18 规划，实施入口待门禁扩展）
+## 阶段边界（当前 Phase 18）
 
 阶段目标与交付物以规格 §16 为准，依赖允许清单以根 `Cargo.toml` 的
 `[workspace.metadata.nature] phase` 为准；本文件不另维护一份清单，避免两处打架。
 
 - Phase 18 优先复用现有依赖，只允许实现生产装配与安全闭环；不得提前实现 Phase 19～22。
-- Phase 18 实现开工前，必须先把根 `Cargo.toml`、`PHASE_SCOPES`、规格 §15.2/§16 和对应语料
-  扩展到 Phase 18；不能只改阶段数字。完成前，Phase 18 实现 Issue 保持被该前置条件阻塞。
+- Phase 18 的门禁前置已完成：根 `Cargo.toml` 的 `phase = 18`、`PHASE_SCOPES` 的 Phase 18 行
+  （与 Phase 17 同一累计清单，不新增依赖）、`v49_phase18_allowlist` / `v50_phase18_denied`
+  语料与规格 §15.2/§16 已对齐。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 - Phase 18 验收完成前不得进入 Phase 19；后续阶段继续严格顺序推进。
@@ -87,7 +88,7 @@
 
 - 唯一阶段事实来源是根 `Cargo.toml` 的 `[workspace.metadata.nature] phase`；`tools/archcheck` 的 `PHASE_SCOPES` 表按阶段给出**累积**的依赖与 dev-dependency 清单。
 - 缺键 = Phase 0（最严的那一行）：漏写或写回退只会让门禁更严，不会放行后续阶段的依赖。
-- 当前门禁实现的取值范围只到 Phase 17；进入 Phase 18 及后续阶段时，必须在同一前置 PR 中扩展
+- 当前门禁实现的取值范围只到 Phase 18；进入 Phase 19 及后续阶段时，必须在同一前置 PR 中扩展
   允许范围和累计清单。非整数或超出已实现范围都以 `exit 1` 失败，并打印允许集合。
 - 引入新依赖的动作固定为三处同 PR：根 `Cargo.toml` 的 `phase`、`PHASE_SCOPES` 的对应行、规格 §15.2「引入阶段」列/§16 交付物。
 - 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为；`v32_target_dep_denied`、`v33_target_dev_dep_denied`、`v34_build_dep_denied` 钉住三类非顶层依赖表的拒绝，`v35_phase_undeclared` 钉住「未声明阶段回退到 Phase 0」。

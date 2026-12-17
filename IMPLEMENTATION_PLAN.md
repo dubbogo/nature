@@ -265,14 +265,14 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 18 — Runtime Closure and Production Wiring
 
-当前状态：待实施，且在阶段门禁扩展到 Phase 18 前不得开始实现。Phase 0～17 的历史交付定义保持不变；本阶段只处理生产装配与安全闭环。
+当前状态：阶段门禁已扩展到 Phase 18（根 `phase = 18`、`PHASE_SCOPES` 与 `v49`/`v50` 语料），实现任务可以按规格 §16 / §17.18 开工。Phase 0～17 的历史交付定义保持不变；本阶段只处理生产装配与安全闭环。
 
 - 把 Outbox Publisher 接入 `ServiceLifecycle`，覆盖启动扫描、轮询、退避、取消与优雅停机。
 - 收敛一次性票据的完整绑定与 `Operation Pending -> Executing` 原子事务。
 - 修复 `enter_waiting` 条件更新，并建立批准后重新抢锁、Worktree 校验、票据消费的唯一恢复入口。
 - 把已承诺的 SSE、Runtime Status 与 trusted-host HTTP Router 接入主服务并做 Composition 级测试。
 - 同步阶段元数据、入口文档、Phase 2 报告占位和 Phase 6 失效证据路径。
-- 实现任务开工前，把根 phase、`PHASE_SCOPES` 与 allow/deny 语料扩展到 Phase 18。
+- 门禁前置已完成：根 phase、`PHASE_SCOPES` 与 allow/deny 语料已扩展到 Phase 18，不新增依赖。
 - 不实现 Phase 19～22 能力，不新增外部通知或自动代码修改。
 
 ## Phase 19 — 0-Token Signal Ingestion
