@@ -50,10 +50,11 @@
 - Phase 19 先提交中英双语 RFC（Issue #219）固定契约，再实现 SignalWatcher、目录/Feed Adapter
   与 SQLite cursor；只产生持久化信号，不发送通知、不创建 Task、不调用模型或工具；
   不得提前实现 Phase 20～22。
-- 当前门禁范围到 Phase 18：根 `Cargo.toml` 的 `phase = 18`、`PHASE_SCOPES` 的 Phase 18 行
-  （与 Phase 17 同一累计清单，不新增依赖）、`v49_phase18_allowlist` / `v50_phase18_denied`
-  语料与规格 §15.2/§16 已对齐。Phase 19 如需新依赖，必须在同一前置 PR 中扩展
-  `phase`、`PHASE_SCOPES` 取值范围与累计清单、对应 allow/deny 语料及规格 §15.2/§16。
+- 当前门禁范围到 Phase 19：根 `Cargo.toml` 的 `phase = 19`、`PHASE_SCOPES` 的 Phase 19 行
+  （与 Phase 18 同一累计清单，不新增 crate）、`v51_phase19_allowlist` / `v52_phase19_denied`
+  语料与规格 §15.2/§16 已对齐。Phase 19 的 Windows 目录源若按 RFC 0229 A3 引入一个仅
+  Windows 生效的直接依赖，必须在同一个 PR 内扩展 `PHASE_SCOPES` 的累计清单、对应
+  allow/deny 语料及规格 §15.2/§16；后续阶段同理。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 - 前一阶段验收未通过，不得进入下一阶段；验收证据以对应 Issue 的关闭评论为准。
@@ -93,7 +94,7 @@
 
 - 唯一阶段事实来源是根 `Cargo.toml` 的 `[workspace.metadata.nature] phase`；`tools/archcheck` 的 `PHASE_SCOPES` 表按阶段给出**累积**的依赖与 dev-dependency 清单。
 - 缺键 = Phase 0（最严的那一行）：漏写或写回退只会让门禁更严，不会放行后续阶段的依赖。
-- 当前门禁实现的取值范围只到 Phase 18；进入 Phase 19 及后续阶段时，必须在同一前置 PR 中扩展
+- 当前门禁实现的取值范围只到 Phase 19；进入 Phase 20 及后续阶段时，必须在同一前置 PR 中扩展
   允许范围和累计清单。非整数或超出已实现范围都以 `exit 1` 失败，并打印允许集合。
 - 引入新依赖的动作固定为三处同 PR：根 `Cargo.toml` 的 `phase`、`PHASE_SCOPES` 的对应行、规格 §15.2「引入阶段」列/§16 交付物。
 - 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为；`v32_target_dep_denied`、`v33_target_dev_dep_denied`、`v34_build_dep_denied` 钉住三类非顶层依赖表的拒绝，`v35_phase_undeclared` 钉住「未声明阶段回退到 Phase 0」。

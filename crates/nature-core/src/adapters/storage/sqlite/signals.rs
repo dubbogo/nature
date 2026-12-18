@@ -1,0 +1,443 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQLite adapter that persists Phase 19 signals and their cursors atomically.
+//!
+//! Enforcement point (RFC 0229 section 5): signals, the source state row and the file table are
+//! written in one `BEGIN IMMEDIATE` transaction. A failure anywhere leaves the previously
+//! committed state untouched, so a restart resumes from the last acknowledged poll.
+
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+
+use crate::contracts::errors::StorageError;
+use crate::contracts::signals::{
+    ConditionalValidators, ExternalSignal, SignalCommit, SignalFileState, SignalRepository,
+    SignalSourceId, SignalSourceKind, SourceCursor, StoredSourceState,
+};
+
+use super::{begin_immediate, busy_as_conflict};
+
+fn corrupted(reason: impl Into<String>) -> StorageError {
+    StorageError::Corrupt {
+        reason: reason.into(),
+    }
+}
+
+fn digest_bytes(digest: &[u8; 32]) -> Vec<u8> {
+    digest.to_vec()
+}
+
+fn fixed_digest(column: &str, bytes: Vec<u8>) -> Result<[u8; 32], StorageError> {
+    bytes.try_into().map_err(|_| {
+        corrupted(format!(
+            "{column} is not a 32-byte digest in signal_source_state"
+        ))
+    })
+}
+
+fn nullable_digest(bytes: Option<Vec<u8>>) -> Result<Option<[u8; 32]>, StorageError> {
+    bytes
+        .map(|bytes| fixed_digest("body_digest", bytes))
+        .transpose()
+}
+
+/// SQLite signal repository.
+#[derive(Debug, Clone)]
+pub struct SqliteSignalRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteSignalRepository {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl SignalRepository for SqliteSignalRepository {
+    async fn load_state(
+        &self,
+        source_id: &SignalSourceId,
+    ) -> Result<Option<StoredSourceState>, StorageError> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<Vec<u8>>,
+                i64,
+            ),
+        >(
+            "SELECT kind, root, cursor_value, etag, last_modified, resume_after, feed_url, \
+             body_digest, last_polled_at_millis FROM signal_source_state WHERE source_id = ?",
+        )
+        .bind(source_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let kind = SignalSourceKind::parse(&row.0)
+            .ok_or_else(|| corrupted("unknown kind in signal_source_state"))?;
+        Ok(Some(StoredSourceState {
+            kind,
+            root: row.1,
+            cursor: SourceCursor {
+                value: row.2,
+                validators: ConditionalValidators {
+                    etag: row.3,
+                    last_modified: row.4,
+                },
+                resume_after: row.5,
+            },
+            feed_url: row.6,
+            body_digest: nullable_digest(row.7)?,
+            last_polled_at_millis: row.8,
+        }))
+    }
+
+    async fn commit_poll(
+        &self,
+        source_id: &SignalSourceId,
+        signals: &[ExternalSignal],
+        commit: &SignalCommit,
+    ) -> Result<u64, StorageError> {
+        commit
+            .validate()
+            .map_err(|error| StorageError::PreconditionFailed {
+                reason: error.to_string(),
+            })?;
+        let mut inserted = 0_u64;
+        let mut tx = begin_immediate(&self.pool).await?;
+
+        for signal in signals {
+            let result = sqlx::query(
+                "INSERT INTO external_signals \
+                 (source_id, key, content_digest, headline, observed_at_millis) \
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            )
+            .bind(source_id.as_str())
+            .bind(&signal.key)
+            .bind(digest_bytes(&signal.content_digest))
+            .bind(&signal.headline)
+            .bind(signal.observed_at_millis)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            inserted += result.rows_affected();
+        }
+
+        sqlx::query(
+            "INSERT INTO signal_source_state \
+             (source_id, kind, root, cursor_value, etag, last_modified, resume_after, feed_url, \
+             body_digest, last_polled_at_millis) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (source_id) DO UPDATE SET \
+             kind = excluded.kind, root = excluded.root, \
+             cursor_value = excluded.cursor_value, etag = excluded.etag, \
+             last_modified = excluded.last_modified, resume_after = excluded.resume_after, \
+             feed_url = excluded.feed_url, body_digest = excluded.body_digest, \
+             last_polled_at_millis = excluded.last_polled_at_millis",
+        )
+        .bind(source_id.as_str())
+        .bind(commit.kind.as_str())
+        .bind(&commit.root)
+        .bind(&commit.cursor.value)
+        .bind(&commit.cursor.validators.etag)
+        .bind(&commit.cursor.validators.last_modified)
+        .bind(&commit.cursor.resume_after)
+        .bind(&commit.feed_url)
+        .bind(commit.body_digest.map(|digest| digest_bytes(&digest)))
+        .bind(commit.last_polled_at_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
+            .bind(source_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        for file in &commit.files {
+            insert_file(&mut tx, source_id, file).await?;
+        }
+
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(inserted)
+    }
+}
+
+async fn insert_file(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source_id: &SignalSourceId,
+    file: &SignalFileState,
+) -> Result<(), StorageError> {
+    sqlx::query(
+        "INSERT INTO signal_source_files (source_id, rel_path, mtime_millis, len, digest) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(source_id.as_str())
+    .bind(&file.rel_path)
+    .bind(file.mtime_millis)
+    .bind(file.len)
+    .bind(digest_bytes(&file.digest))
+    .execute(&mut **tx)
+    .await
+    .map_err(busy_as_conflict)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+    use tempfile::TempDir;
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    async fn repository() -> (SqliteSignalRepository, TempDir) {
+        let temp = TempDir::new().expect("create temporary directory");
+        let pool = open(&temp.path().join("nature.db"))
+            .await
+            .expect("open SQLite pool");
+        migration_delta_after_second_run(&pool)
+            .await
+            .expect("run migrations");
+        (SqliteSignalRepository::new(pool), temp)
+    }
+
+    fn source() -> SignalSourceId {
+        SignalSourceId::new("docs").expect("valid id")
+    }
+
+    fn feed_commit(etag: Option<&str>) -> SignalCommit {
+        SignalCommit {
+            kind: SignalSourceKind::Feed,
+            root: None,
+            cursor: SourceCursor {
+                value: "v1".to_string(),
+                resume_after: None,
+                validators: ConditionalValidators {
+                    etag: etag.map(str::to_string),
+                    last_modified: None,
+                },
+            },
+            feed_url: Some("https://example.com/feed.json".to_string()),
+            body_digest: Some([9; 32]),
+            last_polled_at_millis: NOW,
+            files: Vec::new(),
+        }
+    }
+
+    fn signal(key: &str, digest: u8) -> ExternalSignal {
+        ExternalSignal {
+            source_id: source(),
+            key: key.to_string(),
+            content_digest: [digest; 32],
+            headline: "entry".to_string(),
+            observed_at_millis: NOW,
+        }
+    }
+
+    fn directory_commit() -> SignalCommit {
+        SignalCommit {
+            kind: SignalSourceKind::Directory,
+            root: Some("/tmp/docs".to_string()),
+            cursor: SourceCursor::default(),
+            feed_url: None,
+            body_digest: None,
+            last_polled_at_millis: NOW,
+            files: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_state_is_none_before_the_first_commit() {
+        let (repository, _temp) = repository().await;
+        assert_eq!(repository.load_state(&source()).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn commit_deduplicates_on_the_whole_primary_key() {
+        let (repository, _temp) = repository().await;
+        let first = repository
+            .commit_poll(
+                &source(),
+                &[signal("a", 1), signal("b", 1)],
+                &feed_commit(None),
+            )
+            .await
+            .expect("first commit");
+        assert_eq!(first, 2);
+
+        let repeat = repository
+            .commit_poll(
+                &source(),
+                &[signal("a", 1), signal("a", 2), signal("b", 1)],
+                &feed_commit(None),
+            )
+            .await
+            .expect("second commit");
+        assert_eq!(repeat, 1, "only the new digest counts as a new signal");
+    }
+
+    #[tokio::test]
+    async fn commit_replaces_state_validators_and_the_file_table() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        repository
+            .commit_poll(&source, &[], &feed_commit(None))
+            .await
+            .expect("commit without validators");
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert!(loaded.cursor.validators.is_empty());
+        assert_eq!(
+            loaded.feed_url.as_deref(),
+            Some("https://example.com/feed.json")
+        );
+        assert_eq!(loaded.body_digest, Some([9; 32]));
+
+        repository
+            .commit_poll(&source, &[], &feed_commit(Some("\"v2\"")))
+            .await
+            .expect("commit with validators");
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(loaded.cursor.validators.etag.as_deref(), Some("\"v2\""));
+
+        let stale = SignalFileState {
+            rel_path: "old.md".to_string(),
+            mtime_millis: 1,
+            len: 1,
+            digest: [1; 32],
+        };
+        let mut directory = directory_commit();
+        directory.files = vec![stale.clone()];
+        repository
+            .commit_poll(&source, &[], &directory)
+            .await
+            .expect("commit directory state");
+
+        directory.files.clear();
+        repository
+            .commit_poll(&source, &[], &directory)
+            .await
+            .expect("commit without files");
+        let pool = repository.pool.clone();
+        let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signal_source_files")
+            .fetch_one(&pool)
+            .await
+            .expect("count files");
+        assert_eq!(files, 0, "rows missing from the new table are deleted");
+    }
+
+    #[tokio::test]
+    async fn resume_after_is_persisted_and_cleared_with_the_cursor() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let mut commit = directory_commit();
+        commit.cursor.resume_after = Some("b.md".to_string());
+        repository
+            .commit_poll(&source, &[], &commit)
+            .await
+            .expect("commit resume point");
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(loaded.cursor.resume_after.as_deref(), Some("b.md"));
+        assert_eq!(loaded.kind, SignalSourceKind::Directory);
+        assert_eq!(loaded.root.as_deref(), Some("/tmp/docs"));
+
+        commit.cursor.resume_after = None;
+        repository
+            .commit_poll(&source, &[], &commit)
+            .await
+            .expect("clear resume point");
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(loaded.cursor.resume_after, None);
+    }
+
+    #[tokio::test]
+    async fn failed_commit_leaves_the_previous_state_untouched() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        repository
+            .commit_poll(&source, &[signal("a", 1)], &feed_commit(None))
+            .await
+            .expect("first commit");
+
+        let mut broken = directory_commit();
+        broken.files = vec![SignalFileState {
+            rel_path: "x".to_string(),
+            mtime_millis: 0,
+            len: -1,
+            digest: [0; 32],
+        }];
+        let error = repository
+            .commit_poll(&source, &[signal("b", 1)], &broken)
+            .await
+            .expect_err("negative length violates the CHECK constraint");
+        assert!(matches!(error, StorageError::Unavailable { .. }));
+
+        let inconsistent = repository
+            .commit_poll(
+                &source,
+                &[],
+                &SignalCommit {
+                    files: vec![SignalFileState {
+                        rel_path: "x".to_string(),
+                        mtime_millis: 0,
+                        len: 0,
+                        digest: [0; 32],
+                    }],
+                    ..feed_commit(None)
+                },
+            )
+            .await
+            .expect_err("a feed source cannot carry file rows");
+        assert!(matches!(
+            inconsistent,
+            StorageError::PreconditionFailed { .. }
+        ));
+
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(loaded.cursor.value, "v1");
+        assert!(loaded.cursor.validators.is_empty());
+        let pool = repository.pool.clone();
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM external_signals WHERE key = 'b'")
+                .fetch_one(&pool)
+                .await
+                .expect("count signals");
+        assert_eq!(
+            stored, 0,
+            "the signal of the failed transaction is rolled back"
+        );
+    }
+}
