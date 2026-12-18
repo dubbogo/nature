@@ -81,6 +81,7 @@ above without an RFC, maintainers may require one before review continues.
 - [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
 - [0126-phase11-retention-execution-outcome-boundary.en.md](0126-phase11-retention-execution-outcome-boundary.en.md): Phase 11 erasure execution outcome boundary.
 - [0205-phase17-trusted-host-audit-http-transport.en.md](0205-phase17-trusted-host-audit-http-transport.en.md): Phase 17 trusted-host audit HTTP transport boundary.
+- [0229-phase19-zero-token-signal-ingestion.en.md](0229-phase19-zero-token-signal-ingestion.en.md): Phase 19 zero-token directory and feed signal-ingestion contract.
 
 ## Public content and references
 
