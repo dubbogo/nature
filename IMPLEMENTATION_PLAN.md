@@ -265,7 +265,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 18 — Runtime Closure and Production Wiring
 
-当前状态：阶段门禁已扩展到 Phase 18（根 `phase = 18`、`PHASE_SCOPES` 与 `v49`/`v50` 语料），实现任务可以按规格 §16 / §17.18 开工。Phase 0～17 的历史交付定义保持不变；本阶段只处理生产装配与安全闭环。
+当前状态：Phase 18 已交付（Issue #216～#218 关闭，PR #224～#227 已合并），验收证据见各 Issue 关闭评论。Phase 0～17 的历史交付定义保持不变。
 
 - 把 Outbox Publisher 接入 `ServiceLifecycle`，覆盖启动扫描、轮询、退避、取消与优雅停机。
 - 收敛一次性票据的完整绑定与 `Operation Pending -> Executing` 原子事务。
@@ -277,7 +277,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 19 — 0-Token Signal Ingestion
 
-当前状态：等待 Phase 18 验收。
+当前状态：Phase 18 验收已通过，可以先提交中英双语 RFC（Issue #219）。
 
 - 先提交中英双语 RFC，固定目录/Feed 信号模型、SSRF 边界、游标与 0-Token 证明方式。
 - 实现确定性 SignalWatcher、Dir/Feed Adapter、SQLite cursor 与严格去重。

@@ -1821,6 +1821,10 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 
 本节描述阶段目标、交付内容和验收边界，不维护具体 PR 编号、PR 状态或 Review 记录。这些实施跟踪信息由 `IMPLEMENTATION_PLAN.md` 维护。
 
+自 Phase 18 起，阶段验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应
+Issue 的关闭评论与 `IMPLEMENTATION_PLAN.md` 的阶段状态中，不再新增 `PHASE<N>_REPORT.md`；
+Phase 0～17 的历史报告保留不改。
+
 ### Phase 0：项目骨架与核心契约
 
 交付：
@@ -2196,7 +2200,7 @@ API、CLI、SDK、签名游标、观测接入或生产部署能力。
 - Phase 6 SSE、Runtime Status、Phase 15/17 trusted-host Router 按公开契约接入主服务；未装配的库级能力在文档中明确标记。
 - Composition 级端到端测试，证明公开入口实际到达对应 runtime/repository，并证明绕过路径不可达。
 - 修复 Phase 2 报告占位、Phase 6 失效测试引用、当前阶段元数据及入口文档漂移。
-- Phase 18 收口报告，逐项区分 library、wired、real integration 与 `NOT_RUN`。
+- 验收证据记录在 Issue 关闭评论，逐项区分 library、wired、real integration 与 `NOT_RUN`。
 
 Phase 18 不新增主动信号、通知通道、自进化或进程自动回滚；不改变 Phase 0～17 的领域语义，不扩大真实宿主权限。
 
@@ -2212,7 +2216,7 @@ Phase 18 不新增主动信号、通知通道、自进化或进程自动回滚�
 - 轮询周期默认 5 分钟、最小 10 秒；同一 watcher 禁止重入，取消后定时器不得阻塞退出。
 - SQLite signal cursor 与严格去重；重启后不重复生成已确认信号。
 - 0-Token 用量分类，证明 watcher 路径不创建 Engine Session、不调用模型或工具。
-- Phase 19 收口报告。
+- 验收证据记录在 Issue 关闭评论。
 
 Phase 19 只产生持久化信号，不发送通知、不自动创建 Task、不修改代码；用户可控 URL 必须经过协议、地址和重定向限制。
 
@@ -2228,7 +2232,7 @@ Phase 19 只产生持久化信号，不发送通知、不自动创建 Task、不
 - 静默、冷却、配额或阈值未通过时写 Inbox/deferred 事实，不丢信号，也不调用外部通道。
 - Notice Outbox 与按通道持久化状态；调用前记录 `Executing`，重启发现发送中状态转 `Unknown`，禁止自动判定成功或自动重发。
 - 日志、事件和通知摘要执行 DLP，不包含 Prompt、模型输出、凭据或敏感路径。
-- Phase 20 收口报告。
+- 验收证据记录在 Issue 关闭评论。
 
 Phase 20 默认不配置任何外部通知通道；具体通道 Adapter 必须分别通过 RFC 定义认证、限流、幂等和失败语义。
 
@@ -2243,7 +2247,7 @@ Phase 20 默认不配置任何外部通知通道；具体通道 Adapter 必须�
 - L3 Core：独立 Worktree、固定 stable commit、变更路径策略、fmt/clippy/test/archcheck 多重门禁、人工审批；Runtime 无权自动合并默认分支。
 - 不可变监督边界：L3 不得修改 Phase 22 Supervisor 的策略、稳定锚点或回退记录；策略由 archcheck 语料强制。
 - 所有进化请求、验证结果、人工决定和最终状态进入审计；失败或不确定结果不得静默升级等级。
-- Phase 21 收口报告。
+- 验收证据记录在 Issue 关闭评论。
 
 Phase 21 不允许模型自行扩大权限、修改任务契约、关闭安全检查、降低测试断言或自动合并；L3 的 Git 操作只作用于 Runtime 创建的 Worktree，不触碰用户未提交工作。
 
@@ -2259,7 +2263,7 @@ Phase 21 不允许模型自行扩大权限、修改任务契约、关闭安全�
 - 回退不得删除用户未提交或未跟踪内容；不得对非 Runtime 管理仓库执行 `git reset --hard`。
 - 回退后重新构建/启动只允许一次；稳定版本仍不健康时停止并输出脱敏诊断，禁止重启或回退死循环。
 - Supervisor 源码与依赖边界由 archcheck 强制：不依赖业务 runtime、storage、engine、MCP 或模型 SDK。
-- Phase 22 收口报告。
+- 验收证据记录在 Issue 关闭评论。
 
 Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实，不自动重放任何外部副作用，也不替代部署平台的进程管理器。
 
