@@ -34,7 +34,7 @@ use std::process::Command;
 use nature_archcheck::{Outcome, run};
 
 /// Number of cases the corpus must contain. A shrunk corpus is a failure, not a smaller run.
-const EXPECTED_CASES: usize = 51;
+const EXPECTED_CASES: usize = 53;
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

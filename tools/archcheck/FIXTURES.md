@@ -15,6 +15,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Phase-scope cases `v28`–`v31` recorded on | 2026-12-14 (phase-aware allowlist, spec §15.2) |
 | Phase 8 scope cases `v43`–`v44` recorded on | 2026-12-16 (Operation Ledger review phase, spec §15.2/§16) |
 | Phase 18 scope cases `v49`–`v50` recorded on | 2026-12-17 (Runtime Closure phase, spec §15.2/§16) |
+| Phase 19 scope cases `v51`–`v52` recorded on | 2026-12-18 (0-Token Signal Ingestion phase, RFC 0229, spec §15.2/§16) |
 | Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
 
 A case's `expected/` files come from one of two sources, marked in the table below:
@@ -105,6 +106,8 @@ tests/fixtures/<case>/
 | `v48_phase17_denied` | spec | `phase = 17` with `tracing-subscriber`: rejected as outside the Phase 17 allowlist |
 | `v49_phase18_allowlist` | spec | Root manifest declares `phase = 18`: Phase 18 reuses the cumulative Phase 17 set without new dependencies and the summary names Phase 18 |
 | `v50_phase18_denied` | spec | `phase = 18` with `tracing-subscriber`: rejected as outside the Phase 18 allowlist |
+| `v51_phase19_allowlist` | spec | Root manifest declares `phase = 19`: Phase 19 reuses the cumulative Phase 18 set without new crates and the summary names Phase 19 |
+| `v52_phase19_denied` | spec | `phase = 19` with `tracing-subscriber`: rejected as outside the Phase 19 allowlist |
 
 ## Deltas from the oracle
 
@@ -232,6 +235,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Add `tracing-subscriber` to Phase 8 without a spec dependency entry | `v44_phase8_denied` (exit 1 → 0) |
 | Drop the Phase 18 row, so `phase = 18` becomes an undefined phase | `v49_phase18_allowlist` (exit 0 → 1) |
 | Add `tracing-subscriber` to Phase 18 without a spec dependency entry | `v50_phase18_denied` (exit 1 → 0) |
+| Drop the Phase 19 row, so `phase = 19` becomes an undefined phase | `v51_phase19_allowlist` (exit 0 → 1) |
+| Add `tracing-subscriber` to Phase 19 without a spec dependency entry | `v52_phase19_denied` (exit 1 → 0) |
 | Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,

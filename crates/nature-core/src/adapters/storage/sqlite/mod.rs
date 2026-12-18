@@ -11,6 +11,7 @@ pub mod pool;
 pub mod recovery;
 pub mod resource_locks;
 pub mod retention_orchestration;
+pub mod signals;
 
 use std::time::Duration;
 
