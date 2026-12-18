@@ -61,7 +61,7 @@ impl ServiceShutdownHook for RecordingHook {
     }
 }
 
-async fn readiness() -> Arc<StorageReadiness> {
+async fn readiness() -> (Arc<StorageReadiness>, tempfile::TempDir) {
     let temp = tempfile::TempDir::new().expect("temporary directory");
     let pool = open(&temp.path().join("nature.db"))
         .await
@@ -69,9 +69,14 @@ async fn readiness() -> Arc<StorageReadiness> {
     migration_delta_after_second_run(&pool)
         .await
         .expect("run migrations");
-    Arc::new(StorageReadiness::new(Arc::new(
-        nature_core::runtime::task_manager::TaskManager::new(Arc::new(SqliteTaskLedger::new(pool))),
-    )))
+    (
+        Arc::new(StorageReadiness::new(Arc::new(
+            nature_core::runtime::task_manager::TaskManager::new(Arc::new(SqliteTaskLedger::new(
+                pool,
+            ))),
+        ))),
+        temp,
+    )
 }
 
 #[tokio::test]
@@ -91,7 +96,7 @@ async fn a01_liveness_and_readiness_are_distinguished() {
 
 #[tokio::test]
 async fn a01_storage_backed_readiness_uses_the_task_boundary() {
-    let readiness = readiness().await;
+    let (readiness, _temp) = readiness().await;
     readiness.ready().await.expect("valid storage is ready");
 }
 

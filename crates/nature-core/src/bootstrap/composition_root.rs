@@ -23,12 +23,16 @@ use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
 use crate::adapters::http::{ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::signals::address::ValidatingResolver;
+use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
+use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
+use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::ports::StartupReconciliation;
@@ -42,11 +46,12 @@ use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostServ
 use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
 use crate::runtime::service_lifecycle::ServiceLifecycle;
 use crate::runtime::service_lifecycle::StorageReadiness;
+use crate::runtime::signal_watcher::{SignalWatcher, WatcherSource, WatcherTiming};
 use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
 use crate::runtime::task_manager::TaskManager;
 use crate::runtime::watchdog::TaskWatchdog;
 
-use super::{Config, LlmSettings};
+use super::{Config, LlmSettings, SignalSourceSettings};
 
 /// Assembled runtime: the router plus the ids it can reach.
 #[derive(Debug)]
@@ -70,6 +75,7 @@ pub struct Composition {
     health: Option<Arc<StorageReadiness>>,
     service: Option<ServiceLifecycle>,
     operation_review_host: Option<Arc<OperationReviewHostService>>,
+    signal_watcher: Option<Arc<SignalWatcher>>,
 }
 
 impl Composition {
@@ -157,11 +163,19 @@ impl Composition {
     pub fn operation_review_host(&self) -> Option<&Arc<OperationReviewHostService>> {
         self.operation_review_host.as_ref()
     }
+
+    /// Phase 19 signal watcher, present only when at least one source is configured.
+    pub fn signal_watcher(&self) -> Option<&Arc<SignalWatcher>> {
+        self.signal_watcher.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
 pub fn build(config: &Config) -> Composition {
-    let registry = build_registry(config);
+    build_with_registry(config, build_registry(config))
+}
+
+fn build_with_registry(config: &Config, registry: EngineRegistry) -> Composition {
     let routing = config.routing().clone();
     let fallback = config.fallback().clone();
     let engine_ids = registry.ids().into_iter().map(str::to_string).collect();
@@ -185,6 +199,7 @@ pub fn build(config: &Config) -> Composition {
         health: None,
         service: None,
         operation_review_host: None,
+        signal_watcher: None,
     }
 }
 
@@ -201,7 +216,26 @@ pub async fn build_persistent(
     ),
     crate::contracts::errors::StorageError,
 > {
-    let mut composition = build(config);
+    build_persistent_with_registry(config, build_registry(config)).await
+}
+
+async fn build_persistent_with_registry(
+    config: &Config,
+    registry: EngineRegistry,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    let mut composition = build_with_registry(config, registry);
+    let signal_sources = build_signal_sources(config)?;
+    let signal_timing = WatcherTiming::new(config.signal_poll_interval()).map_err(|error| {
+        crate::contracts::errors::StorageError::PreconditionFailed {
+            reason: error.to_string(),
+        }
+    })?;
     std::fs::create_dir_all(config.data_dir()).map_err(|error| {
         crate::contracts::errors::StorageError::Unavailable {
             reason: error.to_string(),
@@ -234,6 +268,23 @@ pub async fn build_persistent(
             .with_timing(OUTBOX_PUBLISHER_TIMING)
             .expect("outbox publisher timing is a valid constant"),
     );
+    let signal_watcher = if signal_sources.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            SignalWatcher::new(
+                signal_sources,
+                Arc::new(SqliteSignalRepository::new(pool.clone())),
+                signal_timing,
+                Arc::new(|| system_epoch_millis() as i64),
+            )
+            .map_err(|error| {
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: error.to_string(),
+                }
+            })?,
+        ))
+    };
     let monitor = RuntimeStatusMonitor::new(
         task_ledger.clone(),
         resource_locks,
@@ -274,12 +325,17 @@ pub async fn build_persistent(
         .build();
     composition.monitoring = Some(monitor);
     let publisher_for_service = publisher.clone();
-    let service = ServiceLifecycle::new(router, health)
+    let mut service = ServiceLifecycle::new(router, health)
         .with_ingress_shutdown(ingress)
         .with_task(move |background| Box::pin(async move { watchdog.run(background).await }))
         .with_task(move |background| {
             Box::pin(async move { publisher_for_service.run(background).await })
         });
+    if let Some(watcher) = signal_watcher.clone() {
+        service = service
+            .with_task(move |background| Box::pin(async move { watcher.run(background).await }));
+    }
+    composition.signal_watcher = signal_watcher;
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
@@ -288,6 +344,81 @@ pub async fn build_persistent(
     composition.outbox = Some(outbox);
     composition.reconciliation = Some(reconciliation);
     Ok((composition, publisher))
+}
+
+fn build_signal_sources(
+    config: &Config,
+) -> Result<Vec<WatcherSource>, crate::contracts::errors::StorageError> {
+    config
+        .signal_sources()
+        .iter()
+        .map(|settings| match settings.kind {
+            crate::contracts::signals::SignalSourceKind::Directory => {
+                let limits = DirectoryLimits {
+                    max_files_per_poll: settings.max_files_per_poll,
+                    max_file_bytes: settings.max_file_bytes,
+                    max_total_bytes: settings.max_total_bytes,
+                    max_dir_entries_per_poll: settings.max_dir_entries_per_poll,
+                    max_depth: settings.max_depth,
+                };
+                DirectorySourceConfig::new(
+                    settings.id.as_str(),
+                    settings.root.as_deref().unwrap_or_default(),
+                    limits,
+                )
+                .and_then(DirectorySourceConfig::build)
+                .map(|source| {
+                    WatcherSource::blocking(
+                        settings.id.clone(),
+                        source.root().to_string(),
+                        Arc::new(source),
+                    )
+                })
+                .map_err(|error| signal_source_config_error(settings, error))
+            }
+            crate::contracts::signals::SignalSourceKind::Feed => {
+                let feed = FeedSourceConfig::new(
+                    settings.id.as_str(),
+                    settings.feed_url.as_deref().unwrap_or_default(),
+                    Some(settings.max_body_bytes),
+                )
+                .map_err(|error| signal_source_config_error(settings, error))?;
+                let transport = ReqwestTransport::new(Arc::new(ValidatingResolver::default()))
+                    .map_err(|error| signal_source_config_error(settings, error))?;
+                WatcherSource::new(
+                    settings.id.clone(),
+                    crate::contracts::signals::SignalSourceKind::Feed,
+                    None,
+                    Some(feed.feed_url().to_string()),
+                    Arc::new(FeedSource::new(feed, Arc::new(transport))),
+                )
+                .map_err(|error| {
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: error.to_string(),
+                    }
+                })
+            }
+        })
+        .collect()
+}
+
+fn signal_source_config_error(
+    settings: &SignalSourceSettings,
+    error: crate::contracts::signals::SignalSourceError,
+) -> crate::contracts::errors::StorageError {
+    use crate::contracts::signals::SignalSourceError;
+    let (field, class) = match error {
+        SignalSourceError::InvalidConfig { field, .. } => (field, "invalid_config"),
+        SignalSourceError::ForbiddenTarget { .. } => ("feed_url", "forbidden_target"),
+        SignalSourceError::TooLarge { .. } => ("limits", "too_large"),
+        SignalSourceError::Timeout { .. } => ("transport", "timeout"),
+        SignalSourceError::Transport { .. } => ("transport", "transport"),
+        SignalSourceError::Malformed { .. } => ("source", "malformed"),
+        SignalSourceError::Cancelled => ("source", "cancelled"),
+    };
+    crate::contracts::errors::StorageError::PreconditionFailed {
+        reason: format!("invalid signal source {}: {field}: {class}", settings.id),
+    }
 }
 
 /// Poll and retry cadence of the Outbox publisher (spec §16 Phase 18: bounded polling and
@@ -424,5 +555,172 @@ impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueStat
 
     fn capacity(&self) -> [u64; 3] {
         [4, 2, 1]
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::contracts::errors::{AgentError, ToolError};
+    use crate::contracts::events::AgentEvent;
+    use crate::contracts::models::EffortTier;
+    use crate::contracts::ports::{
+        AgentSession, SessionOptions, ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    };
+    use crate::contracts::signals::{SignalRepository, SignalSourceId};
+
+    struct ProbeTool {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for ProbeTool {
+        async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: request.arguments_json.clone(),
+            })
+        }
+    }
+
+    struct ProbeEngine {
+        calls: Arc<AtomicUsize>,
+        tool: Arc<ProbeTool>,
+    }
+
+    #[async_trait]
+    impl AgentEnginePort for ProbeEngine {
+        fn id(&self) -> &str {
+            "llm:signal-probe"
+        }
+
+        async fn create_session(
+            &self,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn AgentSession>, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ProbeSession {
+                calls: self.calls.clone(),
+                tool: self.tool.clone(),
+            }))
+        }
+
+        async fn health_check(&self) -> Result<(), AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ProbeSession {
+        calls: Arc<AtomicUsize>,
+        tool: Arc<ProbeTool>,
+    }
+
+    #[async_trait]
+    impl AgentSession for ProbeSession {
+        fn session_id(&self) -> &str {
+            "signal-probe-session"
+        }
+
+        async fn prompt(
+            &self,
+            input: String,
+            event_tx: mpsc::Sender<AgentEvent>,
+        ) -> Result<String, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.tool
+                .execute(&ToolCallRequest {
+                    call_id: "probe".to_string(),
+                    normalized_name: "probe.call".to_string(),
+                    arguments_json: "{}".to_string(),
+                })
+                .await
+                .map_err(|error| AgentError::Protocol {
+                    reason: error.to_string(),
+                })?;
+            let _ = event_tx.send(AgentEvent::Completed).await;
+            Ok(input)
+        }
+
+        async fn set_effort(&self, _tier: EffortTier) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn cancel(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_poll_never_calls_an_engine_or_tool() {
+        let data_directory = tempfile::TempDir::new().expect("tempdir");
+        let root = tempfile::TempDir::new().expect("root");
+        std::fs::write(root.path().join("entry.txt"), "external change").expect("write input");
+        let toml = format!(
+            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='{}'",
+            root.path().display()
+        );
+        let config = Config::new(data_directory.path())
+            .with_signal_sources_toml(&toml)
+            .expect("configuration");
+        let engine_calls = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(ProbeTool {
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = EngineRegistry::new();
+        registry
+            .register(Arc::new(ProbeEngine {
+                calls: engine_calls.clone(),
+                tool: tool.clone(),
+            }))
+            .expect("probe engine");
+        let (mut composition, _publisher) = build_persistent_with_registry(&config, registry)
+            .await
+            .expect("persistent composition");
+        let service = composition
+            .service()
+            .expect("service")
+            .with_shutdown_timeout(Duration::from_secs(2))
+            .expect("shutdown timeout");
+        let shutdown = CancellationToken::new();
+        let server =
+            tokio::spawn(service.serve("127.0.0.1:0".parse().expect("bind"), shutdown.clone()));
+        let pool = crate::adapters::storage::sqlite::open(&config.database_path())
+            .await
+            .expect("open database");
+        let repository = SqliteSignalRepository::new(pool);
+        let source_id = SignalSourceId::new("docs").expect("source id");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = repository
+                    .load_state(&source_id)
+                    .await
+                    .expect("load signal state");
+                if state.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("signal was not persisted");
+        assert_eq!(engine_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("bounded service shutdown")
+            .expect("server task")
+            .expect("service shutdown");
     }
 }

@@ -7,7 +7,10 @@
 use async_trait::async_trait;
 
 use super::{DirectoryLimits, ScanCounters};
-use crate::contracts::signals::{SignalSourceError, SignalSourcePort, SourceCursor, SourcePoll};
+use crate::contracts::signals::{
+    BlockingSignalSourcePort, SignalSourceError, SignalSourceId, SignalSourcePort, SourceCursor,
+    SourcePoll,
+};
 
 /// A directory source cannot exist on this platform; the type is a placeholder.
 #[derive(Debug, Clone)]
@@ -16,6 +19,11 @@ pub struct DirectorySource {
 }
 
 impl DirectorySource {
+    /// No instance can be constructed on this platform.
+    pub fn source_id(&self) -> &SignalSourceId {
+        match self._private {}
+    }
+
     /// No instance can be constructed on this platform.
     pub fn root(&self) -> &str {
         match self._private {}
@@ -41,6 +49,16 @@ impl DirectorySource {
 impl SignalSourcePort for DirectorySource {
     /// Always `InvalidConfig`; no instance can be constructed here.
     async fn poll(&self, _cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
+        Err(unsupported())
+    }
+}
+
+impl BlockingSignalSourcePort for DirectorySource {
+    fn poll_blocking(
+        &self,
+        _cursor: Option<&SourceCursor>,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<SourcePoll, SignalSourceError> {
         Err(unsupported())
     }
 }

@@ -6,10 +6,13 @@
 
 ## 当前状态
 
-- **Phase 0～18 已完成；Phase 19 待实施**。仓库不保留阶段报告文件，
+- **Phase 0～18 已完成；Phase 19 已实施，完整验收待完成**。仓库不保留阶段报告文件，
   验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
   阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
   `docs/PROJECT_SPEC.md` §16～§17 为准。
+- Phase 19 的契约、SQLite cursor、Feed Adapter 与 Unix 目录 Adapter 已交付；#234 已交付
+  SignalWatcher、严格 `[[signal_sources]]` 配置与服务装配。Windows 目录 Adapter 的后续
+  Issue #239 与真实 macOS 运行证据尚未完成，因此不得据此宣称 Phase 19 完整验收。
 - “契约存在”“库级实现”“生产装配”“真实外部验证”必须分开描述。当前主服务没有装配所有
   已存在模块；Phase 18 专门收口 Outbox、审批恢复、票据绑定、SSE/监控与 trusted-host Router。
 - 不要声称未装配模块已从主服务可达，也不要把 mock、专项测试或历史报告写成当前生产验证。
