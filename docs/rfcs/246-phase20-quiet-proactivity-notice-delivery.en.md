@@ -7,7 +7,7 @@ description: "Phase 20 proposal: deterministic salience gating, Inbox/deferred f
 
 - Proposal Name: `phase20_quiet_proactivity_notice_delivery`
 - Start Date: 2026-12-18
-- RFC PR: [dubbogo/nature#246](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#246](https://github.com/dubbogo/nature/pull/246)
 - Tracking Issue: [dubbogo/nature#220](https://github.com/dubbogo/nature/issues/220)
 
 # Summary
