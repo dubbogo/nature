@@ -89,6 +89,8 @@ pub enum GateDecision {
 | 3 | 阈值 | `salience < threshold`（默认 60，`>=` 通过） | `Inbox{BelowThreshold}` |
 | 4 | 静默时段（仅非紧急） | `local_time ∈ [start, end)`，默认 23:00～08:00 | `Deferred{QuietHours, deliver_after = 区间结束}` |
 | 5 | 日配额（仅非紧急） | 本地当日已 `dispatch` 的非紧急 Notice `>= daily_quota`（默认 3） | `Deferred{DailyQuota, deliver_after = 下一本地日 00:00 且不在静默时段}` |
+| 6 | 通道 | 未配置任何 `
+otice_channels`（Phase 20 默认） | `Inbox{NoChannel}`，Intent 留在 Inbox 供人工阅读 |
 
 - 紧急信号跳过冷却、阈值、静默与配额（`delta = 100` 已超过阈值），但**永远**受严格去重约束。
 - 阈值通过即“消费”显著度：生成 Intent 时该主题 `salience` 归零、`last_notice_at = now`，
@@ -206,7 +208,7 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 
 ## 7. Inbox 接口与人工操作
 
-- 在现有可信宿主 HTTP API 上新增只读 `GET /inbox`（分页、按 `created_at_millis` 倒序），
+- 在主服务 Task HTTP API（Phase 13 的 Axum router）上新增只读 `GET /inbox`（分页、按 `created_at_millis` 倒序），
   以及 `POST /inbox/{intent_id}/close` 与 `POST /inbox/{intent_id}/ignore`；
   `ignore` 使主题 `ignore_count + 1` 并把 Intent 置 `closed`，不创建 Operation。
 - Phase 20 不新增 Notice 核验端点；`notice_operation_reviews` 的写入复用现有核验 API 形态，

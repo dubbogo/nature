@@ -97,6 +97,8 @@ pub enum GateDecision {
 | 3 | Threshold | `salience < threshold` (default 60, `>=` passes) | `Inbox{BelowThreshold}` |
 | 4 | Quiet hours (non-urgent only) | `local_time ∈ [start, end)`, default 23:00–08:00 | `Deferred{QuietHours, deliver_after = end of interval}` |
 | 5 | Daily quota (non-urgent only) | non-urgent notices `dispatched` on the local day `>= daily_quota` (default 3) | `Deferred{DailyQuota, deliver_after = next local 00:00 outside quiet hours}` |
+| 6 | Channel | no `
+otice_channels` configured (the Phase 20 default) | `Inbox{NoChannel}`; the Intent stays in the Inbox for manual reading |
 
 - Urgent signals skip cooldown, threshold, quiet hours and quota (`delta = 100` already exceeds the
   threshold) but are **always** subject to strict dedup.
@@ -227,7 +229,7 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 
 ## 7. Inbox API and manual actions
 
-- Add a read-only `GET /inbox` (paginated, `created_at_millis` descending) plus
+- Add a read-only `GET /inbox` (paginated, `created_at_millis` descending) on the main-service Task HTTP API (the Phase 13 Axum router), plus
   `POST /inbox/{intent_id}/close` and `POST /inbox/{intent_id}/ignore` to the existing trusted-host
   HTTP API; `ignore` increments the topic's `ignore_count`, closes the Intent and creates no
   Operation.
