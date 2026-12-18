@@ -58,10 +58,14 @@ fn is_general_category_removed(char: char) -> bool {
 }
 
 /// Consumes a CSI sequence starting at `index` (the byte after the introducer).
-/// Returns the index just past its final byte, or the end of the text when unterminated.
+/// Returns the index just past its final byte, or the end of the text when unterminated. CAN /
+/// SUB cancel the sequence; an embedded `ESC` aborts it and is left for the caller.
 fn skip_csi(chars: &[char], mut index: usize) -> usize {
     while index < chars.len() {
         let char = chars[index];
+        if char == ESC {
+            break;
+        }
         index += 1;
         if CANCEL.contains(&char) {
             break;
@@ -89,9 +93,9 @@ fn skip_string(chars: &[char], mut index: usize, bel_terminates: bool) -> usize 
                 index += 1;
                 break;
             }
-            if index >= chars.len() {
-                break;
-            }
+            // Any other ESC aborts the string and starts a new sequence.
+            index -= 1;
+            break;
         }
     }
     index
@@ -222,6 +226,14 @@ mod tests {
         assert_eq!(sanitise_headline("a\u{1b}\u{7}cb"), "ab");
         assert_eq!(sanitise_headline("a\u{1b}(\u{8}Bb"), "ab");
         assert_eq!(sanitise_headline("a\u{1b}\u{7}\u{1b}[31mb"), "ab");
+    }
+
+    #[test]
+    fn an_embedded_esc_aborts_a_sequence_and_starts_a_new_one() {
+        assert_eq!(sanitise_headline("a\u{1b}[31\u{1b}[2Jb"), "ab");
+        assert_eq!(sanitise_headline("a\u{1b}]0;x\u{1b}[2Jb"), "ab");
+        assert_eq!(sanitise_headline("a\u{1b}[31\u{1b}"), "a");
+        assert_eq!(sanitise_headline("a\u{1b}]0;x\u{1b}"), "a");
     }
 
     #[test]
