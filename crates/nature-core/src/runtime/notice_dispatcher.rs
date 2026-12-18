@@ -148,7 +148,9 @@ impl NoticeGate {
                 source_id: source_id.as_str().to_string(),
                 signal_key: signal.key.clone(),
                 content_digest: signal.content_digest,
-                headline: signal.headline.clone(),
+                headline: crate::kernel::notice_headline::sanitise_notice_headline(
+                    &signal.headline,
+                ),
                 topic_id: topic_id(source_id.as_str(), topic_path)
                     .as_str()
                     .to_string(),

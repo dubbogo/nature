@@ -12,6 +12,7 @@
 pub mod context_budget;
 pub mod effort_router;
 pub mod json_digest;
+pub mod notice_headline;
 pub mod permission;
 pub mod retention_audit;
 pub mod routing;

@@ -231,10 +231,10 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 
 ## 7. Inbox API and manual actions
 
-- Add a read-only `GET /inbox` (paginated, `created_at_millis` descending) on the main-service Task HTTP API (the Phase 13 Axum router), plus
-  `POST /inbox/{intent_id}/close` and `POST /inbox/{intent_id}/ignore` to the existing trusted-host
-  HTTP API; `ignore` increments the topic's `ignore_count`, closes the Intent and creates no
-  Operation.
+- Add a read-only `GET /inbox` (paginated, `created_at_millis` descending) on the main-service
+  Task HTTP API (the Phase 13 Axum router), together with
+  `POST /inbox/{intent_id}/close` and `POST /inbox/{intent_id}/ignore`; `ignore` increments the
+  topic's `ignore_count`, closes the Intent and creates no Operation.
 - Phase 20 adds no notice-review endpoint; writes to `notice_operation_reviews` reuse the existing
   review API shape and ship with the first channel RFC.
 
@@ -296,7 +296,11 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 
 # Amendments
 
-- v2 (2026-12-19): §5(4) clarifies that `ManuallyClosed` closes the Intent with no new attempt,
-   consistent with the spec §12 rule that `Unknown` is never replayed automatically.
-
 - v1 (2026-12-18): initial proposal.
+- v2 (2026-12-19): §5(4) clarifies that `ManuallyClosed` closes the Intent with no new attempt,
+  consistent with the spec §12 rule that `Unknown` is never replayed automatically.
+- v3 (2026-12-19): §7 — the three Inbox routes ship under the Task API prefix
+  (`/api/inbox`, `/api/inbox/{intent_id}/close`, `/api/inbox/{intent_id}/ignore`) on the main
+  service, which has no authenticator; the English text wrongly sent the writes to the
+  trusted-host API and now matches the Chinese original. `close` / `ignore` are idempotent and
+  answer `404 inbox_not_found` for intents that are not Inbox facts.

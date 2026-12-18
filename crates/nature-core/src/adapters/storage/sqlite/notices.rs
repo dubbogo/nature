@@ -11,8 +11,9 @@ use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::notices::{
-    GateApplyOutcome, GateDecision, GateInput, GateWrite, NoticeOperation, NoticeRepository,
-    NoticeReview, NoticeReviewOutcome, QuotaGuard, TopicState, Urgency,
+    GateApplyOutcome, GateDecision, GateInput, GateWrite, INBOX_MAX_PAGE_SIZE, InboxAction,
+    InboxCursor, InboxEntry, InboxPage, NoticeOperation, NoticeRepository, NoticeReview,
+    NoticeReviewOutcome, QuotaGuard, TopicState, Urgency,
 };
 use crate::contracts::signals::{ExternalSignal, SignalSourceId};
 use crate::kernel::json_digest::canonical_sha256;
@@ -743,6 +744,173 @@ impl NoticeRepository for SqliteNoticeRepository {
         .await
         .map_err(busy_as_conflict)?;
         u64::try_from(count).map_err(|_| corrupted("notice unknown count is invalid"))
+    }
+
+    async fn list_inbox(
+        &self,
+        before: Option<&InboxCursor>,
+        limit: u32,
+    ) -> Result<InboxPage, StorageError> {
+        let limit = limit.clamp(1, INBOX_MAX_PAGE_SIZE);
+        let mut rows = match before {
+            None => {
+                sqlx::query_as::<_, InboxRow>(
+                    "SELECT intent_id, topic_id, urgency, headline, reason, state, \
+                     created_at_millis FROM notice_intents WHERE state = 'inbox' \
+                     ORDER BY created_at_millis DESC, intent_id DESC LIMIT ?",
+                )
+                .bind(i64::from(limit) + 1)
+                .fetch_all(&self.pool)
+                .await
+            }
+            Some(cursor) => {
+                sqlx::query_as::<_, InboxRow>(
+                    "SELECT intent_id, topic_id, urgency, headline, reason, state, \
+                     created_at_millis FROM notice_intents WHERE state = 'inbox' \
+                     AND (created_at_millis < ? \
+                          OR (created_at_millis = ? AND intent_id < ?)) \
+                     ORDER BY created_at_millis DESC, intent_id DESC LIMIT ?",
+                )
+                .bind(cursor.created_at_millis)
+                .bind(cursor.created_at_millis)
+                .bind(&cursor.intent_id)
+                .bind(i64::from(limit) + 1)
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
+        .map_err(busy_as_conflict)?;
+        let has_more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let next = has_more.then(|| {
+            let last = rows.last().expect("a page with more rows is not empty");
+            InboxCursor {
+                created_at_millis: last.6,
+                intent_id: last.0.clone(),
+            }
+        });
+        let entries = rows
+            .iter()
+            .map(InboxEntry::try_from)
+            .collect::<Result<_, _>>()?;
+        Ok(InboxPage { entries, next })
+    }
+
+    async fn resolve_inbox_intent(
+        &self,
+        intent_id: &str,
+        action: InboxAction,
+        now_millis: i64,
+    ) -> Result<InboxEntry, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let not_found = || StorageError::NotFound {
+            entity: "notice inbox intent".to_string(),
+            id: intent_id.to_string(),
+        };
+        let row = sqlx::query_as::<_, InboxRow>(
+            "SELECT intent_id, topic_id, urgency, headline, reason, state, created_at_millis \
+             FROM notice_intents WHERE intent_id = ?",
+        )
+        .bind(intent_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .ok_or_else(not_found)?;
+        if row.5 == "closed" {
+            // Idempotent: a second close or ignore changes nothing, in particular it never
+            // raises `ignore_count` again.
+            tx.commit().await.map_err(busy_as_conflict)?;
+            return InboxEntry::try_from(&row);
+        }
+        if row.5 != "inbox" {
+            return Err(not_found());
+        }
+        let closed = sqlx::query(
+            "UPDATE notice_intents SET state = 'closed', updated_at_millis = ? \
+             WHERE intent_id = ? AND state = 'inbox'",
+        )
+        .bind(now_millis)
+        .bind(intent_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if closed != 1 {
+            return Err(precondition(format!(
+                "notice intent {intent_id} changed while being closed"
+            )));
+        }
+        let (event_kind, ignored) = match action {
+            InboxAction::Close => ("inbox_closed", false),
+            InboxAction::Ignore => {
+                let raised = sqlx::query(
+                    "UPDATE notice_topics SET ignore_count = ignore_count + 1, \
+                     updated_at_millis = ? WHERE topic_id = ? AND ignore_count < 4294967295",
+                )
+                .bind(now_millis)
+                .bind(&row.1)
+                .execute(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?
+                .rows_affected();
+                if raised != 1 {
+                    return Err(precondition(format!(
+                        "notice topic {} cannot record another ignore",
+                        row.1
+                    )));
+                }
+                ("inbox_ignored", true)
+            }
+        };
+        // Events carry identifiers only; the headline never leaves the Inbox response.
+        let payload = serde_json::json!({
+            "intent_id": intent_id,
+            "topic_id": row.1,
+            "ignored": ignored,
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO notice_events \
+             (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+             VALUES (?, ?, NULL, ?, ?, ?)",
+        )
+        .bind(format!("{event_kind}-{intent_id}"))
+        .bind(intent_id)
+        .bind(event_kind)
+        .bind(&payload)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        let mut closed_row = row;
+        closed_row.5 = "closed".to_string();
+        InboxEntry::try_from(&closed_row)
+    }
+}
+
+/// `(intent_id, topic_id, urgency, headline, reason, state, created_at_millis)`.
+type InboxRow = (String, String, String, String, String, String, i64);
+
+impl TryFrom<&InboxRow> for InboxEntry {
+    type Error = StorageError;
+
+    fn try_from(row: &InboxRow) -> Result<Self, Self::Error> {
+        let urgency = match row.2.as_str() {
+            "normal" => Urgency::Normal,
+            "urgent" => Urgency::Urgent,
+            _ => return Err(corrupted("notice intent urgency is invalid")),
+        };
+        Ok(InboxEntry {
+            intent_id: row.0.clone(),
+            topic_id: row.1.clone(),
+            urgency,
+            // Rows written before the notice DLP existed are sanitised on the way out as well.
+            headline: crate::kernel::notice_headline::sanitise_notice_headline(&row.3),
+            reason: row.4.clone(),
+            state: row.5.clone(),
+            created_at_millis: row.6,
+        })
     }
 }
 

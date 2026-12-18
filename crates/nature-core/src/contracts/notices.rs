@@ -261,6 +261,80 @@ pub trait NoticeRepository: Send + Sync {
 
     /// Number of persisted `Unknown` operations.
     async fn unknown_count(&self) -> Result<u64, StorageError>;
+
+    /// Lists Inbox intents newest first, strictly before `before` when a cursor is given.
+    ///
+    /// Only intents in the `inbox` state are user-visible Inbox facts; `limit` is clamped to
+    /// [`INBOX_MAX_PAGE_SIZE`] by the adapter.
+    async fn list_inbox(
+        &self,
+        before: Option<&InboxCursor>,
+        limit: u32,
+    ) -> Result<InboxPage, StorageError>;
+
+    /// Applies a manual action to one Inbox intent inside a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Enforcement point: `Ignore` raises the topic `ignore_count` exactly once and writes no
+    /// Operation; a repeated action on an already closed intent changes nothing. Returns
+    /// `StorageError::NotFound` when the intent does not exist or is not an Inbox fact.
+    async fn resolve_inbox_intent(
+        &self,
+        intent_id: &str,
+        action: InboxAction,
+        now_millis: i64,
+    ) -> Result<InboxEntry, StorageError>;
+}
+
+/// Largest Inbox page an adapter may return.
+pub const INBOX_MAX_PAGE_SIZE: u32 = 200;
+
+/// Default Inbox page size when the caller sends no `limit`.
+pub const INBOX_DEFAULT_PAGE_SIZE: u32 = 50;
+
+/// Manual action on an Inbox entry (RFC 0246 section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxAction {
+    /// Closes the Intent without touching the topic.
+    Close,
+    /// Closes the Intent and raises the topic `ignore_count`; no Operation is created.
+    Ignore,
+}
+
+/// One Inbox intent as shown to the user; `headline` is already notice-sanitised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxEntry {
+    /// Intent identifier.
+    pub intent_id: String,
+    /// Topic that produced the intent.
+    pub topic_id: String,
+    /// Configured urgency.
+    pub urgency: Urgency,
+    /// Notice-sanitised headline (RFC 0246 section 6).
+    pub headline: String,
+    /// Why the intent stayed in the Inbox.
+    pub reason: String,
+    /// `inbox` or `closed`.
+    pub state: String,
+    /// Creation time in epoch milliseconds.
+    pub created_at_millis: i64,
+}
+
+/// Keyset cursor for the next Inbox page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxCursor {
+    /// `created_at_millis` of the last returned entry.
+    pub created_at_millis: i64,
+    /// `intent_id` of the last returned entry.
+    pub intent_id: String,
+}
+
+/// One Inbox page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxPage {
+    /// Entries ordered by `created_at_millis` descending, then `intent_id` descending.
+    pub entries: Vec<InboxEntry>,
+    /// Cursor for the next page, absent when the Inbox is exhausted.
+    pub next: Option<InboxCursor>,
 }
 
 /// One conditional quiet-gate write over a caller-read topic snapshot.

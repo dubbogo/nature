@@ -11,12 +11,14 @@ use tokio_util::sync::CancellationToken;
 use crate::contracts::ports::{RuntimeMonitoring, ServiceHealth, TaskManagement};
 
 pub mod health_api;
+pub mod inbox_api;
 pub mod protocol;
 pub mod status_api;
 pub mod task_api;
 pub mod watchdog_api;
 
 pub use health_api::{health_router, service_router};
+pub use inbox_api::router as inbox_router;
 pub use protocol::{API_VERSION, TASK_API_SCHEMA};
 pub use status_api::status_router;
 pub use task_api::router as task_router;
@@ -61,6 +63,15 @@ impl ServiceRouter {
     /// authorization check, and the composition root has none to offer.
     pub fn with_trusted_host_routes(mut self, routes: Router) -> Self {
         self.router = self.router.merge(routes);
+        self
+    }
+
+    /// Adds the Phase 20 Inbox routes over the notice ledger.
+    pub fn with_inbox(
+        mut self,
+        notices: Arc<dyn crate::contracts::notices::NoticeRepository>,
+    ) -> Self {
+        self.router = self.router.merge(inbox_router(notices));
         self
     }
 
