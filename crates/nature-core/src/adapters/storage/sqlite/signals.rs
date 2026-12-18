@@ -116,6 +116,11 @@ impl SignalRepository for SqliteSignalRepository {
             .map_err(|error| StorageError::PreconditionFailed {
                 reason: error.to_string(),
             })?;
+        if signals.iter().any(|signal| signal.source_id != *source_id) {
+            return Err(StorageError::PreconditionFailed {
+                reason: "signal.source_id differs from the committed source".to_string(),
+            });
+        }
         let mut inserted = 0_u64;
         let mut tx = begin_immediate(&self.pool).await?;
 
@@ -263,6 +268,19 @@ mod tests {
     #[tokio::test]
     async fn load_state_is_none_before_the_first_commit() {
         let (repository, _temp) = repository().await;
+        assert_eq!(repository.load_state(&source()).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn commit_rejects_signals_of_another_source() {
+        let (repository, _temp) = repository().await;
+        let mut foreign = signal("a", 1);
+        foreign.source_id = SignalSourceId::new("other").expect("valid id");
+        let error = repository
+            .commit_poll(&source(), &[foreign], &feed_commit(None))
+            .await
+            .expect_err("a signal of another source must not be stored here");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
         assert_eq!(repository.load_state(&source()).await, Ok(None));
     }
 
