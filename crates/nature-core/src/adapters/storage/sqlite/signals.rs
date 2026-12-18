@@ -172,33 +172,6 @@ impl SignalRepository for SqliteSignalRepository {
         }
         let mut inserted = 0_u64;
         let mut tx = begin_immediate(&self.pool).await?;
-        // Enforcement point (RFC 0229 A6): a reconfigured source (kind, root or feed URL changed
-        // under the same id) starts over, so its old file rows are cleared in the same transaction.
-        // Existing signals are kept and still deduplicated.
-        let previous = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-            "SELECT kind, root, feed_url FROM signal_source_state WHERE source_id = ?",
-        )
-        .bind(source_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(write_error)?;
-        let reconfigured = previous.is_some_and(|(kind, root, feed_url)| {
-            kind != commit.kind.as_str() || root != commit.root || feed_url != commit.feed_url
-        });
-        // A6 also clears the validators, body digest and continuation point of the previous
-        // configuration: the next poll of the reconfigured source is unconditional and starts a
-        // fresh baseline, whatever the poll that detected the change carried.
-        let (etag, last_modified, body_digest, resume_after) = if reconfigured {
-            (None, None, None, None)
-        } else {
-            (
-                commit.cursor.validators.etag.clone(),
-                commit.cursor.validators.last_modified.clone(),
-                commit.body_digest,
-                commit.cursor.resume_after.clone(),
-            )
-        };
-
         for signal in signals {
             let result = sqlx::query(
                 "INSERT INTO external_signals \
@@ -232,21 +205,21 @@ impl SignalRepository for SqliteSignalRepository {
         .bind(commit.kind.as_str())
         .bind(&commit.root)
         .bind(&commit.cursor.value)
-        .bind(etag)
-        .bind(last_modified)
-        .bind(resume_after)
+        .bind(&commit.cursor.validators.etag)
+        .bind(&commit.cursor.validators.last_modified)
+        .bind(&commit.cursor.resume_after)
         .bind(&commit.feed_url)
-        .bind(body_digest.map(|digest| digest_bytes(&digest)))
+        .bind(commit.body_digest.map(|digest| digest_bytes(&digest)))
         .bind(commit.last_polled_at_millis)
         .execute(&mut *tx)
         .await
         .map_err(write_error)?;
 
         // Enforcement point (RFC 0229 section 2): rows missing from the new table are removed only
-        // after a scan that started from the root and ran to completion (or after a
-        // reconfiguration). A scan that exhausted its budget or a continuation carries only the
-        // files it processed, so the untouched rows must survive.
-        if (commit.full_scan && commit.cursor.resume_after.is_none()) || reconfigured {
+        // after a scan that started from the root and ran to completion. A scan that exhausted its
+        // budget or a continuation carries only the files it processed, so the untouched rows
+        // must survive.
+        if commit.full_scan && commit.cursor.resume_after.is_none() {
             sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
                 .bind(source_id.as_str())
                 .execute(&mut *tx)
@@ -259,6 +232,22 @@ impl SignalRepository for SqliteSignalRepository {
 
         tx.commit().await.map_err(write_error)?;
         Ok(inserted)
+    }
+
+    async fn reset_state(&self, source_id: &SignalSourceId) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        sqlx::query("DELETE FROM signal_source_state WHERE source_id = ?")
+            .bind(source_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
+        sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
+            .bind(source_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
+        tx.commit().await.map_err(write_error)?;
+        Ok(())
     }
 }
 
@@ -741,7 +730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconfigured_source_clears_its_file_rows_but_keeps_signals() {
+    async fn reset_state_clears_the_source_but_keeps_signals() {
         let (repository, _temp) = repository().await;
         let source = source();
         let pool = repository.pool.clone();
@@ -757,55 +746,57 @@ mod tests {
             .await
             .expect("commit original root");
 
-        let mut moved = directory_commit();
-        moved.root = Some("/tmp/other".to_string());
-        moved.cursor.resume_after = Some("z.md".to_string());
         repository
-            .commit_poll(&source, &[signal("a", 1)], &moved)
+            .reset_state(&source)
             .await
-            .expect("baseline scan of the new root exhausts its budget");
-        let loaded = repository
-            .load_state(&source)
-            .await
-            .expect("load state")
-            .expect("state exists");
-        assert_eq!(loaded.root.as_deref(), Some("/tmp/other"));
-        assert_eq!(
-            loaded.cursor.resume_after, None,
-            "the continuation point resets"
-        );
+            .expect("reset a reconfigured source");
+        assert_eq!(repository.load_state(&source).await, Ok(None));
         let stale: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'old.md'",
         )
         .fetch_one(&pool)
         .await
         .expect("count old rows");
-        assert_eq!(stale, 0, "file rows of the previous root are cleared");
+        assert_eq!(
+            stale, 0,
+            "file rows of the previous configuration are cleared"
+        );
         let signals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_signals")
             .fetch_one(&pool)
             .await
             .expect("count signals");
-        assert_eq!(
-            signals, 1,
-            "signals of the old configuration are kept and deduplicated"
-        );
+        assert_eq!(signals, 1, "signals of the old configuration are kept");
     }
 
     #[tokio::test]
-    async fn reconfigured_feed_drops_the_previous_validators_and_body_digest() {
+    async fn reset_state_is_idempotent_for_an_unknown_source() {
+        let (repository, _temp) = repository().await;
+        repository
+            .reset_state(&source())
+            .await
+            .expect("reset a source that never committed");
+        assert_eq!(repository.load_state(&source()).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn first_poll_after_reset_persists_its_own_state_unchanged() {
         let (repository, _temp) = repository().await;
         let source = source();
         repository
             .commit_poll(&source, &[signal("a", 1)], &feed_commit(Some("\"old\"")))
             .await
             .expect("commit original URL");
+        repository
+            .reset_state(&source)
+            .await
+            .expect("reset the reconfigured source");
 
         let mut moved = feed_commit(Some("\"new\""));
         moved.feed_url = Some("https://other.example.com/feed.json".to_string());
         repository
             .commit_poll(&source, &[], &moved)
             .await
-            .expect("commit new URL");
+            .expect("commit the first unconditional poll of the new URL");
         let loaded = repository
             .load_state(&source)
             .await
@@ -815,7 +806,11 @@ mod tests {
             loaded.feed_url.as_deref(),
             Some("https://other.example.com/feed.json")
         );
-        assert!(loaded.cursor.validators.is_empty(), "validators are reset");
-        assert_eq!(loaded.body_digest, None, "the body digest is reset");
+        assert_eq!(
+            loaded.cursor.validators.etag.as_deref(),
+            Some("\"new\""),
+            "the validators of the new upstream are persisted"
+        );
+        assert_eq!(loaded.body_digest, Some([9; 32]));
     }
 }
