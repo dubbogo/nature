@@ -390,10 +390,16 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
 - **A3（§2、§6）Windows 目录源。** 原文要求“相对父目录句柄打开 + 比对卷序列号与文件索引”，
   但 Rust 1.95 的标准库在 Windows 上没有相对目录句柄的打开，`file_index` /
   `volume_serial_number` 仍是 unstable（`windows_by_handle`），用标准库做不到。
-  `windows-sys` 可以做到，但其 API 全部是 `unsafe`，而本仓库禁止 `unsafe`。
+  `windows-sys` 暴露了所需的底层 Win32 API，但调用这些 FFI 函数必须写 `unsafe` 块，
+  而本仓库禁止在应用代码中写 `unsafe`，所以这些调用必须封装在一个经过审计的安全抽象之后。
   因此 Windows 一侧改用一个经过审计的、能力式（capability-based）的目录抽象，提供句柄相对
-  打开、不跟随重解析点与文件身份读取且不需要调用方写 `unsafe`；候选为 `cap-std`。
-  落地前必须先做最小 Spike 核实其 API、依赖面与 Windows 行为并记录核实日期。
+  打开、不跟随重解析点与文件身份读取且不需要调用方写 `unsafe`；`cap-std` 只是**候选**，
+  不是已接受的实现：目录能力约束不等于拒绝一切重解析点，其 `MetadataExt` 只在 Unix 上
+  实现，不能由此推断它满足 Windows 的三项能力。
+  落地前必须先做最小 Spike，用安全的公开 API 实际演示句柄相对打开、对替换进来的重解析点
+  的拒绝、以及卷序列号 + 文件索引的身份比对，列出所用的确切 API 与依赖并记录核实日期；
+  在“一个直接依赖”的约束内做不到时改选另一个经过审计的抽象。三项能力全部演示之前，
+  Windows 目录源视为未支持。
   这构成对“不新增 crate”的唯一例外：允许新增**一个仅 Windows 生效**的直接依赖，
   必须在同一个 PR 内更新根 `phase`、`PHASE_SCOPES`、allow / deny 语料与规格 §15.2。
   在该抽象落地之前，Windows 上的目录源在启动时即返回 `InvalidConfig`；这只是临时状态，
@@ -402,21 +408,36 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   `tokio::time::timeout`），每跳的 `RequestBuilder::timeout` 与连接超时作为兜底。
 - **A5（§3.3、§4）持续失败的源。** 按配置间隔重试，不退避、不挂起，保留最后一次已提交
   状态，每次只记录错误分类。与固定轮询模型一致，不引入额外状态机。
-- **A6（§5）源配置变更。** `signal_source_state` 增加 `kind` 与 `root` 两列。启动时配置的
-  类型、规范根或 Feed URL 与持久化值不一致，就清空游标、校验器、响应体摘要、`resume_after`
-  与该源的文件行，按全新源处理。
+- **A6（§5）源配置变更。** `signal_source_state` 增加 `kind` 与 `root` 两列。“规范根”的
+  定义：只解析祖先路径分量（词法归一化 + 解析祖先上的符号链接），**保留最终分量**交给
+  §2 的不跟随打开检查；最终分量是符号链接 / 重解析点时在持久化根身份之前就以
+  `InvalidConfig` 拒绝。持久化与比较使用该次成功打开得到的路径原文（各平台原生形式），
+  不做大小写折叠或 Unicode 归一化。启动时配置的类型、规范根或 Feed URL 与持久化值不一致，
+  就清空游标、校验器、响应体摘要、`resume_after` 与该源的文件行，按全新源做基线扫描。
+  这只重置轮询状态：`external_signals` 里已有的行保留，`source_id` 不变，因此主键
+  `(source_id, key, content_digest)` 已存在的信号仍然去重、不会再次落盘；要让同样的内容
+  重新产生信号，必须换一个新的 `source_id`。
 - **A7（§7）配置面。** 配置文件新增 `[[signal_sources]]`：`id`、`kind`、类型相关参数与
   每源限额；`id` 必须匹配 `[a-z0-9_-]{1,64}` 且唯一。启动失败的错误包含 `id` 与字段名，
   不包含字段值（路径与 URL 可能敏感）。
-- **A8（§7）清洗。** `headline` 去掉控制字符、换行与终端转义序列后，再按 UTF-8 边界截断到
-  512 字节；日志只出现已校验的 `id`、类型化计数与错误分类。
+- **A8（§7）清洗。** `headline` 按固定顺序处理，以便测试可确定：先移除完整的 ECMA-48
+  终端控制序列（CSI、OSC、DCS、SOS、PM、APC，终止符为 BEL 或 ST），再移除其余所有
+  General Category 为 `Cc`、`Zl`、`Zp` 的字符，最后按 UTF-8 边界（不拆分码点）截断到
+  512 字节。日志只出现已校验的 `id`、类型化计数与错误分类。
 - **A9（§3.4）摘要算法。** Feed 条目摘要使用仓库现有的 Canonical JSON（`kernel/json_digest`）
   对完整条目对象计算，不直接对任意序列化结果哈希。
 - **A10（§8）新增测试。** `unchanged_response_persists_new_validators`、
   `root_or_kind_change_resets_state`、`case_only_rename_is_a_new_signal_if_key_differs`
   （`cfg(target_os = "macos")`，依赖默认 APFS 的大小写不敏感）、
   `non_utf8_name_is_skipped`、`whole_redirect_chain_exceeds_deadline_is_timeout`、
-  `failing_source_retries_at_fixed_interval`，以及 Windows 句柄相对打开的身份比对用例。
+  `failing_source_retries_at_fixed_interval`。Windows 侧分两段：抽象落地前
+  `windows_directory_source_is_invalid_config_until_supported`；落地后
+  `windows_opens_relative_to_root_handle`、
+  `windows_reparse_point_substituted_after_stat_is_rejected`、
+  `windows_file_replaced_between_stat_and_open_is_rejected`、
+  `windows_unchanged_volume_serial_and_file_index_is_accepted`、
+  `windows_changed_volume_serial_or_file_index_is_rejected`
+  （均 `cfg(target_os = "windows")`）。
 - **A11（§8）平台证据。** 普通 PR 的 CI test job 只在 Ubuntu 上运行；macOS 证据来自手动
   触发的 `workflow_dispatch`（输入 `runner = macos-latest`）并在验收记录里注明运行链接；
   Windows 不在 CI 中，证据来自本机运行并注明。未运行的平台写 `NOT_RUN`，不得写成 PASS。

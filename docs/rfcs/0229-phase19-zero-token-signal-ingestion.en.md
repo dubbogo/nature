@@ -450,11 +450,19 @@ implementation PRs.
   directory handle and compare volume serial number and file index", but the Rust 1.95 standard
   library has no open relative to a directory handle on Windows, and `file_index` /
   `volume_serial_number` are still unstable (`windows_by_handle`); it cannot be done with std.
-  `windows-sys` can, but its API is entirely `unsafe`, and this repository forbids `unsafe`.
-  The Windows side therefore uses an audited, capability-based directory abstraction that offers
-  handle-relative opening, no-follow semantics and file identity without callers writing `unsafe`;
-  the candidate is `cap-std`. A minimal spike must verify its API, dependency surface and Windows
-  behaviour before it is adopted, with the verification date recorded. This is the only exception
+  `windows-sys` exposes the required low-level Win32 APIs, but calling those FFI functions requires
+  `unsafe` blocks, and this repository forbids `unsafe` in application code, so the calls must sit
+  behind an audited safe abstraction. The Windows side therefore uses an audited, capability-based
+  directory abstraction that offers handle-relative opening, no-follow semantics and file identity
+  without callers writing `unsafe`; `cap-std` is a **candidate**, not an accepted implementation:
+  directory capability confinement is not the rejection of every reparse point, and its
+  `MetadataExt` is implemented on Unix only, so nothing may be inferred about the three Windows
+  capabilities from it. A minimal spike must demonstrate, through safe public APIs, handle-relative
+  opening, rejection of a substituted reparse point and identity comparison by volume serial number
+  plus file index, list the exact APIs and dependencies used and record the verification date;
+  if this cannot be done within the one-direct-dependency constraint, another audited abstraction is
+  chosen instead. Until all three capabilities are demonstrated, directory sources on Windows count
+  as unsupported. This is the only exception
   to "no new crate": one **Windows-only** direct dependency may be added, and the same PR must
   update the root `phase`, `PHASE_SCOPES`, the allow / deny fixtures and spec §15.2.
   Until that abstraction lands, a directory source on Windows fails at startup with
@@ -466,17 +474,27 @@ implementation PRs.
 - **A5 (§3.3, §4) Persistently failing source.** Retry at the configured interval, with no backoff
   and no parking; keep the last committed state and record only the error class each time. This
   matches the fixed polling model and adds no state machine.
-- **A6 (§5) Source reconfiguration.** `signal_source_state` gains `kind` and `root` columns. When
-  the configured kind, canonical root or feed URL differs from the persisted value at startup, the
-  cursor, validators, body digest, `resume_after` and the file rows of that source are cleared and
-  the source is treated as new.
+- **A6 (§5) Source reconfiguration.** `signal_source_state` gains `kind` and `root` columns. The
+  "canonical root" is defined as: resolve the ancestor path components only (lexical normalisation
+  plus resolution of symlinks on ancestors) and **keep the final component** for the no-follow open
+  check of §2; when the final component is a symlink or reparse point it is rejected with
+  `InvalidConfig` before the root identity is persisted. The persisted and compared value is the
+  path text obtained from that successful open (platform-native form), without case folding or
+  Unicode normalisation. When the configured kind, canonical root or feed URL differs from the
+  persisted value at startup, the cursor, validators, body digest, `resume_after` and the file rows
+  of that source are cleared and the source starts a fresh baseline scan. This resets polling state
+  only: existing rows in `external_signals` are kept, `source_id` is unchanged, so a signal whose
+  primary key `(source_id, key, content_digest)` already exists is still deduplicated and not
+  written again; re-emitting the same content requires a new `source_id`.
 - **A7 (§7) Configuration surface.** The configuration file gains `[[signal_sources]]` with `id`,
   `kind`, kind-specific parameters and per-source limits; `id` must match `[a-z0-9_-]{1,64}` and be
   unique. A startup error names the `id` and the field, never the field value (paths and URLs may
   be sensitive).
-- **A8 (§7) Sanitisation.** `headline` has control characters, line breaks and terminal escape
-  sequences removed and is then truncated to 512 bytes on a UTF-8 boundary; logs contain only the
-  validated `id`, typed counters and the error class.
+- **A8 (§7) Sanitisation.** `headline` is processed in a fixed order so that tests are
+  deterministic: first complete ECMA-48 terminal control sequences (CSI, OSC, DCS, SOS, PM, APC,
+  terminated by BEL or ST) are removed, then every remaining character in General Category `Cc`,
+  `Zl` or `Zp`, and finally the result is truncated to 512 bytes on a UTF-8 boundary (no code point
+  is split). Logs contain only the validated `id`, typed counters and the error class.
 - **A9 (§3.4) Digest algorithm.** The feed entry digest uses the repository's existing Canonical
   JSON (`kernel/json_digest`) over the complete entry object; no arbitrary serialisation is hashed.
 - **A10 (§8) Added tests.** `unchanged_response_persists_new_validators`,
@@ -484,7 +502,14 @@ implementation PRs.
   (`cfg(target_os = "macos")`, relying on the case-insensitivity of default APFS),
   `non_utf8_name_is_skipped`,
   `whole_redirect_chain_exceeds_deadline_is_timeout`,
-  `failing_source_retries_at_fixed_interval`, and the Windows handle-relative identity cases.
+  `failing_source_retries_at_fixed_interval`. The Windows side has two stages: before the
+  abstraction lands, `windows_directory_source_is_invalid_config_until_supported`; after it lands,
+  `windows_opens_relative_to_root_handle`,
+  `windows_reparse_point_substituted_after_stat_is_rejected`,
+  `windows_file_replaced_between_stat_and_open_is_rejected`,
+  `windows_unchanged_volume_serial_and_file_index_is_accepted` and
+  `windows_changed_volume_serial_or_file_index_is_rejected`
+  (all `cfg(target_os = "windows")`).
 - **A11 (§8) Platform evidence.** The CI test job of an ordinary pull request runs on Ubuntu only;
   macOS evidence comes from a manually triggered `workflow_dispatch` (input
   `runner = macos-latest`) and the acceptance record links that run; Windows is not in CI, so its
