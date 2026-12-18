@@ -444,11 +444,13 @@ async fn poll_once(
                     reason: "304 for a request without conditional headers".to_string(),
                 });
             }
-            // A `304` may refresh the validators; when it carries none the saved ones stay.
-            let validators = if validators.is_empty() {
-                saved.validators
-            } else {
-                validators
+            // A `304` updates the header fields it carries (RFC 9110 §15.4.5): merge per
+            // field so a validator the response omitted is not dropped.
+            let validators = ConditionalValidators {
+                etag: validators.etag.or_else(|| saved.validators.etag.clone()),
+                last_modified: validators
+                    .last_modified
+                    .or_else(|| saved.validators.last_modified.clone()),
             };
             Ok(SourcePoll::Unchanged {
                 cursor: SourceCursor {
@@ -796,6 +798,17 @@ mod tests {
         let outcome = source(transport).poll(Some(&saved)).await.unwrap();
         assert_eq!(outcome.cursor().validators.etag.as_deref(), Some("\"v2\""));
         assert_eq!(outcome.cursor().value, "ab");
+
+        // A validator the 304 omits stays in the cursor.
+        let mut saved = saved;
+        saved.validators.last_modified = Some("Wed, 01 Jan 2025 00:00:00 GMT".to_string());
+        let transport = Scripted::new(vec![Step::Status(304, Some("\"v3\""))]);
+        let outcome = source(transport).poll(Some(&saved)).await.unwrap();
+        assert_eq!(outcome.cursor().validators.etag.as_deref(), Some("\"v3\""));
+        assert_eq!(
+            outcome.cursor().validators.last_modified,
+            saved.validators.last_modified
+        );
     }
 
     #[tokio::test]
