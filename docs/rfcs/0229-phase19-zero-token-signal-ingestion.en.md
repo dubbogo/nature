@@ -495,10 +495,26 @@ implementation PRs.
   `kind`, kind-specific parameters and per-source limits; `id` must match `[a-z0-9_-]{1,64}` and be
   unique. A startup error names the `id` and the field, never the field value (paths and URLs may
   be sensitive).
+- **A7a (§7) Configuration schema.** Each table entry has exactly these fields; no others exist:
+  - Common: `id` (string, `[a-z0-9_-]{1,64}`, unique) and `kind` (`"directory"` or `"feed"`).
+  - `kind = "directory"`: `root` (absolute path) is required; the optional limits are positive
+    integers defaulting to the values of §2: `max_files_per_poll = 10000`,
+    `max_file_bytes = 1048576`, `max_total_bytes = 67108864`,
+    `max_dir_entries_per_poll = 100000`, `max_depth = 16` (range `1..=64`).
+  - `kind = "feed"`: `feed_url` (validated per §3.3) is required; optional
+    `max_body_bytes = 1048576` (positive integer).
+  - The polling interval is not per source: the global `WatcherTiming.poll_interval` (§4) applies.
+  - A field inapplicable to the selected `kind` (e.g. `root` on a feed source), an unknown
+    field, a missing required field or an out-of-range value is rejected at startup with an error
+    naming the `id` and the field.
 - **A8 (§7) Sanitisation.** `headline` is processed in a fixed order so that tests are
   deterministic: first complete ECMA-48 terminal control sequences are removed, each recognised by
-  its own termination rule: CSI ends with a final byte in `0x40–0x7E`; OSC ends with BEL or ST;
-  DCS, SOS, PM and APC end with ST only; introducers are accepted both in 7-bit form (`ESC [`,
+  its own termination rule: CSI ends with a final byte in `0x40–0x7E`; OSC ends with ST (BEL is
+  additionally accepted as an OSC terminator for compatibility with common terminals, an explicit
+  compatibility extension and not an ECMA-48 requirement); DCS, SOS, PM and APC end with ST only;
+  every other `ESC` sequence (`ESC Fe` and `ESC nF` with intermediate bytes, e.g. `ESC c`,
+  `ESC ( B`) is consumed through its final byte in `0x30–0x7E`, never stripped of `ESC` alone
+  leaving the suffix behind; introducers are accepted both in 7-bit form (`ESC [`,
   `ESC ]`, …) and in 8-bit C1 form (the decoded `U+0080–U+009F`); a sequence still unterminated at
   the end of the string is removed together with its introducer. Then every remaining character in
   General Category `Cc`, `Zl` or `Zp` is removed, and finally the result is truncated to 512 bytes

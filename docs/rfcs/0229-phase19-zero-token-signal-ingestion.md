@@ -423,9 +423,21 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
 - **A7（§7）配置面。** 配置文件新增 `[[signal_sources]]`：`id`、`kind`、类型相关参数与
   每源限额；`id` 必须匹配 `[a-z0-9_-]{1,64}` 且唯一。启动失败的错误包含 `id` 与字段名，
   不包含字段值（路径与 URL 可能敏感）。
+- **A7a（§7）配置 schema。** 每个表项的字段固定如下，不存在未列出的字段：
+  - 共用：`id`（string，`[a-z0-9_-]{1,64}`，唯一）、`kind`（`"directory"` 或 `"feed"`）。
+  - `kind = "directory"`：必填 `root`（绝对路径）；可选限额均为正整数，缺省取 §2 的值：
+    `max_files_per_poll = 10000`、`max_file_bytes = 1048576`、`max_total_bytes = 67108864`、
+    `max_dir_entries_per_poll = 100000`、`max_depth = 16`（取值 `1..=64`）。
+  - `kind = "feed"`：必填 `feed_url`（§3.3 校验）；可选 `max_body_bytes = 1048576`（正整数）。
+  - 轮询间隔不属于单个源：沿用全局 `WatcherTiming.poll_interval`（§4）。
+  - 对所选 `kind` 不适用的字段（如 feed 源上的 `root`）、未知字段、缺失必填字段或越界值
+    都在启动时拒绝，错误包含 `id` 与字段名。
 - **A8（§7）清洗。** `headline` 按固定顺序处理，以便测试可确定：先移除完整的 ECMA-48
   终端控制序列，各序列按各自的终止规则识别——CSI 以 `0x40–0x7E` 的最终字节终止；OSC 以
-  BEL 或 ST 终止；DCS、SOS、PM、APC 只以 ST 终止；引入符同时接受 7 位形式
+  ST 终止（为兼容常见终端，另接受 BEL 作为 OSC 终止符，这是显式的兼容扩展，不是
+  ECMA-48 的要求）；DCS、SOS、PM、APC 只以 ST 终止；其余 `ESC` 序列（`ESC Fe` 与带
+  中间字节的 `ESC nF`，如 `ESC c`、`ESC ( B`）整个消费到 `0x30–0x7E` 的最终字节，不能只
+  删掉 `ESC` 留下后缀；引入符同时接受 7 位形式
   （`ESC [`、`ESC ]`…）与 8 位 C1 形式（解码后的 `U+0080–U+009F`）；到字符串末尾仍未
   终止的序列连同其引入符一并移除。然后移除其余所有 General Category 为 `Cc`、`Zl`、
   `Zp` 的字符，最后按 UTF-8 边界（不拆分码点）截断到 512 字节。日志只出现已校验的
