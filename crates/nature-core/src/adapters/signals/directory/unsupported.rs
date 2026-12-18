@@ -6,13 +6,35 @@
 
 use async_trait::async_trait;
 
-use super::DirectoryLimits;
+use super::{DirectoryLimits, ScanCounters};
 use crate::contracts::signals::{SignalSourceError, SignalSourcePort, SourceCursor, SourcePoll};
 
 /// A directory source cannot exist on this platform; the type is a placeholder.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DirectorySource {
-    _private: (),
+    _private: std::convert::Infallible,
+}
+
+impl DirectorySource {
+    /// No instance can be constructed on this platform.
+    pub fn root(&self) -> &str {
+        match self._private {}
+    }
+
+    /// No instance can be constructed on this platform.
+    pub fn limits(&self) -> &DirectoryLimits {
+        match self._private {}
+    }
+
+    /// No instance can be constructed on this platform.
+    pub fn counters(&self) -> ScanCounters {
+        match self._private {}
+    }
+
+    /// No instance can be constructed on this platform.
+    pub fn scan(&self, _cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
+        match self._private {}
+    }
 }
 
 #[async_trait]

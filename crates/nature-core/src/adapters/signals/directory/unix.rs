@@ -3,7 +3,7 @@
 
 //! Unix directory source (Linux and macOS, RFC 0229 A2).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
@@ -178,13 +178,22 @@ struct Candidate {
     dev: u64,
     ino: u64,
     len: u64,
-    mtime_millis: i64,
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryIdentity {
+    dev: u64,
+    ino: u64,
 }
 
 /// Result of opening and hashing one candidate.
 enum ReadOutcome {
     /// The file was hashed within both budgets.
-    Hashed { digest: [u8; 32], bytes: u64 },
+    Hashed {
+        digest: [u8; 32],
+        bytes: u64,
+        mtime_millis: i64,
+    },
     /// The file was skipped and counted; any bytes already read are still charged.
     Skipped { bytes: u64 },
     /// The remaining per-poll byte budget cannot hold this file; stop the scan here so the
@@ -203,7 +212,8 @@ impl DirectorySource {
         let resume_after = cursor.and_then(|cursor| cursor.resume_after.clone());
         let mut counters = ScanCounters::default();
         let mut candidates = Vec::new();
-        self.enumerate(&mut candidates, &mut counters)?;
+        let mut directories = HashMap::new();
+        self.enumerate(&mut candidates, &mut directories, &mut counters)?;
         // Byte order of the relative path, without locale, case folding or normalisation (A2).
         candidates.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
 
@@ -230,18 +240,28 @@ impl DirectorySource {
             }
             let remaining = self.inner.limits.max_total_bytes - total_bytes;
             let allowance = self.file_cap().min(remaining);
-            match self.read_candidate(candidate, &mut parents, &mut counters, allowance) {
-                ReadOutcome::Hashed { digest, bytes } => {
+            match self.read_candidate(
+                candidate,
+                &directories,
+                &mut parents,
+                &mut counters,
+                allowance,
+            ) {
+                ReadOutcome::Hashed {
+                    digest,
+                    bytes,
+                    mtime_millis,
+                } => {
                     total_bytes += bytes;
                     counters.files_read += 1;
                     manifest.push(candidate.rel_path.as_str());
                     files.push(SignalFileState {
                         rel_path: candidate.rel_path.clone(),
-                        mtime_millis: candidate.mtime_millis,
-                        len: candidate.len as i64,
+                        mtime_millis,
+                        len: bytes as i64,
                         digest,
                     });
-                    if candidate.len > 0 {
+                    if bytes > 0 {
                         signals.push(ExternalSignal {
                             source_id: self.inner.source_id.clone(),
                             key: candidate.rel_path.clone(),
@@ -308,9 +328,21 @@ impl DirectorySource {
     fn enumerate(
         &self,
         candidates: &mut Vec<Candidate>,
+        directories: &mut HashMap<String, DirectoryIdentity>,
         counters: &mut ScanCounters,
     ) -> Result<(), SignalSourceError> {
         let mut pending: VecDeque<(String, OwnedFd, usize)> = VecDeque::new();
+        let root_stat =
+            rustix::fs::fstat(&self.inner.anchor).map_err(|_| SignalSourceError::Transport {
+                reason: "root handle cannot be inspected".to_string(),
+            })?;
+        directories.insert(
+            String::new(),
+            DirectoryIdentity {
+                dev: root_stat.st_dev,
+                ino: root_stat.st_ino,
+            },
+        );
         // `Dir::read_from` opens an independent descriptor of "." relative to this one, so
         // consecutive polls never share a directory-stream offset.
         let root = duplicate(&self.inner.anchor).map_err(|_| SignalSourceError::Transport {
@@ -362,7 +394,6 @@ impl DirectorySource {
                         dev: stat.st_dev,
                         ino: stat.st_ino,
                         len: stat.st_size.max(0) as u64,
-                        mtime_millis: stat_millis(&stat),
                     }),
                     FileType::Directory => {
                         if depth + 1 > self.inner.limits.max_depth {
@@ -370,8 +401,20 @@ impl DirectorySource {
                                 reason: "directory depth exceeds max_depth".to_string(),
                             });
                         }
-                        match open_child(&directory, name, OFlags::DIRECTORY) {
-                            Ok(child) => pending.push_back((rel_path, child, depth + 1)),
+                        match open_child(&directory, name, OFlags::DIRECTORY).and_then(|child| {
+                            verify_identity(&child, stat.st_dev, stat.st_ino)?;
+                            Ok(child)
+                        }) {
+                            Ok(child) => {
+                                directories.insert(
+                                    rel_path.clone(),
+                                    DirectoryIdentity {
+                                        dev: stat.st_dev,
+                                        ino: stat.st_ino,
+                                    },
+                                );
+                                pending.push_back((rel_path, child, depth + 1));
+                            }
                             Err(_) => counters.skipped_special += 1,
                         }
                     }
@@ -391,6 +434,7 @@ impl DirectorySource {
     fn read_candidate(
         &self,
         candidate: &Candidate,
+        directories: &HashMap<String, DirectoryIdentity>,
         parents: &mut ParentCache,
         counters: &mut ScanCounters,
         allowance: u64,
@@ -403,7 +447,7 @@ impl DirectorySource {
         if candidate.len > allowance {
             return ReadOutcome::Budget;
         }
-        let parent = match parents.open(&self.inner.anchor, &candidate.parent) {
+        let parent = match parents.open(&self.inner.anchor, &candidate.parent, directories) {
             Ok(parent) => parent,
             Err(_) => {
                 counters.skipped_special += 1;
@@ -435,11 +479,10 @@ impl DirectorySource {
         let mut buffer = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
-            // One probe byte past the allowance proves the file no longer fits; it is charged
-            // to the poll budget like any other byte. Saturating arithmetic and the clamp keep
-            // huge configured limits and 32-bit `usize` safe.
-            let probe = allowance.saturating_add(1).saturating_sub(total);
-            let want = usize::try_from(probe)
+            // Never read beyond either budget. The final metadata check detects growth without
+            // consuming a probe byte that the poll cannot account for.
+            let remaining = allowance - total;
+            let want = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
                 .min(buffer.len());
             if want == 0 {
@@ -449,14 +492,6 @@ impl DirectorySource {
                 Ok(0) => break,
                 Ok(count) => {
                     total += count as u64;
-                    if total > allowance {
-                        // The file grew after the metadata check; it is not hashed in part.
-                        if allowance < file_cap {
-                            return ReadOutcome::Budget;
-                        }
-                        counters.skipped_too_large += 1;
-                        return ReadOutcome::Skipped { bytes: total };
-                    }
                     hasher.update(&buffer[..count]);
                 }
                 Err(rustix::io::Errno::INTR) => continue,
@@ -466,9 +501,34 @@ impl DirectorySource {
                 }
             }
         }
+        let final_stat = match rustix::fs::fstat(&file) {
+            Ok(stat) => stat,
+            Err(_) => {
+                counters.skipped_special += 1;
+                return ReadOutcome::Skipped { bytes: total };
+            }
+        };
+        let final_len = final_stat.st_size.max(0) as u64;
+        if final_len > allowance {
+            if allowance < file_cap {
+                return ReadOutcome::Budget;
+            }
+            counters.skipped_too_large += 1;
+            return ReadOutcome::Skipped { bytes: total };
+        }
+        if final_len != total
+            || final_stat.st_dev != candidate.dev
+            || final_stat.st_ino != candidate.ino
+            || final_stat.st_mtime != stat.st_mtime
+            || final_stat.st_mtime_nsec != stat.st_mtime_nsec
+        {
+            counters.skipped_special += 1;
+            return ReadOutcome::Skipped { bytes: total };
+        }
         ReadOutcome::Hashed {
             digest: hasher.finalize().into(),
             bytes: total,
+            mtime_millis: stat_millis(&final_stat),
         }
     }
 }
@@ -481,15 +541,29 @@ struct ParentCache {
 }
 
 impl ParentCache {
-    fn open(&mut self, anchor: &OwnedFd, parent: &str) -> std::io::Result<OwnedFd> {
+    fn open(
+        &mut self,
+        anchor: &OwnedFd,
+        parent: &str,
+        directories: &HashMap<String, DirectoryIdentity>,
+    ) -> std::io::Result<OwnedFd> {
         if self.prefix.as_deref() != Some(parent) {
             let mut chain = Vec::new();
             let mut current = duplicate(anchor)?;
             if !parent.is_empty() {
+                let mut prefix = String::new();
                 for component in parent.split('/') {
                     let name = CString::new(component)
                         .map_err(|_| std::io::Error::other("invalid component"))?;
                     current = open_child(&current, &name, OFlags::DIRECTORY)?;
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(component);
+                    let expected = directories
+                        .get(&prefix)
+                        .ok_or_else(|| std::io::Error::other("unknown parent directory"))?;
+                    verify_identity(&current, expected.dev, expected.ino)?;
                     chain.push(duplicate(&current)?);
                 }
             } else {
@@ -517,6 +591,18 @@ fn open_child(directory: impl AsFd, name: &CStr, extra: OFlags) -> std::io::Resu
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | extra,
         Mode::empty(),
     )?)
+}
+
+fn verify_identity(
+    directory: impl AsFd,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> std::io::Result<()> {
+    let actual = rustix::fs::fstat(directory)?;
+    if actual.st_dev != expected_dev || actual.st_ino != expected_ino {
+        return Err(std::io::Error::other("directory identity changed"));
+    }
+    Ok(())
 }
 
 fn stat_millis(stat: &Stat) -> i64 {

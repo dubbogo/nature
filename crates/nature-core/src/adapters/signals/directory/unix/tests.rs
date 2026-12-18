@@ -129,6 +129,81 @@ fn entry_swapped_for_symlink_after_check_is_rejected() {
     assert_eq!(source.counters().skipped_special, 2);
 }
 
+#[test]
+fn replaced_parent_directory_is_rejected_before_file_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "sub/a.txt", b"original");
+    let source = source(&root);
+    let mut candidates = Vec::new();
+    let mut directories = HashMap::new();
+    let mut counters = ScanCounters::default();
+    source
+        .enumerate(&mut candidates, &mut directories, &mut counters)
+        .unwrap();
+    fs::rename(root.join("sub"), root.join("original")).unwrap();
+    write(&root, "sub/a.txt", b"replacement");
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.rel_path == "sub/a.txt")
+        .unwrap();
+    let outcome = source.read_candidate(
+        candidate,
+        &directories,
+        &mut ParentCache::default(),
+        &mut counters,
+        64,
+    );
+    assert!(matches!(outcome, ReadOutcome::Skipped { bytes: 0 }));
+    assert_eq!(counters.skipped_special, 1);
+}
+
+#[test]
+fn read_result_uses_actual_bytes_instead_of_stale_candidate_length() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"content");
+    let source = source(&root);
+    let mut candidates = Vec::new();
+    let mut directories = HashMap::new();
+    let mut counters = ScanCounters::default();
+    source
+        .enumerate(&mut candidates, &mut directories, &mut counters)
+        .unwrap();
+    candidates[0].len = 0;
+    let outcome = source.read_candidate(
+        &candidates[0],
+        &directories,
+        &mut ParentCache::default(),
+        &mut counters,
+        64,
+    );
+    assert!(matches!(outcome, ReadOutcome::Hashed { bytes: 7, .. }));
+}
+
+#[test]
+fn growth_beyond_the_remaining_budget_is_not_read_past_allowance() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"xx");
+    let source = source(&root);
+    let mut candidates = Vec::new();
+    let mut directories = HashMap::new();
+    let mut counters = ScanCounters::default();
+    source
+        .enumerate(&mut candidates, &mut directories, &mut counters)
+        .unwrap();
+    candidates[0].len = 1;
+    let outcome = source.read_candidate(
+        &candidates[0],
+        &directories,
+        &mut ParentCache::default(),
+        &mut counters,
+        1,
+    );
+    assert!(matches!(outcome, ReadOutcome::Budget));
+}
+
 #[cfg(unix)]
 #[test]
 fn fifo_entry_is_skipped_without_blocking() {
