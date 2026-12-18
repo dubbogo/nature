@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Removed
+
+- 删除 `docs/PHASE0_REPORT.md`～`docs/PHASE17_REPORT.md` 阶段报告文件；各阶段验收证据（精确 SHA、
+  PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中。
+
 ### Added
 
 - **Phase 7：部署与发布准备**：新增服务生命周期配置、健康检查、优雅停机、指标/审计导出、
@@ -59,7 +64,7 @@
 
 ### Documentation
 
-- 完成 Phase 1 文档收口：新增 [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)，记录双引擎、
+- 完成 Phase 1 文档收口：新增 `docs/PHASE1_REPORT.md`（后已移除），记录双引擎、
   取消传播、验收矩阵、CI/本地验证证据与真实 Engine / 模型供应商 `NOT_RUN` 边界；同步更新
   README（中英）、`AGENTS.md`、`CONTRIBUTING.md`、`IMPLEMENTATION_PLAN.md` 与 `docs/README.md`。
 - 修正 LLM Engine id 文档语义：配置模型供应商后按 `<kind>:<dialect>:<name>` 注册（例如
@@ -162,7 +167,7 @@
 - 建立 `.github/`：`ci.yml`（fmt / clippy / test / 架构门禁，workspace、门禁脚本或 sqlx 元数据缺失时直接失败，不跳过）、`CODEOWNERS`、issue / PR 模板、`dependabot.yml`、`workflows/AGENTS.md`。
 - 新增 `.gitattributes`：仓库文本统一 LF，`reference/**` 标记为非文本以保证快照逐字节保真。
 - 引入 [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
-- 新增 [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)：按规格 §18.4 的 Phase 0 交付报告（交付物、落位、
+- 新增 `docs/PHASE0_REPORT.md`（后已移除）：按规格 §18.4 的 Phase 0 交付报告（交付物、落位、
   工具链、核心接口、状态机表、EffortRouter 规则、`set_effort` 降级、依赖与边界、验收结果、未实现项）。
 - 新增 [README.en.md](README.en.md)：英文版 README，与 `README.md` 同步维护，两版顶部带语言切换链接。
 - RFC 改为中英双语：[docs/rfcs/README.en.md](docs/rfcs/README.en.md) 与 [docs/rfcs/0000_example.en.md](docs/rfcs/0000_example.en.md)，流程文档新增「语言要求」一节。
@@ -326,4 +331,4 @@
   统一装配点与取消机制已交付。持久化（SQLite）、调度器、资源锁、审批与恢复尚未实现，属于
   Phase 3～4。阶段进度见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，需求与验收口径见
   [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)，Phase 1 收口证据见
-  [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)。
+  `docs/PHASE1_REPORT.md`（后已移除）。

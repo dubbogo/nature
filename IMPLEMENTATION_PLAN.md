@@ -23,14 +23,14 @@
 未实现（按规格 §18.5 明确排除）：ACP Adapter、MCP Server、SQLite Repository、Scheduler、
 ResourceLockManager、ApprovalGate，以及任何 Phase 1～6 的重型 SDK。
 
-逐项交付内容、接口、依赖与验收结果见 [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)（§18.4）。
+逐项交付内容、接口、依赖与验收结果见规格 §18.4；Phase 0 的验收证据记录在对应 Issue 的关闭评论中。
 
 ## Phase 1 — 双引擎与取消传播
 
 目标：ACP Engine（外部 Agent 进程）与 ModelProviderEngine（直接调模型）通过同一组 Ports 可用。
 
-当前状态：Phase 1 实现与测试已交付，收口见 [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)。
-在收口报告记录的四条验收命令全部通过且真实 Engine / 供应商边界明确前，不得开始 Phase 2 实现。
+当前状态：Phase 1 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
+在收口记录的四条验收命令全部通过且真实 Engine / 供应商边界明确前，不得开始 Phase 2 实现。
 
 **入口前置（缺一不得开工）**
 
@@ -142,20 +142,19 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 8 — Operation Ledger 人工核验与收口
 
-当前状态：Phase 8 实现与测试已交付，收口见 [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)。
+当前状态：Phase 8 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - 收口验证基线 `c59fa694b71582e46172db9cca4140a21f41f000` 的 post-merge Linux CI run
   [49799615254](https://github.com/dubbogo/nature/actions/runs/49799615254) 四项检查全部 PASS；
   本地 Windows `cargo test --locked --workspace` 因既有 ACP Windows 进程回收计时断言 FAIL。
-  收口边界与 main 基线失败记录见
-  [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)。
+  收口边界与 main 基线失败记录见对应 Issue 的关闭评论。
 - 迁移 `operations.review_status` 与 `operation_reviews`；Operation Review Repository 复用 SQLite 与 `BEGIN IMMEDIATE`。
 - 未核验 `Unknown` 与 `Executing` Operation 阻止 Task 终态；人工核验后按 FSM 迁移并原子释放 Task 资源。
 - `ManuallyClosed` 保持 `Unknown`，继续禁止自动重放。
 
 ## Phase 9 — Operation Review 可信宿主边界
 
-当前状态：Phase 9 实现与测试已交付，收口见 [docs/PHASE9_REPORT.md](docs/PHASE9_REPORT.md)。
+当前状态：Phase 9 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - `OperationReviewRequest::validate` 拒绝空标识、空白审查者、空白证据、超界时间戳与超界长度；
   512 字节边界不截断。
@@ -167,8 +166,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 10 — Operation Review 保留与清除边界
 
-当前状态：Phase 10 实现与测试已交付，收口见
-[docs/PHASE10_REPORT.md](docs/PHASE10_REPORT.md)。
+当前状态：Phase 10 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - `OperationRetentionPolicyInput::validate` 在 Port 前拒绝非正 duration、越界 origin/endpoint、
   endpoint 溢出与缺失动作；validated policy 不可绕过校验构造。
@@ -181,11 +179,10 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 11 — Retention Execution Outcome Boundary
 
-当前状态：契约、原子 reservation 与行为矩阵已实现，收口见
-[docs/PHASE11_REPORT.md](docs/PHASE11_REPORT.md)。
+当前状态：契约、原子 reservation 与行为矩阵已实现，收口证据见对应 Issue 的关闭评论。
 
 - 基于 [RFC 0126](docs/rfcs/0126-phase11-retention-execution-outcome-boundary.md) 补齐 Phase 10
-  交付报告中明确的宿主执行、结果核验与失败升级边界。
+  收口记录中明确的宿主执行、结果核验与失败升级边界。
 - 交付目标：稳定 execution attempt、sanitized target-selection digest 与 `Succeeded` /
   `Failed` / `Unknown` 结果契约；同一 attempt 不得触发第二次外部删除，不确定结果禁止自动重试
   或改写权威核验事实。
@@ -197,8 +194,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 12 — Host Integration Boundary
 
-当前状态：Phase 12 实现与测试已交付，收口见
-[docs/PHASE12_REPORT.md](docs/PHASE12_REPORT.md)。
+当前状态：Phase 12 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - `RetentionOrchestrationRequest` 与 `RetentionOrchestrationStatus` 定义可信宿主已认证请求、
   plan / attempt binding 校验与只读状态投影。
@@ -211,8 +207,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 13 — Durable Host Repository Persistence
 
-当前状态：Phase 13 实现与测试已交付，收口见
-[docs/PHASE13_REPORT.md](docs/PHASE13_REPORT.md)。
+当前状态：Phase 13 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - 目标是为 Phase 12 的 `RetentionOrchestrationRepository` 与
   `RetentionOrchestrationOutcomeRepository` 提供现有 SQLite 技术栈下的持久化 Adapter。
@@ -222,18 +217,16 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 14 — Trusted Host API Boundary
 
-当前状态：Phase 14 实现与测试已交付，收口见
-[docs/PHASE14_REPORT.md](docs/PHASE14_REPORT.md)。
+当前状态：Phase 14 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - 目标是在 Phase 13 持久化之上定义可信宿主可调用的最小 API 边界。
 - 认证、授权、目标选择、不可逆删除与失败证据继续由可信宿主持有。
 - API 只提供授权后的只读 status 与显式 outcome 提交，不新增执行权、调度、重试或副作用。
-- 先落地规格与 RFC，再并行推进 API 契约、实现与收口报告。
+- 先落地规格与 RFC，再并行推进 API 契约、实现与阶段验收记录。
 
 ## Phase 15 — Trusted Host HTTP Transport
 
-当前状态：Phase 15 实现与测试已交付，收口见
-[docs/PHASE15_REPORT.md](docs/PHASE15_REPORT.md)。
+当前状态：Phase 15 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - 目标是把 Phase 14 可信宿主 API 暴露为最小 Axum HTTP 边界。
 - 宿主先完成认证与授权，HTTP 层只在获得 `TrustedHostAuthorization` 后访问 API。
@@ -242,26 +235,24 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 16 — Trusted Host Audit Projection
 
-当前状态：Phase 16 实现与测试已交付，收口见
-[docs/PHASE16_REPORT.md](docs/PHASE16_REPORT.md)。
+当前状态：Phase 16 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - 目标是在 Phase 13 持久化事实之上，为已认证授权的宿主定义只读、脱敏、分页审计投影。
 - 投影只暴露 attempt id、绑定摘要、reservation 决策、首个 explicit outcome、时间戳与 schema 版本。
 - 宿主继续拥有认证、授权、目标选择、不可逆删除与失败证据正文；投影不新增执行权、调度、
   重试或任何写入口。
 - 入口前置已完成：规格与 RFC 0186 已合并，projection 契约、分页游标与脱敏字段已实现。
-- 交付顺序已完成：契约与行为测试、只读查询、错误映射与收口报告均已交付。
+- 交付顺序已完成：契约与行为测试、只读查询、错误映射与阶段验收记录均已交付。
 
 ## Phase 17 — Trusted Host Audit HTTP Transport
 
-当前状态：Phase 17 实现与测试已交付，收口见
-[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md)。
+当前状态：Phase 17 实现与测试已交付，收口证据见对应 Issue 的关闭评论。
 
 - 目标是把 Phase 16 审计投影暴露为最小可信宿主 HTTP 边界。
 - 宿主先完成认证与授权，HTTP 层只在获得 `TrustedHostAuthorization` 后访问 Phase 16 投影。
 - 只提供 audit page 一个端点，不新增执行权、调度、重试或副作用。
 - 入口前置已完成：规格与 RFC 0205 已合并，HTTP 契约、路由、DTO 与错误映射已实现。
-- 交付顺序已完成：行为测试、传输实现与收口报告均已交付。
+- 交付顺序已完成：行为测试、传输实现与阶段验收记录均已交付。
 
 ## Phase 18 — Runtime Closure and Production Wiring
 

@@ -6,8 +6,7 @@
 
 ## 当前状态
 
-- **Phase 0～18 已完成；Phase 19 待实施**。Phase 0～17 的实现与验证边界见
-  `docs/PHASE0_REPORT.md`～`docs/PHASE17_REPORT.md`；自 Phase 18 起不再新增阶段报告，
+- **Phase 0～18 已完成；Phase 19 待实施**。仓库不保留阶段报告文件，
   验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
   阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
   `docs/PROJECT_SPEC.md` §16～§17 为准。
@@ -22,7 +21,7 @@
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
 - 根目录分两类：**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）与**入口三件套**（`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`，与本文件一起构成「改代码前必读」的一层）。
-- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/PHASE0_REPORT.md` 是 Phase 0 交付报告（§18.4）；`docs/PHASE1_REPORT.md` 是 Phase 1 收口报告；`docs/PHASE2_REPORT.md` 与 `docs/PHASE3_REPORT.md` 是后续阶段收口报告；`docs/rfcs/` 存放重大设计提案。
+- `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/DEPLOYMENT.md` 是部署与回滚说明；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
 - `tests/`：跨组件验收测试。运行期数据目录由应用启动时创建，不入库。
