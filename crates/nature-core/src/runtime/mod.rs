@@ -13,6 +13,7 @@ pub mod observability;
 pub mod operation_retention_host;
 pub mod operation_review_host;
 pub mod outbox_publisher;
+pub mod quiet_gate;
 pub mod resource_lock;
 pub mod retention_execution_attempt;
 pub mod retention_orchestration_api;
