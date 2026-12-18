@@ -97,8 +97,7 @@ pub enum GateDecision {
 | 3 | Threshold | `salience < threshold` (default 60, `>=` passes) | `Inbox{BelowThreshold}` |
 | 4 | Quiet hours (non-urgent only) | `local_time ∈ [start, end)`, default 23:00–08:00 | `Deferred{QuietHours, deliver_after = end of interval}` |
 | 5 | Daily quota (non-urgent only) | non-urgent notices `dispatched` on the local day `>= daily_quota` (default 3) | `Deferred{DailyQuota, deliver_after = next local 00:00 outside quiet hours}` |
-| 6 | Channel | no `
-otice_channels` configured (the Phase 20 default) | `Inbox{NoChannel}`; the Intent stays in the Inbox for manual reading |
+| 6 | Channel | no notice_channels configured (the Phase 20 default) | Inbox{NoChannel}; the Intent stays in the Inbox for manual reading |
 
 - Urgent signals skip cooldown, threshold, quiet hours and quota (`delta = 100` already exceeds the
   threshold) but are **always** subject to strict dedup.
