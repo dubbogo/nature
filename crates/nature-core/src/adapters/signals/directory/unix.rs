@@ -6,12 +6,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{AtFlags, Dev, Dir, FileType, Mode, OFlags, Stat};
 use sha2::{Digest, Sha256};
 
 use async_trait::async_trait;
@@ -101,6 +100,21 @@ fn invalid(field: &'static str, reason: &str) -> SignalSourceError {
     }
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Normal(_) => normalized.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) => unreachable!("Unix paths have no prefix"),
+        }
+    }
+    normalized
+}
+
 impl DirectorySourceConfig {
     /// Validates the configuration and opens the root (RFC 0229 §2, A6).
     ///
@@ -119,6 +133,7 @@ impl DirectorySourceConfig {
         if !root.is_absolute() {
             return Err(invalid("root", "must be an absolute path"));
         }
+        let root = lexical_normalize(&root);
         // Ancestors are resolved; the final component is kept for the no-follow open.
         let canonical = match (root.parent(), root.file_name()) {
             (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
@@ -128,9 +143,9 @@ impl DirectorySourceConfig {
             }
             _ => root.clone(),
         };
-        let metadata = std::fs::symlink_metadata(&canonical)
+        let metadata = rustix::fs::statat(rustix::fs::CWD, &canonical, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| invalid("root", "cannot be inspected"))?;
-        if metadata.file_type().is_symlink() {
+        if FileType::from_raw_mode(metadata.st_mode) == FileType::Symlink {
             return Err(invalid("root", "final component must not be a symlink"));
         }
         if canonical.to_str().is_none() {
@@ -142,7 +157,7 @@ impl DirectorySourceConfig {
             Mode::empty(),
         )
         .map_err(|_| invalid("root", "cannot be opened without following symlinks"))?;
-        verify_identity(&anchor, metadata.dev(), metadata.ino())
+        verify_identity(&anchor, metadata.st_dev, metadata.st_ino)
             .map_err(|_| invalid("root", "changed during validation"))?;
         Ok(Self {
             source_id,
@@ -180,14 +195,14 @@ struct Candidate {
     rel_path: String,
     parent: String,
     name: CString,
-    dev: u64,
+    dev: Dev,
     ino: u64,
     len: u64,
 }
 
 #[derive(Clone, Copy)]
 struct DirectoryIdentity {
-    dev: u64,
+    dev: Dev,
     ino: u64,
 }
 
@@ -204,6 +219,8 @@ enum ReadOutcome {
     /// The remaining per-poll byte budget cannot hold this file; stop the scan here so the
     /// next poll resumes after the last processed file instead of reading a partial file.
     Budget,
+    /// The candidate could not be observed reliably; committing would falsely report absence.
+    Failed,
 }
 
 impl DirectorySource {
@@ -224,7 +241,7 @@ impl DirectorySource {
 
         let mut signals = Vec::new();
         let mut files = Vec::new();
-        let mut manifest = Vec::new();
+        let mut manifest = Sha256::new();
         let mut total_bytes = 0u64;
         let mut budget_exhausted = false;
         let mut last_processed: Option<String> = None;
@@ -259,7 +276,8 @@ impl DirectorySource {
                 } => {
                     total_bytes += bytes;
                     counters.files_read += 1;
-                    manifest.push(candidate.rel_path.as_str());
+                    manifest.update((candidate.rel_path.len() as u64).to_be_bytes());
+                    manifest.update(candidate.rel_path.as_bytes());
                     files.push(SignalFileState {
                         rel_path: candidate.rel_path.clone(),
                         mtime_millis,
@@ -292,11 +310,16 @@ impl DirectorySource {
                     budget_exhausted = true;
                     break;
                 }
+                ReadOutcome::Failed => {
+                    return Err(SignalSourceError::Transport {
+                        reason: "a directory entry could not be read reliably".to_string(),
+                    });
+                }
             }
         }
         *self.inner.counters.lock().unwrap() = counters;
 
-        let manifest_digest = Sha256::digest(manifest.join("\n").as_bytes());
+        let manifest_digest = manifest.finalize();
         let cursor = SourceCursor {
             value: manifest_digest
                 .iter()
@@ -365,15 +388,15 @@ impl DirectorySource {
                 let entry = entry.map_err(|_| SignalSourceError::Transport {
                     reason: "directory listing failed".to_string(),
                 })?;
+                let name = entry.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
                 entries_seen += 1;
                 if entries_seen > self.inner.limits.max_dir_entries_per_poll {
                     return Err(SignalSourceError::TooLarge {
                         reason: "directory entries exceed max_dir_entries_per_poll".to_string(),
                     });
-                }
-                let name = entry.file_name();
-                if name.to_bytes() == b"." || name.to_bytes() == b".." {
-                    continue;
                 }
                 let Some(name_text) = name.to_str().ok() else {
                     counters.skipped_non_utf8_name += 1;
@@ -386,9 +409,14 @@ impl DirectorySource {
                 };
                 let stat = match rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(stat) => stat,
-                    Err(_) => {
+                    Err(error) if expected_errno(error) => {
                         counters.skipped_special += 1;
                         continue;
+                    }
+                    Err(_) => {
+                        return Err(SignalSourceError::Transport {
+                            reason: "directory entry metadata cannot be read".to_string(),
+                        });
                     }
                 };
                 match FileType::from_raw_mode(stat.st_mode) {
@@ -420,7 +448,14 @@ impl DirectorySource {
                                 );
                                 pending.push_back((rel_path, child, depth + 1));
                             }
-                            Err(_) => counters.skipped_special += 1,
+                            Err(error) if expected_entry_race(&error) => {
+                                counters.skipped_special += 1;
+                            }
+                            Err(_) => {
+                                return Err(SignalSourceError::Transport {
+                                    reason: "subdirectory cannot be opened reliably".to_string(),
+                                });
+                            }
                         }
                     }
                     // Symlinks, sockets, FIFOs and devices are never opened.
@@ -454,24 +489,23 @@ impl DirectorySource {
         }
         let parent = match parents.open(&self.inner.anchor, &candidate.parent, directories) {
             Ok(parent) => parent,
-            Err(_) => {
+            Err(error) if expected_entry_race(&error) => {
                 counters.skipped_special += 1;
                 return ReadOutcome::Skipped { bytes: 0 };
             }
+            Err(_) => return ReadOutcome::Failed,
         };
         let file = match open_child(&parent, &candidate.name, OFlags::NONBLOCK) {
             Ok(file) => file,
-            Err(_) => {
+            Err(error) if expected_entry_race(&error) => {
                 counters.skipped_special += 1;
                 return ReadOutcome::Skipped { bytes: 0 };
             }
+            Err(_) => return ReadOutcome::Failed,
         };
         let stat = match rustix::fs::fstat(&file) {
             Ok(stat) => stat,
-            Err(_) => {
-                counters.skipped_special += 1;
-                return ReadOutcome::Skipped { bytes: 0 };
-            }
+            Err(_) => return ReadOutcome::Failed,
         };
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
             || stat.st_dev != candidate.dev
@@ -500,18 +534,12 @@ impl DirectorySource {
                     hasher.update(&buffer[..count]);
                 }
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => {
-                    counters.skipped_special += 1;
-                    return ReadOutcome::Skipped { bytes: total };
-                }
+                Err(_) => return ReadOutcome::Failed,
             }
         }
         let final_stat = match rustix::fs::fstat(&file) {
             Ok(stat) => stat,
-            Err(_) => {
-                counters.skipped_special += 1;
-                return ReadOutcome::Skipped { bytes: total };
-            }
+            Err(_) => return ReadOutcome::Failed,
         };
         let final_len = final_stat.st_size.max(0) as u64;
         if final_len > allowance {
@@ -586,7 +614,7 @@ impl ParentCache {
 }
 
 fn duplicate(fd: &OwnedFd) -> std::io::Result<OwnedFd> {
-    Ok(rustix::io::dup(fd)?)
+    Ok(rustix::io::fcntl_dupfd_cloexec(fd, 0)?)
 }
 
 fn open_child(directory: impl AsFd, name: &CStr, extra: OFlags) -> std::io::Result<OwnedFd> {
@@ -598,14 +626,30 @@ fn open_child(directory: impl AsFd, name: &CStr, extra: OFlags) -> std::io::Resu
     )?)
 }
 
+fn expected_entry_race(error: &std::io::Error) -> bool {
+    let errno = error
+        .raw_os_error()
+        .map(rustix::io::Errno::from_raw_os_error);
+    errno.is_some_and(expected_errno)
+}
+
+fn expected_errno(errno: rustix::io::Errno) -> bool {
+    matches!(
+        errno,
+        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP
+    )
+}
+
 fn verify_identity(
     directory: impl AsFd,
-    expected_dev: u64,
+    expected_dev: Dev,
     expected_ino: u64,
 ) -> std::io::Result<()> {
     let actual = rustix::fs::fstat(directory)?;
     if actual.st_dev != expected_dev || actual.st_ino != expected_ino {
-        return Err(std::io::Error::other("directory identity changed"));
+        return Err(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::NOENT.raw_os_error(),
+        ));
     }
     Ok(())
 }

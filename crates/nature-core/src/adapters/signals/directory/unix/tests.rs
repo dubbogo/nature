@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use super::*;
@@ -211,9 +210,11 @@ fn fifo_entry_is_skipped_without_blocking() {
     let root = temp.path().join("root");
     write(&root, "a.txt", b"a");
     let fifo = root.join("pipe");
-    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    let mode = Mode::from_bits_truncate(0o600);
-    rustix::fs::mknodat(rustix::fs::CWD, &path, FileType::Fifo, mode, 0).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let source = source(&root);
     let (signals, _, _, _) = changed(source.scan(None).unwrap());
     assert_eq!(signals.len(), 1);
@@ -284,6 +285,44 @@ fn enumeration_limits_are_too_large_without_state() {
             reason: "directory entries exceed max_dir_entries_per_poll".to_string()
         }
     );
+}
+
+#[test]
+fn dot_entries_do_not_consume_the_real_entry_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_dir_entries_per_poll: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    assert!(matches!(
+        source.scan(None).unwrap(),
+        SourcePoll::Unchanged { .. }
+    ));
+}
+
+#[test]
+fn only_expected_entry_races_are_skippable() {
+    for errno in [
+        rustix::io::Errno::NOENT,
+        rustix::io::Errno::NOTDIR,
+        rustix::io::Errno::LOOP,
+    ] {
+        let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+        assert!(expected_entry_race(&error));
+    }
+    for errno in [rustix::io::Errno::ACCESS, rustix::io::Errno::MFILE] {
+        let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+        assert!(!expected_entry_race(&error));
+    }
 }
 
 #[test]
@@ -408,6 +447,30 @@ fn root_through_symlink_is_rejected_and_ancestor_symlinks_are_allowed() {
     .build()
     .unwrap();
     assert!(config.root().contains("root/sub"));
+}
+
+#[test]
+fn equivalent_lexical_roots_have_the_same_persisted_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "sub/a.txt", b"a");
+    let direct = source(&root);
+    let with_parent = source(&root.join("sub/.."));
+    assert_eq!(direct.root(), with_parent.root());
+    assert_eq!(source(Path::new("/")).root(), "/");
+}
+
+#[test]
+fn manifest_encoding_distinguishes_newlines_from_multiple_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let single = temp.path().join("single");
+    let multiple = temp.path().join("multiple");
+    write(&single, "a\nb", b"x");
+    write(&multiple, "a", b"x");
+    write(&multiple, "b", b"x");
+    let single_cursor = changed(source(&single).scan(None).unwrap()).1;
+    let multiple_cursor = changed(source(&multiple).scan(None).unwrap()).1;
+    assert_ne!(single_cursor.value, multiple_cursor.value);
 }
 
 #[test]
