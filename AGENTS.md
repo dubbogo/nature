@@ -6,7 +6,8 @@
 
 ## 当前状态
 
-- **Phase 0～18 已完成；Phase 19 已实施，验收以 #239 关闭评论为准**。仓库不保留阶段报告文件，
+- **Phase 0～18 已完成；Phase 19 已实施，验收以 #239 关闭评论为准；Phase 20 的契约、Quiet Gate、
+  Notice 账本/Dispatcher 与 Inbox/DLP 按 #247 → #248 → #249 推进，状态以各 Issue 关闭评论为准**。仓库不保留阶段报告文件，
   验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
   阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
   `docs/PROJECT_SPEC.md` §16～§17 为准。

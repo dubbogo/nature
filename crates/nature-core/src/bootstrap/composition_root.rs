@@ -367,6 +367,7 @@ async fn build_persistent_with_registry(
         .with_runtime_status(monitor.clone())
         .with_watchdog_feed(watchdog_feed, ingress.clone())
         .with_trusted_host_routes(trusted_host_routes)
+        .with_inbox(notice_repository.clone())
         .build();
     composition.monitoring = Some(monitor);
     let publisher_for_service = publisher.clone();

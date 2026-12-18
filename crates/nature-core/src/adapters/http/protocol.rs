@@ -24,13 +24,21 @@ pub const TASK_API_SCHEMA: &str = r#"{
     "cancelled_at_millis": {"type": "integer", "minimum": 1},
     "status": {"enum": ["created", "queued", "running", "waiting_approval", "needs_human_check", "completed", "failed", "cancelled"]},
     "updated_at_millis": {"type": "integer", "minimum": 1},
-    "error": {"enum": ["invalid_json", "invalid_task_request", "task_not_found", "task_conflict", "task_service_unavailable", "not_found"]}
+    "error": {"enum": ["invalid_json", "invalid_task_request", "task_not_found", "task_conflict", "task_service_unavailable", "invalid_inbox_request", "inbox_not_found", "inbox_conflict", "inbox_service_unavailable", "not_found"]},
+    "intent_id": {"type": "string", "pattern": "^notice-intent-[0-9a-f]{64}$"},
+    "topic_id": {"type": "string"},
+    "urgency": {"enum": ["normal", "urgent"]},
+    "headline": {"type": "string", "maxLength": 512},
+    "reason": {"enum": ["cooldown", "below_threshold", "no_channel", "too_large"]},
+    "state": {"enum": ["inbox", "closed"]}
   },
   "$defs": {
     "create_request": {"required": ["task_id", "created_at_millis"]},
     "cancel_request": {"required": ["cancelled_at_millis"]},
     "task_response": {"required": ["task_id", "status", "created_at_millis", "updated_at_millis"]},
-    "error_response": {"required": ["error"]}
+    "error_response": {"required": ["error"]},
+    "inbox_entry": {"required": ["intent_id", "topic_id", "urgency", "headline", "reason", "state", "created_at_millis"]},
+    "inbox_page": {"required": ["items", "next"]}
   }
 }"#;
 

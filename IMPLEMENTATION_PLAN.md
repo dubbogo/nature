@@ -286,7 +286,8 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 
 ## Phase 20 — Quiet Proactivity and Crash-Safe Notice Delivery
 
-当前状态：契约 RFC 评审中（#220 已批准，RFC #246）；实现 Issue 在 RFC 合并后拆分。
+当前状态：契约 RFC 0246 已合并（#220）；实现按 #247（PR #250）→ #248（PR #251）→ #249 的顺序
+推进，验收证据记录在各 Issue 的关闭评论。
 
 - 先提交中英双语 RFC，固定显著度、忽略惩罚、冷却、静默时段、日配额与时区语义。
 - 默认未过门控的信号写 Inbox/deferred，不丢弃、不触发外部投递。
