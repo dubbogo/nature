@@ -78,7 +78,7 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Opti
   `TooLarge` and neither wraps around nor saturates silently.
 - `ignore_count` is increased by the user's "ignore" action on the Inbox (§7); `+1` per action, and
   the action is refused on `u32` overflow.
-- Every identity hash (`dedupe_key`, `idempotency_key`) follows the `args_hash` rule: SHA-256 over Canonical JSON with sorted keys and no whitespace (spec §11); raw string concatenation is forbidden so that (`ab`, `c`) and (`a`, `bc`) never share a hash.
+- Every identity hash (`dedupe_key`, `idempotency_key`) follows the ``args_hash`` rule: it is computed by the existing ``kernel::json_digest::canonical_sha256`` (the Canonical JSON + SHA-256 implementation of spec section 10); raw string concatenation is forbidden so that (``ab``, ``c``) and (``a``, ``bc``) never share a hash.
 
 ## 2. Gate order and decisions
 
