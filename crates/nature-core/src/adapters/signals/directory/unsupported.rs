@@ -57,6 +57,7 @@ impl BlockingSignalSourcePort for DirectorySource {
     fn poll_blocking(
         &self,
         _cursor: Option<&SourceCursor>,
+        _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<SourcePoll, SignalSourceError> {
         Err(unsupported())
     }

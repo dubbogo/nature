@@ -157,8 +157,10 @@ impl WatcherSource {
             SourceDriver::Blocking(source) => {
                 let source = source.clone();
                 let cursor = cursor.cloned();
-                let mut blocking =
-                    tokio::task::spawn_blocking(move || source.poll_blocking(cursor.as_ref()));
+                let cancelled = shutdown.clone();
+                let mut blocking = tokio::task::spawn_blocking(move || {
+                    source.poll_blocking(cursor.as_ref(), &move || cancelled.is_cancelled())
+                });
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => {

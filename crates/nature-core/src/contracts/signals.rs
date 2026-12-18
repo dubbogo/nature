@@ -347,8 +347,12 @@ pub trait SignalSourcePort: Send + Sync {
 /// Synchronous source whose blocking work must be owned by the watcher's blocking task.
 pub trait BlockingSignalSourcePort: Send + Sync + 'static {
     /// Polls with blocking file IO; the caller owns and awaits the blocking `JoinHandle`.
-    fn poll_blocking(&self, cursor: Option<&SourceCursor>)
-    -> Result<SourcePoll, SignalSourceError>;
+    /// The callback is checked between directory entries and files so cancellation stops new IO.
+    fn poll_blocking(
+        &self,
+        cursor: Option<&SourceCursor>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<SourcePoll, SignalSourceError>;
 
     /// Sanitized counters of the most recent poll.
     fn counters(&self) -> SignalSourceCounters {

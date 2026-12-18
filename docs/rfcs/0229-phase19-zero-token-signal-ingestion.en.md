@@ -494,7 +494,9 @@ implementation PRs.
 - **A7 (§7) Configuration surface.** The configuration file gains `[[signal_sources]]` with `id`,
   `kind`, kind-specific parameters and per-source limits; `id` must match `[a-z0-9_-]{1,64}` and be
   unique. A startup error names the `id` and the field, never the field value (paths and URLs may
-  be sensitive).
+  be sensitive). The executable reads a UTF-8 TOML file containing only these entries from the
+  path named by `NATURE_SIGNAL_SOURCES_FILE`. An unset variable configures no sources; read,
+  UTF-8, and parse failures fail startup, and file-read errors omit the path.
 - **A7a (§7) Configuration schema.** Each table entry has exactly these fields; no others exist:
   - Common: `id` (string, `[a-z0-9_-]{1,64}`, unique) and `kind` (`"directory"` or `"feed"`).
   - `kind = "directory"`: `root` (absolute path) is required; the optional limits are positive

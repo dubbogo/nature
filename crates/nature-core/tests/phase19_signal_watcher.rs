@@ -315,6 +315,10 @@ fn strict_source_schema_rejects_bad_fields_without_leaking_values() {
             "max_depth",
         ),
         (
+            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='/secret'\nmax_depth=016",
+            "max_depth",
+        ),
+        (
             "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='/secret'\nmax_file_bytes=0",
             "max_file_bytes",
         ),
@@ -330,6 +334,16 @@ fn strict_source_schema_rejects_bad_fields_without_leaking_values() {
     let duplicate = "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com'\n\
                      [[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com'";
     assert!(signal_sources_from_toml(duplicate).is_err());
+    for malformed in [
+        "[[signal_sources]]\nmax_body_bytes=true\nid='docs'\nkind='feed'\nfeed_url='https://example.com'",
+        "[[signal_sources]]\nkind='feed'\nkind='directory'\nid='docs'\nfeed_url='https://example.com'",
+        "[[signal_sources]]\nmalformed\nid='docs'\nkind='feed'\nfeed_url='https://example.com'",
+    ] {
+        let error = signal_sources_from_toml(malformed)
+            .expect_err("deferred entry error")
+            .to_string();
+        assert!(error.contains("docs"), "{error}");
+    }
     let malformed = format!("[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url=\"{secret}\"");
     let parsed = signal_sources_from_toml(&malformed);
     assert!(
