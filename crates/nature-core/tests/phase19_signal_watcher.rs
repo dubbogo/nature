@@ -537,6 +537,29 @@ async fn concurrent_polls_of_one_source_are_serialized() {
     assert_eq!(port.max_active.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn poll_once_completes_while_the_source_runner_is_idle() {
+    let port = Arc::new(RecordingSource::new("docs", vec![Ok(unchanged())]));
+    let source = directory_source("docs", "/docs", port.clone());
+    let watcher = watcher(
+        vec![directory_source("docs", "/docs", port)],
+        Arc::new(MemoryRepository::default()),
+    );
+    let shutdown = CancellationToken::new();
+    let runner = tokio::spawn(watcher.clone().run(shutdown.clone()));
+    settle().await;
+    let inserted = tokio::time::timeout(
+        Duration::from_secs(1),
+        watcher.poll_once(&source, CancellationToken::new()),
+    )
+    .await
+    .expect("manual poll must not wait for runner shutdown")
+    .expect("manual poll");
+    assert_eq!(inserted, Some(0));
+    shutdown.cancel();
+    runner.await.expect("runner");
+}
+
 #[tokio::test]
 async fn full_scan_is_derived_from_the_input_cursor() {
     let repository = Arc::new(MemoryRepository::default());

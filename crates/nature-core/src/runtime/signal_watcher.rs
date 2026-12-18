@@ -225,7 +225,6 @@ impl std::fmt::Debug for SignalWatcher {
 
 struct CommittedPoll {
     inserted: u64,
-    cursor: SourceCursor,
 }
 
 impl SignalWatcher {
@@ -293,27 +292,9 @@ impl SignalWatcher {
     }
 
     async fn run_source(&self, source: &WatcherSource, shutdown: CancellationToken) {
-        let Some(_guard) = self.lock_source(source, &shutdown).await else {
-            return;
-        };
-        let mut cursor = loop {
-            match self.startup_cursor(source, &shutdown).await {
-                Ok(Some(cursor)) => break cursor,
-                Ok(None) => return,
-                Err(error) => Self::log_error(source.source_id(), &error),
-            }
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(self.timing.poll_interval) => {}
-            }
-        };
         loop {
-            match self
-                .poll_and_commit(source, cursor.clone(), shutdown.clone())
-                .await
-            {
-                Ok(Some(committed)) => cursor = Some(committed.cursor),
+            match self.poll_once(source, shutdown.clone()).await {
+                Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(error) => Self::log_error(source.source_id(), &error),
             }
@@ -421,10 +402,7 @@ impl SignalWatcher {
             skipped_no_identity = counters.skipped_no_identity,
             "signal source poll committed"
         );
-        Ok(Some(CommittedPoll {
-            inserted,
-            cursor: commit.cursor,
-        }))
+        Ok(Some(CommittedPoll { inserted }))
     }
 
     fn log_error(source_id: &SignalSourceId, error: &SignalWatcherError) {
