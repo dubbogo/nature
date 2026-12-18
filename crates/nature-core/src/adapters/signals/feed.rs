@@ -41,7 +41,7 @@ use crate::contracts::signals::{
 use crate::kernel::json_digest::canonical_json;
 use crate::kernel::signal_headline::sanitise_headline;
 
-use super::address::{is_allowed_address, literal_address};
+use super::address::{ForbiddenAddress, is_allowed_address, literal_address};
 
 /// Default response body cap in bytes (RFC 0229 §3.1).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
@@ -304,6 +304,12 @@ fn header_text(response: &reqwest::Response, name: reqwest::header::HeaderName) 
 
 fn map_reqwest_error(error: reqwest::Error) -> SignalSourceError {
     // The reqwest message quotes the URL; only a class is carried.
+    if has_forbidden_cause(&error) {
+        // A hop the resolver rejected is a forbidden target, not a transport failure.
+        return SignalSourceError::ForbiddenTarget {
+            reason: "host resolved to a forbidden address".to_string(),
+        };
+    }
     if error.is_timeout() {
         return SignalSourceError::Timeout {
             reason: "request exceeded its deadline".to_string(),
@@ -323,6 +329,18 @@ fn map_reqwest_error(error: reqwest::Error) -> SignalSourceError {
     SignalSourceError::Transport {
         reason: format!("https {class} failure"),
     }
+}
+
+/// Walks the error chain for the typed resolver rejection; never matches message text.
+fn has_forbidden_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if current.downcast_ref::<ForbiddenAddress>().is_some() {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
 }
 
 /// JSON Feed signal source.
@@ -1190,5 +1208,29 @@ mod tests {
     #[test]
     fn production_transport_is_built_with_the_ssrf_client_settings() {
         assert!(ReqwestTransport::new(Arc::new(ValidatingResolver::new())).is_ok());
+    }
+
+    #[test]
+    fn resolver_rejection_is_classified_as_forbidden_target() {
+        // The transport wraps the resolver error in layers that expose `source()`, as
+        // reqwest and hyper-util do; `std::io::Error` does not expose it.
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn std::error::Error + Send + Sync>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wrapped")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+        let nested = Wrapped(Box::new(Wrapped(Box::new(ForbiddenAddress))));
+        assert!(has_forbidden_cause(&nested));
+        let unrelated = Wrapped(Box::new(std::io::Error::other("lookup failed")));
+        assert!(!has_forbidden_cause(&unrelated));
+        let direct = ForbiddenAddress;
+        assert!(has_forbidden_cause(&direct));
     }
 }

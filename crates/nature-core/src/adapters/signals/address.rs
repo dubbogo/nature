@@ -35,6 +35,21 @@ pub async fn system_lookup(host: String, port: u16) -> io::Result<Vec<IpAddr>> {
     Ok(addresses.map(|address| address.ip()).collect())
 }
 
+/// Typed rejection of a forbidden address.
+///
+/// The HTTP boundary walks the error chain for this type (never message text) so a rejected
+/// hop is reported as `ForbiddenTarget` instead of a generic transport failure.
+#[derive(Debug)]
+pub struct ForbiddenAddress;
+
+impl std::fmt::Display for ForbiddenAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("signal source host resolved to a forbidden address")
+    }
+}
+
+impl std::error::Error for ForbiddenAddress {}
+
 /// Resolves first and then checks **every** returned address; one forbidden address rejects
 /// the whole resolution (RFC 0229 §3.2).
 ///
@@ -91,11 +106,9 @@ impl reqwest::dns::Resolve for ValidatingResolver {
             let mut allowed = VecDeque::new();
             for address in addresses {
                 if !is_allowed_address(address) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "signal source host resolved to a forbidden address",
-                    )
-                    .into());
+                    return Err(
+                        Box::new(ForbiddenAddress) as Box<dyn std::error::Error + Send + Sync>
+                    );
                 }
                 allowed.push_back(SocketAddr::new(address, 443));
             }
