@@ -41,7 +41,8 @@ futures-util.workspace = true
 tokio-stream.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+# `fs` (RFC 0229 §6, Unix only): handle-relative `openat` + `O_NOFOLLOW` for directory sources.
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 async-trait.workspace = true

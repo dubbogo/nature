@@ -7,4 +7,5 @@
 //! the allow list in [`address`], so host names and IP literals share one decision.
 
 pub mod address;
+pub mod directory;
 pub mod feed;
