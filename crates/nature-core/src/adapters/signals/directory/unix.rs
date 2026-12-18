@@ -549,14 +549,15 @@ impl DirectorySource {
             counters.skipped_too_large += 1;
             return ReadOutcome::Skipped { bytes: total };
         }
+        if final_stat.st_dev != candidate.dev || final_stat.st_ino != candidate.ino {
+            counters.skipped_special += 1;
+            return ReadOutcome::Skipped { bytes: total };
+        }
         if final_len != total
-            || final_stat.st_dev != candidate.dev
-            || final_stat.st_ino != candidate.ino
             || final_stat.st_mtime != stat.st_mtime
             || final_stat.st_mtime_nsec != stat.st_mtime_nsec
         {
-            counters.skipped_special += 1;
-            return ReadOutcome::Skipped { bytes: total };
+            return ReadOutcome::Failed;
         }
         ReadOutcome::Hashed {
             digest: hasher.finalize().into(),
