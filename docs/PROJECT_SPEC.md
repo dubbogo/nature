@@ -2235,7 +2235,7 @@ Phase 19 只产生持久化信号，不发送通知、不自动创建 Task、不
 - 静默、冷却、配额或阈值未通过时写 Inbox/deferred 事实，不丢信号，也不调用外部通道。
 - Notice Outbox 与按通道持久化状态；调用前记录 `Executing`，重启发现发送中状态转 `Unknown`，禁止自动判定成功或自动重发。
 - Notice 投递没有 Task：复用 §12 的状态机、`Executing -> Unknown` 恢复语义与人工核验词汇，
-  但使用独立的 `notice_operations` 表，不放宽 `operations.task_id`，也不创建合成 Task（RFC 0000）。
+  但使用独立的 `notice_operations` 表，不放宽 `operations.task_id`，也不创建合成 Task（RFC 246）。
   时区以固定 UTC 偏移配置，IANA 名称与 DST 语义在 Phase 20 显式拒绝。
 - 日志、事件和通知摘要执行 DLP，不包含 Prompt、模型输出、凭据或敏感路径。
 - 验收证据记录在 Issue 关闭评论。

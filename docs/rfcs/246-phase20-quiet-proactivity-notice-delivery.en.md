@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 20 — Quiet Proactivity and Crash-Safe Notice Delivery"
+title: "RFC 246: Phase 20 — Quiet Proactivity and Crash-Safe Notice Delivery"
 description: "Phase 20 proposal: deterministic salience gating, Inbox/deferred facts and a crash-safe notice delivery ledger."
 ---
 
-[简体中文](0000-phase20-quiet-proactivity-notice-delivery.md) | English
+[简体中文](246-phase20-quiet-proactivity-notice-delivery.md) | English
 
 - Proposal Name: `phase20_quiet_proactivity_notice_delivery`
 - Start Date: 2026-12-18
-- RFC PR: [dubbogo/nature#0000](https://github.com/dubbogo/nature/pull/0000)
+- RFC PR: [dubbogo/nature#246](https://github.com/dubbogo/nature/pull/0000)
 - Tracking Issue: [dubbogo/nature#220](https://github.com/dubbogo/nature/issues/220)
 
 # Summary
