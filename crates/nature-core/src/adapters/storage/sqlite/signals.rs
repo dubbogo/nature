@@ -18,6 +18,36 @@ use crate::contracts::signals::{
 
 use super::{begin_immediate, busy_as_conflict};
 
+/// Maximum persisted headline length in bytes (RFC 0229 A8).
+const MAX_HEADLINE_BYTES: usize = 512;
+
+/// SQLite extended result codes with primary code `SQLITE_CONSTRAINT` (19).
+fn is_constraint_error(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == 19)
+}
+
+/// Classifies a failed write: lock contention is a conflict, a violated constraint is a
+/// rejected precondition of this commit, anything else leaves the database unavailable.
+///
+/// A constraint violation must not read as a transient outage, otherwise a caller would retry an
+/// input that can never succeed.
+fn write_error(error: sqlx::Error) -> StorageError {
+    if is_constraint_error(&error) {
+        let message = error
+            .as_database_error()
+            .map(|database_error| database_error.message().to_string())
+            .unwrap_or_default();
+        return StorageError::PreconditionFailed {
+            reason: format!("signal persistence constraint violated: {message}"),
+        };
+    }
+    busy_as_conflict(error)
+}
+
 fn corrupted(reason: impl Into<String>) -> StorageError {
     StorageError::Corrupt {
         reason: reason.into(),
@@ -81,7 +111,7 @@ impl SignalRepository for SqliteSignalRepository {
         .bind(source_id.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(busy_as_conflict)?;
+        .map_err(write_error)?;
 
         let Some(row) = row else {
             return Ok(None);
@@ -121,6 +151,19 @@ impl SignalRepository for SqliteSignalRepository {
                 reason: "signal.source_id differs from the committed source".to_string(),
             });
         }
+        if signals
+            .iter()
+            .any(|signal| signal.headline.len() > MAX_HEADLINE_BYTES)
+        {
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("headline exceeds {MAX_HEADLINE_BYTES} bytes"),
+            });
+        }
+        if commit.files.iter().any(|file| file.len < 0) {
+            return Err(StorageError::PreconditionFailed {
+                reason: "negative file length".to_string(),
+            });
+        }
         let mut inserted = 0_u64;
         let mut tx = begin_immediate(&self.pool).await?;
 
@@ -137,7 +180,7 @@ impl SignalRepository for SqliteSignalRepository {
             .bind(signal.observed_at_millis)
             .execute(&mut *tx)
             .await
-            .map_err(busy_as_conflict)?;
+            .map_err(write_error)?;
             inserted += result.rows_affected();
         }
 
@@ -165,18 +208,18 @@ impl SignalRepository for SqliteSignalRepository {
         .bind(commit.last_polled_at_millis)
         .execute(&mut *tx)
         .await
-        .map_err(busy_as_conflict)?;
+        .map_err(write_error)?;
 
         sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
             .bind(source_id.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(busy_as_conflict)?;
+            .map_err(write_error)?;
         for file in &commit.files {
             insert_file(&mut tx, source_id, file).await?;
         }
 
-        tx.commit().await.map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(write_error)?;
         Ok(inserted)
     }
 }
@@ -197,7 +240,7 @@ async fn insert_file(
     .bind(digest_bytes(&file.digest))
     .execute(&mut **tx)
     .await
-    .map_err(busy_as_conflict)?;
+    .map_err(write_error)?;
     Ok(())
 }
 
@@ -398,7 +441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_commit_leaves_the_previous_state_untouched() {
+    async fn invalid_input_is_rejected_as_a_precondition_without_writing() {
         let (repository, _temp) = repository().await;
         let source = source();
         repository
@@ -416,8 +459,8 @@ mod tests {
         let error = repository
             .commit_poll(&source, &[signal("b", 1)], &broken)
             .await
-            .expect_err("negative length violates the CHECK constraint");
-        assert!(matches!(error, StorageError::Unavailable { .. }));
+            .expect_err("a negative length is a rejected precondition");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
 
         let inconsistent = repository
             .commit_poll(
@@ -440,6 +483,24 @@ mod tests {
             StorageError::PreconditionFailed { .. }
         ));
 
+        let mut oversized = signal("b", 1);
+        oversized.headline = "é".repeat(300);
+        let error = repository
+            .commit_poll(&source, &[oversized], &feed_commit(None))
+            .await
+            .expect_err("a headline over 512 bytes is a rejected precondition");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
+
+        let mut at_limit = signal("c", 1);
+        at_limit.headline = "é".repeat(256);
+        assert_eq!(
+            repository
+                .commit_poll(&source, &[at_limit], &feed_commit(None))
+                .await
+                .expect("a 512-byte headline is accepted"),
+            1
+        );
+
         let loaded = repository
             .load_state(&source)
             .await
@@ -448,6 +509,49 @@ mod tests {
         assert_eq!(loaded.cursor.value, "v1");
         assert!(loaded.cursor.validators.is_empty());
         let pool = repository.pool.clone();
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM external_signals WHERE key = 'b'")
+                .fetch_one(&pool)
+                .await
+                .expect("count signals");
+        assert_eq!(stored, 0, "the rejected signal was never written");
+    }
+
+    #[tokio::test]
+    async fn failure_inside_the_transaction_rolls_back_everything() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        repository
+            .commit_poll(&source, &[signal("a", 1)], &feed_commit(None))
+            .await
+            .expect("first commit");
+        let pool = repository.pool.clone();
+        sqlx::query("DROP TABLE signal_source_files")
+            .execute(&pool)
+            .await
+            .expect("remove the file table to fail the commit mid-transaction");
+
+        let mut commit = directory_commit();
+        commit.cursor.value = "v2".to_string();
+        commit.files = vec![SignalFileState {
+            rel_path: "x".to_string(),
+            mtime_millis: 0,
+            len: 0,
+            digest: [0; 32],
+        }];
+        let error = repository
+            .commit_poll(&source, &[signal("b", 1)], &commit)
+            .await
+            .expect_err("the file insert fails after the signal insert");
+        assert!(matches!(error, StorageError::Unavailable { .. }));
+
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(loaded.cursor.value, "v1");
+        assert_eq!(loaded.kind, SignalSourceKind::Feed);
         let stored: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM external_signals WHERE key = 'b'")
                 .fetch_one(&pool)

@@ -7,7 +7,7 @@ CREATE TABLE external_signals (
     source_id          TEXT    NOT NULL,
     key                TEXT    NOT NULL,
     content_digest     BLOB    NOT NULL CHECK (length(content_digest) = 32),
-    headline           TEXT    NOT NULL,
+    headline           TEXT    NOT NULL CHECK (length(CAST(headline AS BLOB)) <= 512),
     observed_at_millis INTEGER NOT NULL,
     token_class        TEXT    NOT NULL DEFAULT 'zero' CHECK (token_class = 'zero'),
     PRIMARY KEY (source_id, key, content_digest)
