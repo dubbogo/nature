@@ -6,7 +6,8 @@
 //! The watcher depends only on signal Ports. Each configured source has one sequential task;
 //! failures retain the last committed cursor and retry at the same fixed interval.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -209,6 +210,7 @@ pub struct SignalWatcher {
     repository: Arc<dyn SignalRepository>,
     timing: WatcherTiming,
     clock: WatcherClock,
+    source_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for SignalWatcher {
@@ -247,6 +249,7 @@ impl SignalWatcher {
             repository,
             timing,
             clock,
+            source_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -260,7 +263,16 @@ impl SignalWatcher {
                 watcher.run_source(&watcher.sources[index], shutdown).await;
             });
         }
-        while tasks.join_next().await.is_some() {}
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                let error_class = if error.is_cancelled() {
+                    "source_task_cancelled"
+                } else {
+                    "source_task_panicked"
+                };
+                tracing::error!(error_class, "signal source task failed");
+            }
+        }
     }
 
     /// Performs startup reconciliation and one poll immediately, without waiting for a timer.
@@ -269,6 +281,9 @@ impl SignalWatcher {
         source: &WatcherSource,
         shutdown: CancellationToken,
     ) -> Result<Option<u64>, SignalWatcherError> {
+        let Some(_guard) = self.lock_source(source, &shutdown).await else {
+            return Ok(None);
+        };
         let Some(cursor) = self.startup_cursor(source, &shutdown).await? else {
             return Ok(None);
         };
@@ -278,6 +293,9 @@ impl SignalWatcher {
     }
 
     async fn run_source(&self, source: &WatcherSource, shutdown: CancellationToken) {
+        let Some(_guard) = self.lock_source(source, &shutdown).await else {
+            return;
+        };
         let mut cursor = loop {
             match self.startup_cursor(source, &shutdown).await {
                 Ok(Some(cursor)) => break cursor,
@@ -305,6 +323,26 @@ impl SignalWatcher {
                 _ = tokio::time::sleep(self.timing.poll_interval) => {}
             }
         }
+    }
+
+    async fn lock_source(
+        &self,
+        source: &WatcherSource,
+        shutdown: &CancellationToken,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = self
+            .source_locks
+            .lock()
+            .expect("signal source locks")
+            .entry(source.source_id().as_str().to_string())
+            .or_default()
+            .clone();
+        let guard = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return None,
+            guard = lock.lock_owned() => guard,
+        };
+        Some(guard)
     }
 
     async fn startup_cursor(

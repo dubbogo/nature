@@ -519,6 +519,25 @@ async fn restart_resumes_cursor_and_duplicate_input_is_one_row() {
 }
 
 #[tokio::test]
+async fn concurrent_polls_of_one_source_are_serialized() {
+    let repository = Arc::new(MemoryRepository::default());
+    let watcher = watcher(Vec::new(), repository);
+    let port = Arc::new(RecordingSource::unchanged(
+        "docs",
+        Behavior::Slow(Duration::from_millis(50)),
+    ));
+    let source = directory_source("docs", "/docs", port.clone());
+    let (first, second) = tokio::join!(
+        watcher.poll_once(&source, CancellationToken::new()),
+        watcher.poll_once(&source, CancellationToken::new()),
+    );
+    first.expect("first poll");
+    second.expect("second poll");
+    assert_eq!(port.polls.load(Ordering::SeqCst), 2);
+    assert_eq!(port.max_active.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn full_scan_is_derived_from_the_input_cursor() {
     let repository = Arc::new(MemoryRepository::default());
     let watcher = watcher(Vec::new(), repository.clone());

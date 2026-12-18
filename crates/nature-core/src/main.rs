@@ -62,7 +62,10 @@ fn main() -> anyhow::Result<()> {
         "startup status is available through the protocol and health boundary"
     );
 
-    runtime
+    let result = runtime
         .block_on(service.serve(config.service().bind(), shutdown))
-        .map_err(|error| anyhow::anyhow!(error))
+        .map_err(|error| anyhow::anyhow!(error));
+    // Runtime drop can wait indefinitely for blocking filesystem calls; keep process exit bounded.
+    runtime.shutdown_timeout(config.service().shutdown_timeout());
+    result
 }
