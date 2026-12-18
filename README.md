@@ -8,12 +8,13 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0～18 已完成，Phase 19 待实施**。仓库已有核心契约、双引擎、MCP、双 Lane、
-SQLite 安全恢复、Memory / Worktree、Task HTTP API、Operation Review 与可信宿主保留边界；
+**Phase 0～18 已完成，Phase 19 已实施，完整验收待完成**。仓库已有核心契约、双引擎、MCP、
+双 Lane、SQLite 安全恢复、Memory / Worktree、Task HTTP API、Operation Review 与可信宿主保留边界；
 Phase 18 已把 Outbox、审批恢复、票据绑定、SSE/监控和 trusted-host Router 接入主服务。
-Phase 0～17 的阶段报告记录的是各阶段当时的 contract/library 交付与验证边界；自 Phase 18 起，
-验收证据记录在对应 Issue 的关闭评论。Phase 19～22 再按顺序实现确定性信号感知、安静主动性、
-受控能力进化与独立进程监督。
+Phase 0～17 的 contract/library 交付与验证边界记录在对应 Issue 的关闭评论中，仓库不再保留
+阶段报告文件。Phase 19 已交付 SignalWatcher、SQLite cursor、Feed Adapter、Unix 目录 Adapter
+与服务装配；Windows 目录源仍由 #239 收口，真实 macOS 运行证据仍为 `NOT_RUN`，因此当前不是
+Phase 19 完整验收。Phase 20～22 仍按顺序等待后续阶段。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -31,9 +32,10 @@ Phase 0～17 的阶段报告记录的是各阶段当时的 contract/library 交�
 | 持久化 / 安全恢复 | `crates/nature-core/src/adapters/storage/` | Phase 4 已交付 |
 | Context / Memory / Worktree | `crates/nature-core/src/` | Phase 5 已交付 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Phase 6 已交付 |
-| 服务生命周期与发布准备 | `docs/DEPLOYMENT.md`、`docs/PHASE7_REPORT.md` | Phase 7 已交付 |
+| 服务生命周期与发布准备 | `docs/DEPLOYMENT.md` | Phase 7 已交付 |
 | Operation Review 与可信宿主保留边界 | `crates/nature-core/src/runtime/`、`crates/nature-core/src/adapters/storage/` | Phase 8～17 已交付 contract/library 范围 |
 | 生产装配收口 | `bootstrap/composition_root.rs`、服务生命周期与端到端测试 | Phase 18 已交付 |
+| 0-Token 外部信号感知 | `crates/nature-core/src/runtime/signal_watcher.rs`、`crates/nature-core/src/adapters/signals/` | Phase 19 Unix 范围已交付；完整验收待 #239 与 macOS 证据 |
 
 ## 设计要点
 
@@ -82,7 +84,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
 
 ## 验收命令
 
-在根目录执行（Phase 1 收口时 CI 与 WSL 本地均通过；见各阶段收口报告）：
+在根目录执行（Phase 1 收口时 CI 与 WSL 本地均通过；见各阶段 Issue 的关闭评论）：
 
 ```
 cargo fmt --all -- --check
@@ -94,16 +96,8 @@ cargo run --locked --quiet -p nature-archcheck
 ## 文档
 
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：规格。状态机、锁、审批、账本、恢复的权威定义都在这里。
-- [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md)：Phase 0 交付报告——已交付内容、接口、状态机、验收结果与尚未实现项。
-- [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md)：Phase 1 交付报告——双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
-- [docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md)：Phase 2 交付报告——MCP 授权、Scoped Token 生命周期与验收边界。
-- [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md)：Phase 3 交付报告——双 Lane、调度与验收边界。
-- [docs/PHASE4_REPORT.md](docs/PHASE4_REPORT.md)：Phase 4 交付报告——持久化与安全恢复。
-- [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md)：Phase 5 交付报告——Context、Memory 与 Worktree。
-- [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md)：Phase 6 交付报告——服务化与 Sandbox。
-- [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md)：Phase 7 交付报告——部署、观测与发布准备。
-- [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md)～[docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md)：Operation Review 与可信宿主保留/审计边界的历史收口报告。
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：部署、验证与回滚步骤。
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)：各阶段范围与当前状态；阶段验收证据记录在对应 GitHub Issue 的关闭评论中。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
 - [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
 - [README.en.md](README.en.md)：英文版 README，与本文同步维护。

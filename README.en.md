@@ -8,14 +8,16 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–18 are delivered; Phase 19 is next.** The repository contains the core contracts, dual
-engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the Task HTTP API, Operation Review,
-and trusted-host retention boundaries; Phase 18 wires the Outbox publisher, approval resume, ticket
-binding, SSE/monitoring, and the trusted-host router into the main service. The Phase 0–17 reports
-record the contract/library scope and validation boundary at each close-out; from Phase 18 on,
-acceptance evidence is recorded in the closing comments of the corresponding issue. Phases 19–22
-then add deterministic signal ingestion, quiet proactivity, controlled evolution, and an independent
-process supervisor.
+**Phases 0–18 are delivered; Phase 19 is implemented and awaits complete acceptance.** The repository
+contains the core contracts, dual engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the
+Task HTTP API, Operation Review, and trusted-host retention boundaries; Phase 18 wires the Outbox
+publisher, approval resume, ticket binding, SSE/monitoring, and the trusted-host router into the main
+service. The contract/library scope and validation boundary of Phases 0–17 are recorded in the closing
+comments of the
+corresponding issues; the repository no longer keeps phase report files. Phase 19 delivers the
+SignalWatcher, SQLite cursor, Feed Adapter, Unix directory Adapter, and service wiring. The Windows
+directory source remains tracked by #239 and real macOS runtime evidence remains `NOT_RUN`, so Phase
+19 is not completely accepted. Phases 20–22 still wait in sequence.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -33,9 +35,10 @@ process supervisor.
 | Persistence / safe recovery | `crates/nature-core/src/adapters/storage/` | Delivered in Phase 4 |
 | Context / Memory / Worktree | `crates/nature-core/src/` | Delivered in Phase 5 |
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Delivered in Phase 6 |
-| Service lifecycle and release readiness | `docs/DEPLOYMENT.md`, `docs/PHASE7_REPORT.md` | Phase 7 delivered |
+| Service lifecycle and release readiness | `docs/DEPLOYMENT.md` | Phase 7 delivered |
 | Operation review and trusted-host retention boundaries | `crates/nature-core/src/runtime/`, `crates/nature-core/src/adapters/storage/` | Phases 8–17 delivered at contract/library scope |
 | Production wiring closure | `bootstrap/composition_root.rs`, service lifecycle and end-to-end tests | Phase 18 delivered |
+| Zero-token external signal ingestion | `crates/nature-core/src/runtime/signal_watcher.rs`, `crates/nature-core/src/adapters/signals/` | Phase 19 Unix scope delivered; complete acceptance awaits #239 and macOS evidence |
 
 ## Design highlights
 
@@ -85,7 +88,7 @@ Phases must be implemented in order: the next phase starts only after the previo
 ## Acceptance commands
 
 Run from the repository root (CI and the local WSL environment passed them at Phase 1 close-out;
-see the phase reports):
+see the closing comments of the corresponding issues):
 
 ```
 cargo fmt --all -- --check
@@ -97,16 +100,8 @@ cargo run --locked --quiet -p nature-archcheck
 ## Documentation
 
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md): the specification. The authoritative definitions of the state machine, locking, approval, ledger and recovery live here.
-- [docs/PHASE0_REPORT.md](docs/PHASE0_REPORT.md): Phase 0 delivery report — what shipped, the interfaces, the state machine, the verification results and what is not implemented yet.
-- [docs/PHASE1_REPORT.md](docs/PHASE1_REPORT.md): Phase 1 delivery report — dual engines, cancellation propagation, the acceptance matrix, and real-engine/provider boundaries.
-- [docs/PHASE2_REPORT.md](docs/PHASE2_REPORT.md): Phase 2 delivery report — MCP authorization, Scoped Token lifecycle, and verification boundaries.
-- [docs/PHASE3_REPORT.md](docs/PHASE3_REPORT.md): Phase 3 delivery report — dual lanes, scheduling, and verification boundaries.
-- [docs/PHASE4_REPORT.md](docs/PHASE4_REPORT.md): Phase 4 delivery report — persistence and safe recovery.
-- [docs/PHASE5_REPORT.md](docs/PHASE5_REPORT.md): Phase 5 delivery report — Context, Memory, and Worktree.
-- [docs/PHASE6_REPORT.md](docs/PHASE6_REPORT.md): Phase 6 delivery report — service mode and sandbox.
-- [docs/PHASE7_REPORT.md](docs/PHASE7_REPORT.md): Phase 7 delivery report — deployment, observability, and release readiness.
-- [docs/PHASE8_REPORT.md](docs/PHASE8_REPORT.md) through [docs/PHASE17_REPORT.md](docs/PHASE17_REPORT.md): historical close-out reports for Operation Review and trusted-host retention/audit boundaries.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deployment, validation, and rollback steps.
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md): per-phase scope and current status; phase acceptance evidence is recorded in the closing comments of the corresponding GitHub issues.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.
 - [docs/rfcs/](docs/rfcs/README.md): the process and template for substantial design proposals.
 

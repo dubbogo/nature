@@ -34,7 +34,7 @@
 11. Phase 11 为 Phase 10 的宿主清除执行定义结果边界；宿主继续拥有目标选择、不可逆删除和失败证据，运行时不自动重试或改写人工核验事实。
 12. Phase 0～22 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
 13. Phase 0～17 是已完成的历史交付基线；后续阶段不得通过重写旧阶段定义来掩盖装配或验证缺口。
-14. “契约存在”“库级实现”“生产装配”“真实外部验证”是四种不同状态，文档与收口报告必须分别声明，不得把专项测试通过表述为主服务可达或生产可用。
+14. “契约存在”“库级实现”“生产装配”“真实外部验证”是四种不同状态，文档与阶段验收记录必须分别声明，不得把专项测试通过表述为主服务可达或生产可用。
 15. 主动性默认静默，自我进化默认禁止修改核心源码；任何新能力都必须先经过确定性门控，再进入既有 Permission、Approval、Operation Ledger 和人工核验边界。
 
 ## 2. 总体架构
@@ -224,7 +224,6 @@ nature/
 ├── docs/
 │   ├── README.md
 │   ├── PROJECT_SPEC.md
-│   ├── PHASE0_REPORT.md
 │   └── rfcs/
 │
 ├── crates/
@@ -1381,7 +1380,7 @@ Unknown
 ```
 
 本节以下的人工核验状态、审计表和 Task 收口护栏是 Phase 8 契约（RFC 0093）。实施时必须与
-交付报告同步；Phase 7 及之前只按本节其余规则记录 Operation 执行事实。
+阶段验收记录同步；Phase 7 及之前只按本节其余规则记录 Operation 执行事实。
 
 Phase 8 中 `Unknown` 附带人工核验状态：
 
@@ -1821,9 +1820,8 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 
 本节描述阶段目标、交付内容和验收边界，不维护具体 PR 编号、PR 状态或 Review 记录。这些实施跟踪信息由 `IMPLEMENTATION_PLAN.md` 维护。
 
-自 Phase 18 起，阶段验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应
-Issue 的关闭评论与 `IMPLEMENTATION_PLAN.md` 的阶段状态中，不再新增 `PHASE<N>_REPORT.md`；
-Phase 0～17 的历史报告保留不改。
+阶段验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论与
+`IMPLEMENTATION_PLAN.md` 的阶段状态中；仓库不再保留 `PHASE<N>_REPORT.md` 阶段报告文件。
 
 ### Phase 0：项目骨架与核心契约
 
@@ -1866,7 +1864,7 @@ Phase 0 允许的产品 crate 直接依赖：
 
 Phase 0 不得引入 `sha2`。Canonical JSON 摘要及其 SHA-256 计算属于 Phase 4 的审批票据/副作用安全实现；届时再引入 `sha2`，并与 Canonical JSON 规范及测试一起实现。
 
-除上述明确列出的依赖外，只有在 Phase 0 的实际代码确实需要时才增加其他依赖，并必须在交付报告中说明原因。不得提前引入 Phase 1～6 才使用的 Crate，也不得为了“基础技术栈完整”而提前添加尚未使用的依赖。
+除上述明确列出的依赖外，只有在 Phase 0 的实际代码确实需要时才增加其他依赖，并必须在阶段验收记录中说明原因。不得提前引入 Phase 1～6 才使用的 Crate，也不得为了“基础技术栈完整”而提前添加尚未使用的依赖。
 
 上述清单管辖 `crates/` 下的产品 crate。`tools/` 下的工具 crate（当前为 `tools/archcheck`）不参与产品运行，其依赖只服务构建与门禁，不受产品依赖清单限制；但依赖名称、锁定版本、用途与许可证必须在 PR 中列明，且不得被 `crates/` 引用。
 
@@ -1995,7 +1993,7 @@ Phase 0 禁止引入：
 - 观测基础：结构化日志、指标导出、事件审计与安全日志脱敏。
 - 端到端冒烟：本地配置启动服务，验证任务创建、查询、取消、监控快照与 SSE。
 - 发布工件：平台二进制、配置样例、部署说明与回滚步骤。
-- Phase 7 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模型、存储 schema 或安全语义。
 
@@ -2009,7 +2007,7 @@ Phase 7 只做运行编排与可观测性，不新增 Agent Engine、权限模�
 - `Executing` 与未人工核验 `Unknown` Operation 的 Task 收口护栏。
 - 确认成功、确认失败与人工关闭三类核验路径，及其对应的审计事件与安全事件。
 - 清理 `NeedsHumanCheck` Task 的资源锁、票据与审批，并保证清理动作可审计。
-- Phase 8 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 8 不新增外部副作用、Agent Engine、权限模型、HTTP API 或部署能力。`Unknown` 结果仍禁止
 自动重放或自动判定成败；人工核验必须给出 §11.4 允许的证据类型，并在持久化核验与收口后才能
@@ -2028,7 +2026,7 @@ Phase 8 不新增外部副作用、Agent Engine、权限模型、HTTP API 或部
   路径。
 - 幂等与拒绝语义：`review_id` 是宿主生成的幂等键；失败事务不得留下持久化结果，提交后重复
   `review_id` 和对已核验 Operation 的新核验都必须拒绝，写 Port 不返回首次结果。
-- Phase 9 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 9 不新增 HTTP API、CLI、SDK、身份存储、认证协议、权限模型、外部副作用、Agent Engine、
 存储驱动或部署能力。它不改变 Phase 8 状态机、事务原子性、`Unknown` 禁止重放语义，也不允许宿主
@@ -2050,7 +2048,7 @@ Phase 9 不新增 HTTP API、CLI、SDK、身份存储、认证协议、权限模
   或副作用；清除失败不得重放任何 `Unknown` Operation，也不得推断或改写核验结论。
 - 最小保留记录契约：清除引用载荷后仍必须保留脱敏审查者、脱敏证据类型与摘要引用、核验结论和
   核验时间，足以审计“谁在何时依据何种证据类别给出结论”，不要求保留证据正文或可反查身份。
-- Phase 10 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 10 只定义契约与验收边界，不在契约 PR 中实现产品代码。它复用 Phase 8/9 的事务、核验和
 脱敏边界，不新增依赖、存储 schema、迁移、外部副作用、Agent Engine、权限模型、HTTP API、CLI、
@@ -2073,7 +2071,7 @@ SDK、后台任务、调度器、部署能力或默认保留策略。
   `Unknown`，禁止自动重试、推断成败、改写核验结论或回放 `Unknown` Operation。
 - 宿主必须在任何不可逆删除之前原子创建 attempt reservation；同一 attempt id 的并发首次提交
   只能有一个请求获得执行权，失败者只能读取既有状态或进入人工检查。
-- Phase 11 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 11 只定义契约与验收边界，不在契约 PR 中实现产品代码。它复用 Phase 10 的 validated
 policy 与 sanitized plan，不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、
@@ -2091,7 +2089,7 @@ reservation 与 outcome 记录委托给宿主 Repository Port，并提供只读�
 - Durable reservation repository Port（仅契约，不落库）。
 - Outcome persistence Port（仅契约，不落库）。
 - 不改写 review facts、不改 Task 状态、不自动重试 `Unknown` 的编排服务。
-- Phase 12 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 12 不新增依赖、存储 schema、迁移、Runtime 执行器、调度器、后台任务、默认保留策略、
 HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能力。
@@ -2109,7 +2107,7 @@ HTTP API、CLI、SDK、外部副作用、Agent Engine、权限模型或部署能
 - 使用 `BEGIN IMMEDIATE` 的原子 reservation、binding 校验与 first-outcome 写入。
 - 只读 status 查询与重启后恢复测试。
 - 离线构建验证（当前使用运行时查询 API，无编译期 `query!` 宏时 `.sqlx/` 允许为空）。
-- Phase 13 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 13 不新增依赖或存储驱动，不实现认证授权、目标选择、不可逆删除、失败证据正文、
 Runtime 执行器、调度器、后台任务、默认保留策略、HTTP API、CLI、SDK、部署能力或
@@ -2127,7 +2125,7 @@ Runtime 执行器、调度器、后台任务、默认保留策略、HTTP API、C
 - 授权检查前置的 orchestration status 查询。
 - 授权检查前置的 explicit outcome 提交。
 - 复用 Phase 13 repository 原子性、binding、幂等与 `Unknown` 语义的 API 测试。
-- Phase 14 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 14 不新增依赖、认证协议、权限模型、Runtime 执行器、调度器、目标选择、
 不可逆删除、失败证据正文、外部副作用、公共未认证 API 或 `Unknown` 自动重试。
@@ -2144,7 +2142,7 @@ outcome 提交，不新增执行权、调度、重试、目标选择、删除或
 - 授权前置于 Phase 14 API 访问的 middleware / extractor 边界。
 - status 与 explicit outcome 两个端点。
 - 未授权、非法请求、只读 status、first-outcome、`Unknown` 行为测试。
-- Phase 15 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 15 不实现 Runtime 执行器、调度器、目标选择、不可逆删除、失败证据正文、
 `Unknown` 自动重试、公共未认证 API 或生产部署能力。
@@ -2162,7 +2160,7 @@ Phase 15 不实现 Runtime 执行器、调度器、目标选择、不可逆删�
   schema 版本的脱敏投影字段。
 - 稳定排序与显式分页边界（含不透明 `next_page` 语义）。
 - 授权失败、非法分页、只读性、脱敏与重启后一致性测试。
-- Phase 16 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 16 不新增依赖、存储 schema、迁移、认证协议、权限模型、Runtime 执行器、
 调度器、目标选择、不可逆删除、失败证据正文、外部副作用、`Unknown` 自动重试、
@@ -2182,7 +2180,7 @@ page 查询，不新增执行权、调度、重试、目标选择、删除或外
 - 只读 audit page 一个端点。
 - 未授权、非法 page size、非法或未知 cursor 的显式错误行为测试。
 - 授权分页、脱敏、只读性与 schema 版本行为测试。
-- Phase 17 收口报告。
+- 阶段验收记录：对应 Issue 的关闭评论。
 
 Phase 17 不新增依赖、存储 schema、迁移、认证协议、权限模型、Runtime 执行器、调度器、
 目标选择、不可逆删除、失败证据正文、外部副作用、`Unknown` 自动重试、公共未认证
@@ -2644,7 +2642,7 @@ cargo run --locked --quiet -p nature-archcheck
 
 ### 18.4 交付报告
 
-完成后输出：
+完成后输出（记录在对应 Issue 的关闭评论中）：
 
 - 本阶段新增和修改的文件列表（包含根目录 `rust-toolchain.toml`）。
 - 实际初始化的项目根目录及 Workspace 落位说明，确认没有产生多余的嵌套目录。

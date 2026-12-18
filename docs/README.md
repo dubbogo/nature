@@ -10,17 +10,6 @@
 docs/
 ├── README.md        # 本索引
 ├── PROJECT_SPEC.md  # 项目规格：唯一需求事实源
-├── PHASE0_REPORT.md # Phase 0 交付报告（§18.4）
-├── PHASE1_REPORT.md # Phase 1 收口报告
-├── PHASE2_REPORT.md # Phase 2 收口报告
-├── PHASE3_REPORT.md # Phase 3 收口报告
-├── PHASE4_REPORT.md # Phase 4 收口报告
-├── PHASE5_REPORT.md # Phase 5 收口报告
-├── PHASE6_REPORT.md # Phase 6 收口报告
-├── PHASE7_REPORT.md # Phase 7 收口报告
-├── PHASE8_REPORT.md # Phase 8 收口报告
-├── PHASE9_REPORT.md # Phase 9 收口报告
-├── PHASE10_REPORT.md ～ PHASE17_REPORT.md # Phase 10～17 历史收口报告
 ├── DEPLOYMENT.md   # 部署、验证与回滚
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
@@ -44,19 +33,37 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 2. [仓库协作规则](../AGENTS.md) —— 依赖方向、阶段门禁、验收命令、提交与评审要求。
 3. [架构](../ARCHITECTURE.md) —— 代码怎么分层、边界怎么被门禁强制（不含需求定义）。
 4. [实施计划](../IMPLEMENTATION_PLAN.md) —— 每个 Phase 的交付物状态、落点与验收重点。它是**执行台账**，不是需求来源；与规格冲突时以规格为准。
-5. [Phase 0 交付报告](PHASE0_REPORT.md) —— 已交付内容、接口、状态机与验收结果，以及尚未实现项。
-6. [Phase 1 收口报告](PHASE1_REPORT.md) —— 双引擎、取消传播、验收矩阵与真实 Engine/供应商边界。
-7. [Phase 2 收口报告](PHASE2_REPORT.md) —— MCP 授权、Scoped Token 生命周期与验收边界。
-8. [Phase 3 收口报告](PHASE3_REPORT.md) —— 双 Lane、调度与验收边界。
-9. [Phase 4 收口报告](PHASE4_REPORT.md) —— 持久化与安全恢复。
-10. [Phase 5 收口报告](PHASE5_REPORT.md) —— Context、Memory 与 Worktree。
-11. [Phase 6 收口报告](PHASE6_REPORT.md) —— 服务化与 Sandbox。
-12. [Phase 7 收口报告](PHASE7_REPORT.md) —— 部署、观测与发布准备。
-13. [Phase 8 收口报告](PHASE8_REPORT.md) —— Operation Ledger 人工核验与收口。
-14. [Phase 9 收口报告](PHASE9_REPORT.md) —— Operation Review 可信宿主边界。
-15. Phase 10～17 收口报告 —— 保留/清除、宿主编排、持久化、HTTP 与审计投影。
-16. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
-17. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+5. [部署与回滚](DEPLOYMENT.md) —— 启动、健康检查、验证与回滚。
+6. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+
+各阶段的验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中，
+本目录不再保留阶段报告文件。
+
+### Phase 0～17 历史验收快照索引
+
+| Phase | 证据 Issue |
+| --- | --- |
+| 0 | [#243](https://github.com/dubbogo/nature/issues/243) |
+| 1 | [#23](https://github.com/dubbogo/nature/issues/23) |
+| 2 | [#30](https://github.com/dubbogo/nature/issues/30) |
+| 3 | [#35](https://github.com/dubbogo/nature/issues/35) |
+| 4 | [#50](https://github.com/dubbogo/nature/issues/50) |
+| 5 | [#58](https://github.com/dubbogo/nature/issues/58) |
+| 6 | [#74](https://github.com/dubbogo/nature/issues/74) |
+| 7 | [#84](https://github.com/dubbogo/nature/issues/84) |
+| 8 | [#108](https://github.com/dubbogo/nature/issues/108) |
+| 9 | [#116](https://github.com/dubbogo/nature/issues/116) |
+| 10 | [#128](https://github.com/dubbogo/nature/issues/128) |
+| 11 | [#137](https://github.com/dubbogo/nature/issues/137) |
+| 12 | [#155](https://github.com/dubbogo/nature/issues/155) |
+| 13 | [#169](https://github.com/dubbogo/nature/issues/169) |
+| 14 | [#175](https://github.com/dubbogo/nature/issues/175) |
+| 15 | [#188](https://github.com/dubbogo/nature/issues/188) |
+| 16 | [#200](https://github.com/dubbogo/nature/issues/200) |
+| 17 | [#204](https://github.com/dubbogo/nature/issues/204) |
+
+这些评论保存的是删除前报告的逐字快照；其中的仓库相对链接可能已失效，后续更正与当前状态仍以对应
+Issue、PR 和 exact-Head CI 证据为准。
 
 ## 文档规则
 
