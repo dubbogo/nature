@@ -749,7 +749,8 @@ fn verify_identity(
 }
 
 fn stat_millis(stat: &Stat) -> i64 {
-    stat.st_mtime.saturating_mul(1000) + (stat.st_mtime_nsec as i64) / 1_000_000
+    stat.st_mtime.saturating_mul(1000)
+        + i64::try_from(stat.st_mtime_nsec).unwrap_or(i64::MAX) / 1_000_000
 }
 
 fn epoch_millis() -> i64 {
