@@ -189,12 +189,16 @@ pub fn dedupe_key(source_id: &str, key: &str, content_digest: &[u8; 32]) -> Stri
 /// Evaluates gates in the exact RFC order: dedupe, cooldown, threshold, quiet hours, quota.
 pub fn evaluate(
     state: &TopicState,
+    duplicate: bool,
     urgency: Urgency,
     now_millis: i64,
     local_dispatched_count: u64,
     channel_configured: bool,
     config: &QuietGateConfig,
 ) -> GateDecision {
+    if duplicate {
+        return GateDecision::Duplicate;
+    }
     if urgency != Urgency::Urgent {
         let within_cooldown = state
             .last_notice_at_millis
@@ -383,6 +387,7 @@ mod tests {
         let decisions = [59, 60, 61].map(|salience| {
             evaluate(
                 &state(salience),
+                false,
                 Urgency::Normal,
                 hour(10),
                 0,
@@ -497,7 +502,7 @@ mod tests {
     fn deferred_and_inbox_reasons_follow_gate_order() {
         let quiet = state(100);
         assert_eq!(
-            evaluate(&quiet, Urgency::Normal, hour(23), 0, true, &CONFIG),
+            evaluate(&quiet, false, Urgency::Normal, hour(23), 0, true, &CONFIG),
             GateDecision::Deferred {
                 reason: DeferReason::QuietHours,
                 deliver_after_millis: hour(24),
@@ -507,6 +512,7 @@ mod tests {
         assert_eq!(
             evaluate(
                 &quota,
+                false,
                 Urgency::Normal,
                 hour(10),
                 CONFIG.daily_quota,
@@ -520,13 +526,29 @@ mod tests {
         );
         let channel = state(100);
         assert_eq!(
-            evaluate(&channel, Urgency::Normal, hour(10), 0, false, &CONFIG),
+            evaluate(
+                &channel,
+                false,
+                Urgency::Normal,
+                hour(10),
+                0,
+                false,
+                &CONFIG
+            ),
             GateDecision::Inbox {
                 reason: InboxReason::NoChannel,
             }
         );
         assert_eq!(
-            evaluate(&state(0), Urgency::Urgent, hour(23), 100, false, &CONFIG),
+            evaluate(
+                &state(0),
+                false,
+                Urgency::Urgent,
+                hour(23),
+                100,
+                false,
+                &CONFIG
+            ),
             GateDecision::Inbox {
                 reason: InboxReason::NoChannel
             }
@@ -547,6 +569,22 @@ mod tests {
                 .expect("configured penalty")
                 .salience,
             5
+        );
+    }
+
+    #[test]
+    fn duplicate_precedes_every_other_gate() {
+        assert_eq!(
+            evaluate(
+                &state(100),
+                true,
+                Urgency::Urgent,
+                hour(23),
+                100,
+                true,
+                &CONFIG
+            ),
+            GateDecision::Duplicate
         );
     }
 
