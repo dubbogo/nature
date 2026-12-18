@@ -116,8 +116,14 @@ mod unix;
 #[cfg(unix)]
 pub use unix::{DirectorySource, DirectorySourceConfig};
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::{DirectorySource, DirectorySourceConfig};
+
+#[cfg(not(any(unix, windows)))]
 mod unsupported;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub use unsupported::{DirectorySource, DirectorySourceConfig};

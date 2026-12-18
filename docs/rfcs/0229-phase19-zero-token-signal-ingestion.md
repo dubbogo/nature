@@ -393,17 +393,22 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   `windows-sys` 暴露了所需的底层 Win32 API，但调用这些 FFI 函数必须写 `unsafe` 块，
   而本仓库禁止在应用代码中写 `unsafe`，所以这些调用必须封装在一个经过审计的安全抽象之后。
   因此 Windows 一侧改用一个经过审计的、能力式（capability-based）的目录抽象，提供句柄相对
-  打开、不跟随重解析点与文件身份读取且不需要调用方写 `unsafe`；`cap-std` 只是**候选**，
-  不是已接受的实现：目录能力约束不等于拒绝一切重解析点，其 `MetadataExt` 只在 Unix 上
-  实现，不能由此推断它满足 Windows 的三项能力。
-  落地前必须先做最小 Spike，用安全的公开 API 实际演示句柄相对打开、对替换进来的重解析点
-  的拒绝、以及卷序列号 + 文件索引的身份比对，列出所用的确切 API 与依赖并记录核实日期；
-  在“一个直接依赖”的约束内做不到时改选另一个经过审计的抽象。三项能力全部演示之前，
-  Windows 目录源视为未支持。
+  打开、不跟随重解析点与文件身份读取且不需要调用方写 `unsafe`。`cap-std 4.0.3` 的 Spike
+  证明目录能力约束不等于拒绝一切重解析点，且文件身份不在其公开安全接口上，因此不采用它。
+  2026-12-18 的后续 Spike 接受 `cap-primitives = "=4.0.3"` 作为唯一仅 Windows 生效的直接依赖：
+  `open_ambient_dir` 打开已解析的祖先，`stat(..., FollowSymlinks::No)` 与
+  `open_dir_nofollow` / `open(..., OpenOptions::_cap_fs_ext_follow(FollowSymlinks::No))`
+  始终相对目录句柄操作，`Metadata::from_file` 读取已打开句柄的元数据，
+  `_WindowsByHandle::{volume_serial_number, file_index}` 提供安全身份读取。实现还显式检查
+  `FILE_ATTRIBUTE_REPARSE_POINT`，并在打开失败后重新做一次 no-follow 句柄相对检查，以区分
+  条目替换与真实 I/O 失败。调用方没有 `unsafe`；版本精确锁定是因为两个扩展入口在依赖中
+  标为 `doc(hidden)`，升级必须重新执行本节 Spike 与 A10 用例。
+  三项能力已由真实 Windows 测试演示：句柄相对打开、替换后的重解析点拒绝、卷序列号 + 文件
+  索引的身份接受与拒绝。macOS 运行证据仍按 A11 单独记录，不因 Windows 实现而改变。
   这构成对“不新增 crate”的唯一例外：允许新增**一个仅 Windows 生效**的直接依赖，
   必须在同一个 PR 内更新根 `phase`、`PHASE_SCOPES`、allow / deny 语料与规格 §15.2。
-  在该抽象落地之前，Windows 上的目录源在启动时即返回 `InvalidConfig`；这只是临时状态，
-  不满足规格 §17.19 的 Windows 用例，不能作为 Phase 19 的验收结果。
+  在该抽象落地之前，Windows 上的目录源在启动时即返回 `InvalidConfig`；该临时状态已经由
+  本修订替换为真实实现。Windows 验收必须同时给出 A10 用例与本机运行证据，不能只凭编译结果。
 - **A4（§3.3）超时范围。** 8 秒是**整条重定向链加读体**的总期限（外层
   `tokio::time::timeout`），每跳的 `RequestBuilder::timeout` 与连接超时作为兜底。
 - **A5（§3.3、§4）持续失败的源。** 按配置间隔重试，不退避、不挂起，保留最后一次已提交
@@ -450,15 +455,16 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   `root_or_kind_change_resets_state`、`case_only_rename_is_a_new_signal_if_key_differs`
   （`cfg(target_os = "macos")`，依赖默认 APFS 的大小写不敏感）、
   `non_utf8_name_is_skipped`、`whole_redirect_chain_exceeds_deadline_is_timeout`、
-  `failing_source_retries_at_fixed_interval`。Windows 侧分两段：抽象落地前
-  `windows_directory_source_is_invalid_config_until_supported`；落地后
+  `failing_source_retries_at_fixed_interval`。Windows 抽象现已落地，必须通过
   `windows_opens_relative_to_root_handle`、
   `windows_reparse_point_substituted_after_stat_is_rejected`、
   `windows_file_replaced_between_stat_and_open_is_rejected`、
   `windows_unchanged_volume_serial_and_file_index_is_accepted`、
   `windows_changed_volume_serial_or_file_index_is_rejected`
-  （均 `cfg(target_os = "windows")`）。落地前，§8 表中既有的 Windows 目录遍历用例
-  （含 `junction_entry_is_skipped`）记为 `NOT_RUN`；落地并通过对应用例后才计入验收。
+  （均 `cfg(target_os = "windows")`），并通过 §8 表中既有的 Windows 目录遍历用例
+  （含 `junction_entry_is_skipped`）。原先的
+  `windows_directory_source_is_invalid_config_until_supported` 过渡断言不再代表 Windows
+  当前行为；只有真实 Windows 运行通过后才计入验收。
 - **A11（§8）平台证据。** 普通 PR 的 CI test job 只在 Ubuntu 上运行；macOS 证据来自手动
   触发的 `workflow_dispatch`（输入 `runner = macos-latest`）并在验收记录里注明运行链接；
   Windows 不在 CI 中，证据来自本机运行并注明。未运行的平台写 `NOT_RUN`，不得写成 PASS。

@@ -771,9 +771,9 @@ const PHASE_SCOPES: &[PhaseScope] = &[
     },
     PhaseScope {
         phase: 19,
-        // Phase 19 (0-Token signal ingestion, RFC 0229) adds no crate. Its adapters only enable
-        // features of crates already listed here (`tokio/net`, `rustix/fs` on Unix); features are
-        // not part of this allowlist, which judges crate names.
+        // Phase 19 (0-Token signal ingestion, RFC 0229) enables `tokio/net` and `rustix/fs` on
+        // Unix. A3 adds exactly one Windows-only crate for audited handle-relative opens and
+        // file identity; features are not part of this allowlist, which judges crate names.
         deps: &[
             "tokio",
             "tokio-util",
@@ -795,6 +795,7 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "futures-util",
             "tokio-stream",
             "cargo-nextest",
+            "cap-primitives",
         ],
         dev_deps: &[
             "serde_json",

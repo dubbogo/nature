@@ -272,14 +272,16 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 实现按堆叠顺序推进：#231（契约 + 存储 + 门禁升到 Phase 19）→ #232（目录 Adapter）与
 #233（Feed Adapter）并行 → #234（SignalWatcher + 装配）。验收证据记录在各 Issue 关闭评论。
 进度：#231～#234 已交付；#234 包含固定间隔 SignalWatcher、严格源配置、启动重配置
-复位和 `ServiceLifecycle` 装配。Windows 目录源仍按 RFC 0229 A3 返回 `InvalidConfig`：
-cap-std 4.0.3 spike 显示其文件身份 API 不在公开安全接口上，后续由 #239 收口；真实
-macOS 运行证据仍为 `NOT_RUN`，所以当前不是 Phase 19 完整验收。
+复位和 `ServiceLifecycle` 装配。#239 以 Windows-only `cap-primitives = "=4.0.3"` 交付
+句柄相对打开、重解析点拒绝与卷序列号 + 文件索引身份比对；真实 Windows 运行证据记录在
+Issue 关闭评论。真实 macOS 运行证据在手动 `workflow_dispatch` 通过前仍为 `NOT_RUN`，
+所以当前不是 Phase 19 完整验收。
 
 - 先提交中英双语 RFC，固定目录/Feed 信号模型、SSRF 边界、游标与 0-Token 证明方式。
 - RFC 0229 的决定：信号键为 source + 条目标识 + 内容摘要；目录每次轮询重算摘要、不跟随
   符号链接；Feed 只支持 HTTPS 上的 JSON Feed 1.1，重定向逐跳校验，DNS 校验在解析器内完成；
-  Atom / RSS 留待单独 RFC；不新增 crate，只显式启用 `tokio` 的 `net` 与 `rustix` 的 `fs` feature。
+  Atom / RSS 留待单独 RFC；除 A3 的 Windows-only `cap-primitives` 外不新增 crate，并显式启用
+  `tokio` 的 `net` 与 `rustix` 的 `fs` feature。
 - 实现确定性 SignalWatcher、Dir/Feed Adapter、SQLite cursor 与严格去重。
 - 默认 5 分钟、最低 10 秒、慢请求不重入；取消与退出有界。
 - 本阶段不发送通知、不创建 Task、不调用模型或工具。

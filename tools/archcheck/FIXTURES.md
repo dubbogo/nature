@@ -106,8 +106,8 @@ tests/fixtures/<case>/
 | `v48_phase17_denied` | spec | `phase = 17` with `tracing-subscriber`: rejected as outside the Phase 17 allowlist |
 | `v49_phase18_allowlist` | spec | Root manifest declares `phase = 18`: Phase 18 reuses the cumulative Phase 17 set without new dependencies and the summary names Phase 18 |
 | `v50_phase18_denied` | spec | `phase = 18` with `tracing-subscriber`: rejected as outside the Phase 18 allowlist |
-| `v51_phase19_allowlist` | spec | Root manifest declares `phase = 19`: Phase 19 reuses the cumulative Phase 18 set without new crates and the summary names Phase 19 |
-| `v52_phase19_denied` | spec | `phase = 19` with `tracing-subscriber`: rejected as outside the Phase 19 allowlist |
+| `v51_phase19_allowlist` | spec | Root manifest declares `phase = 19`: the cumulative Phase 19 set plus the Windows-only `cap-primitives` dependency from RFC 0229 A3 is allowed |
+| `v52_phase19_denied` | spec | `phase = 19` with `cap-std`: rejected because A3 selects only `cap-primitives` as the audited Windows abstraction |
 
 ## Deltas from the oracle
 
@@ -236,7 +236,7 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Drop the Phase 18 row, so `phase = 18` becomes an undefined phase | `v49_phase18_allowlist` (exit 0 → 1) |
 | Add `tracing-subscriber` to Phase 18 without a spec dependency entry | `v50_phase18_denied` (exit 1 → 0) |
 | Drop the Phase 19 row, so `phase = 19` becomes an undefined phase | `v51_phase19_allowlist` (exit 0 → 1) |
-| Add `tracing-subscriber` to Phase 19 without a spec dependency entry | `v52_phase19_denied` (exit 1 → 0) |
+| Drop `cap-primitives` from Phase 19 or add `cap-std` without a spec dependency entry | `v51_phase19_allowlist` (exit 0 → 1) or `v52_phase19_denied` (exit 1 → 0) |
 | Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,

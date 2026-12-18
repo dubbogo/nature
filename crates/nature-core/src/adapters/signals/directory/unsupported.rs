@@ -1,8 +1,7 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Non-Unix platforms: directory sources are unsupported until the audited Windows
-//! abstraction of RFC 0229 A3 lands. This is an interim state, not Phase 19 acceptance.
+//! Platforms without a directory implementation: construction fails closed.
 
 use async_trait::async_trait;
 
@@ -66,9 +65,7 @@ impl BlockingSignalSourcePort for DirectorySource {
 fn unsupported() -> SignalSourceError {
     SignalSourceError::InvalidConfig {
         field: "root",
-        reason: "directory sources are unsupported on this platform until the audited \
-                 Windows abstraction of RFC 0229 A3 lands"
-            .to_string(),
+        reason: "directory sources are unsupported on this platform".to_string(),
     }
 }
 
@@ -77,7 +74,7 @@ fn unsupported() -> SignalSourceError {
 pub struct DirectorySourceConfig;
 
 impl DirectorySourceConfig {
-    /// Returns `InvalidConfig` naming `root` (RFC 0229 A3 interim behaviour).
+    /// Returns `InvalidConfig` naming `root`.
     pub fn new(
         _source_id: &str,
         _root: &str,
@@ -87,7 +84,7 @@ impl DirectorySourceConfig {
         Err(unsupported())
     }
 
-    /// Always `InvalidConfig`; the signature matches the Unix side.
+    /// Always `InvalidConfig`; the signature matches the supported platforms.
     pub fn build(self) -> Result<DirectorySource, SignalSourceError> {
         Err(unsupported())
     }
@@ -97,11 +94,10 @@ impl DirectorySourceConfig {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
-    fn windows_directory_source_is_invalid_config_until_supported() {
-        let error = DirectorySourceConfig::new("inbox", "C:\\inbox", DirectoryLimits::default())
-            .unwrap_err();
+    fn unsupported_platform_directory_source_is_invalid_config() {
+        let error =
+            DirectorySourceConfig::new("inbox", "/inbox", DirectoryLimits::default()).unwrap_err();
         assert_eq!(error, unsupported());
     }
 }

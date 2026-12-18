@@ -10,9 +10,10 @@
   验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
   阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
   `docs/PROJECT_SPEC.md` §16～§17 为准。
-- Phase 19 的契约、SQLite cursor、Feed Adapter 与 Unix 目录 Adapter 已交付；#234 已交付
-  SignalWatcher、严格 `[[signal_sources]]` 配置与服务装配。Windows 目录 Adapter 的后续
-  Issue #239 与真实 macOS 运行证据尚未完成，因此不得据此宣称 Phase 19 完整验收。
+- Phase 19 的契约、SQLite cursor、Feed Adapter、Unix/Windows 目录 Adapter 已交付；#234 已交付
+  SignalWatcher、严格 `[[signal_sources]]` 配置与服务装配。Windows 目录 Adapter 由 #239
+  收口；真实 macOS 运行证据仍须按 RFC 0229 A11 单独取得，因此在证据齐备前不得宣称
+  Phase 19 完整验收。
 - “契约存在”“库级实现”“生产装配”“真实外部验证”必须分开描述。当前主服务没有装配所有
   已存在模块；Phase 18 专门收口 Outbox、审批恢复、票据绑定、SSE/监控与 trusted-host Router。
 - 不要声称未装配模块已从主服务可达，也不要把 mock、专项测试或历史报告写成当前生产验证。
@@ -53,10 +54,8 @@
   与 SQLite cursor；只产生持久化信号，不发送通知、不创建 Task、不调用模型或工具；
   不得提前实现 Phase 20～22。
 - 当前门禁范围到 Phase 19：根 `Cargo.toml` 的 `phase = 19`、`PHASE_SCOPES` 的 Phase 19 行
-  （与 Phase 18 同一累计清单，不新增 crate）、`v51_phase19_allowlist` / `v52_phase19_denied`
-  语料与规格 §15.2/§16 已对齐。Phase 19 的 Windows 目录源若按 RFC 0229 A3 引入一个仅
-  Windows 生效的直接依赖，必须在同一个 PR 内扩展 `PHASE_SCOPES` 的累计清单、对应
-  allow/deny 语料及规格 §15.2/§16；后续阶段同理。
+  （在 Phase 18 累计清单上增加 RFC 0229 A3 唯一允许的 Windows-only `cap-primitives`）、
+  `v51_phase19_allowlist` / `v52_phase19_denied` 语料与规格 §15.2/§16 已对齐；后续阶段同理。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 - 前一阶段验收未通过，不得进入下一阶段；验收证据以对应 Issue 的关闭评论为准。

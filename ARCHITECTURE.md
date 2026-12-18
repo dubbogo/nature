@@ -161,7 +161,7 @@ Chat 轨道默认不升到 `High`：交互式会话优先首字延迟，重推�
 | 服务化与 Sandbox | Phase 6 | `adapters/sandbox`、HTTP 入口 |
 | Operation Review 与可信宿主边界 | Phase 8～17 | `runtime/retention_*`、`adapters/storage/sqlite/retention_*` |
 | 生产装配与安全闭环 | Phase 18 | `bootstrap/composition_root.rs`、`runtime/`、HTTP Router |
-| 0-Token 信号感知 | Phase 19 | `runtime/signal_watcher.rs`、`adapters/signals/`、`adapters/storage/sqlite/signals.rs`；Unix 范围已实现，Windows 目录源与 macOS 运行证据待完成 |
+| 0-Token 信号感知 | Phase 19 | `runtime/signal_watcher.rs`、`adapters/signals/`、`adapters/storage/sqlite/signals.rs`；Unix/Windows 目录源已实现，macOS 运行证据待完成 |
 | 安静主动性 | Phase 20 | 规划中；必须保持 contracts/runtime/adapters 分层 |
 | 受控能力进化与进程监督 | Phase 21～22 | 规划中；Supervisor 不得依赖业务 Runtime |
 

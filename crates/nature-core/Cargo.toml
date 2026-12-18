@@ -44,6 +44,10 @@ tokio-stream.workspace = true
 # `fs` (RFC 0229 §6, Unix only): handle-relative `openat` + `O_NOFOLLOW` for directory sources.
 rustix = { workspace = true, features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# RFC 0229 A3: safe handle-relative opens, reparse-point rejection and file identity.
+cap-primitives.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 serde_json.workspace = true

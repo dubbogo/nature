@@ -454,20 +454,27 @@ implementation PRs.
   `unsafe` blocks, and this repository forbids `unsafe` in application code, so the calls must sit
   behind an audited safe abstraction. The Windows side therefore uses an audited, capability-based
   directory abstraction that offers handle-relative opening, no-follow semantics and file identity
-  without callers writing `unsafe`; `cap-std` is a **candidate**, not an accepted implementation:
-  directory capability confinement is not the rejection of every reparse point, and its
-  `MetadataExt` is implemented on Unix only, so nothing may be inferred about the three Windows
-  capabilities from it. A minimal spike must demonstrate, through safe public APIs, handle-relative
-  opening, rejection of a substituted reparse point and identity comparison by volume serial number
-  plus file index, list the exact APIs and dependencies used and record the verification date;
-  if this cannot be done within the one-direct-dependency constraint, another audited abstraction is
-  chosen instead. Until all three capabilities are demonstrated, directory sources on Windows count
-  as unsupported. This is the only exception
+  without callers writing `unsafe`. The `cap-std 4.0.3` spike proved that directory capability
+  confinement is not the rejection of every reparse point and that file identity is not exposed by
+  its safe public interface, so it is not selected. A follow-up spike on 2026-12-18 accepts
+  `cap-primitives = "=4.0.3"` as the only Windows-only direct dependency: `open_ambient_dir` opens
+  the resolved ancestors, `stat(..., FollowSymlinks::No)` and
+  `open_dir_nofollow` / `open(..., OpenOptions::_cap_fs_ext_follow(FollowSymlinks::No))` always
+  operate relative to a directory handle, `Metadata::from_file` reads metadata from the opened
+  handle, and `_WindowsByHandle::{volume_serial_number, file_index}` provides safe identity reads.
+  The implementation also checks `FILE_ATTRIBUTE_REPARSE_POINT` explicitly and repeats the
+  handle-relative no-follow inspection after an open failure, distinguishing an entry replacement
+  from a real I/O failure. Callers contain no `unsafe`; the version is pinned exactly because the
+  two extension entry points are `doc(hidden)` in the dependency, so an upgrade must repeat this
+  section's spike and the A10 cases. Real Windows tests demonstrate all three capabilities:
+  handle-relative opening, rejection of a substituted reparse point, and acceptance or rejection
+  of volume serial number plus file index identity. macOS runtime evidence remains separate under
+  A11 and is unchanged by the Windows implementation. This is the only exception
   to "no new crate": one **Windows-only** direct dependency may be added, and the same PR must
   update the root `phase`, `PHASE_SCOPES`, the allow / deny fixtures and spec §15.2.
-  Until that abstraction lands, a directory source on Windows fails at startup with
-  `InvalidConfig`; that is an interim state only, it does not satisfy the Windows cases of spec
-  §17.19 and cannot count as Phase 19 acceptance.
+  Before that abstraction landed, a directory source on Windows failed at startup with
+  `InvalidConfig`; this amendment replaces that interim state with the real implementation.
+  Windows acceptance must include the A10 cases and local runtime evidence, not compilation alone.
 - **A4 (§3.3) Timeout scope.** The 8 seconds are one deadline for the **whole redirect chain plus
   body reading** (an outer `tokio::time::timeout`); the per-hop `RequestBuilder::timeout` and the
   connect timeout are backstops.
@@ -529,16 +536,17 @@ implementation PRs.
   (`cfg(target_os = "macos")`, relying on the case-insensitivity of default APFS),
   `non_utf8_name_is_skipped`,
   `whole_redirect_chain_exceeds_deadline_is_timeout`,
-  `failing_source_retries_at_fixed_interval`. The Windows side has two stages: before the
-  abstraction lands, `windows_directory_source_is_invalid_config_until_supported`; after it lands,
+  `failing_source_retries_at_fixed_interval`. The Windows abstraction has landed and must pass
   `windows_opens_relative_to_root_handle`,
   `windows_reparse_point_substituted_after_stat_is_rejected`,
   `windows_file_replaced_between_stat_and_open_is_rejected`,
   `windows_unchanged_volume_serial_and_file_index_is_accepted` and
   `windows_changed_volume_serial_or_file_index_is_rejected`
-  (all `cfg(target_os = "windows")`). Before the abstraction lands, the existing Windows
-  directory traversal cases of the §8 table (including `junction_entry_is_skipped`) are `NOT_RUN`;
-  they count towards acceptance only once it has landed and those cases pass.
+  (all `cfg(target_os = "windows")`), plus the existing Windows directory traversal cases of the
+  §8 table (including `junction_entry_is_skipped`). The former
+  `windows_directory_source_is_invalid_config_until_supported` transitional assertion no longer
+  represents current Windows behaviour; the cases count towards acceptance only after a real
+  Windows run passes.
 - **A11 (§8) Platform evidence.** The CI test job of an ordinary pull request runs on Ubuntu only;
   macOS evidence comes from a manually triggered `workflow_dispatch` (input
   `runner = macos-latest`) and the acceptance record links that run; Windows is not in CI, so its
