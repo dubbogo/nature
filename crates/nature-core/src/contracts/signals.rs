@@ -204,7 +204,7 @@ impl SignalCommit {
         if self.feed_url.is_some() != feed_expected {
             return Err(invalid("feed_url"));
         }
-        if self.body_digest.is_some() && !feed_expected {
+        if self.body_digest.is_some() != feed_expected {
             return Err(invalid("body_digest"));
         }
         if self.cursor.resume_after.is_some() && !root_expected {
@@ -360,6 +360,10 @@ mod tests {
             files: Vec::new(),
         };
         assert_eq!(commit.validate(), Ok(()));
+
+        let digest = commit.body_digest.take();
+        assert_eq!(commit.validate().unwrap_err(), invalid("body_digest"));
+        commit.body_digest = digest;
 
         commit.root = Some("/tmp".to_string());
         assert_eq!(commit.validate().unwrap_err(), invalid("root"));

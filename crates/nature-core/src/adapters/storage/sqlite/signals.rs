@@ -334,6 +334,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_rejects_states_that_mix_kind_specific_columns() {
+        let (repository, _temp) = repository().await;
+        let pool = repository.pool.clone();
+        let insert = "INSERT INTO signal_source_state \
+             (source_id, kind, root, cursor_value, etag, last_modified, resume_after, feed_url, \
+             body_digest, last_polled_at_millis) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let feed_body = Some(vec![0_u8; 32]);
+        for (label, kind, root, etag, resume_after, feed_url, body_digest) in [
+            (
+                "directory with validators",
+                "directory",
+                Some("/tmp/docs"),
+                Some("\"etag\""),
+                None,
+                None,
+                None,
+            ),
+            (
+                "directory with a body digest",
+                "directory",
+                Some("/tmp/docs"),
+                None,
+                None,
+                None,
+                feed_body.clone(),
+            ),
+            (
+                "feed without a body digest",
+                "feed",
+                None,
+                None,
+                None,
+                Some("https://example.com/feed.json"),
+                None,
+            ),
+            (
+                "feed with a resume point",
+                "feed",
+                None,
+                None,
+                Some("a.md"),
+                Some("https://example.com/feed.json"),
+                feed_body.clone(),
+            ),
+        ] {
+            let result = sqlx::query(insert)
+                .bind("mixed")
+                .bind(kind)
+                .bind(root)
+                .bind("v1")
+                .bind(etag)
+                .bind(Option::<String>::None)
+                .bind(resume_after)
+                .bind(feed_url)
+                .bind(body_digest)
+                .bind(NOW)
+                .execute(&pool)
+                .await;
+            assert!(result.is_err(), "{label} must violate the table CHECK");
+        }
+    }
+
+    #[tokio::test]
     async fn commit_deduplicates_on_the_whole_primary_key() {
         let (repository, _temp) = repository().await;
         let first = repository

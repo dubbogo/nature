@@ -19,6 +19,8 @@ pub const MAX_HEADLINE_BYTES: usize = 512;
 const ESC: char = '\u{1b}';
 const BEL: char = '\u{07}';
 const ST: char = '\u{9c}';
+/// CAN and SUB abort a control sequence in progress (ECMA-48 section 5.5).
+const CANCEL: [char; 2] = ['\u{18}', '\u{1a}'];
 
 /// CSI / OSC / string introducers in their 7-bit (`ESC x`) and 8-bit C1 forms.
 #[derive(Clone, Copy)]
@@ -61,6 +63,9 @@ fn skip_csi(chars: &[char], mut index: usize) -> usize {
     while index < chars.len() {
         let char = chars[index];
         index += 1;
+        if CANCEL.contains(&char) {
+            break;
+        }
         if ('\u{40}'..='\u{7e}').contains(&char) {
             break;
         }
@@ -73,6 +78,9 @@ fn skip_string(chars: &[char], mut index: usize, bel_terminates: bool) -> usize 
     while index < chars.len() {
         let char = chars[index];
         index += 1;
+        if CANCEL.contains(&char) {
+            break;
+        }
         if char == ST || (bel_terminates && char == BEL) {
             break;
         }
@@ -191,6 +199,13 @@ mod tests {
         assert_eq!(sanitise_headline("a\u{9d}8;;x\u{9c}b"), "ab");
         assert_eq!(sanitise_headline("a\u{90}+q\u{9c}b"), "ab");
         assert_eq!(sanitise_headline("a\u{9c}b"), "ab");
+    }
+
+    #[test]
+    fn cancellation_characters_abort_a_sequence_in_progress() {
+        assert_eq!(sanitise_headline("a\u{1b}[31\u{18}hello"), "ahello");
+        assert_eq!(sanitise_headline("a\u{1b}[31\u{1a}hello"), "ahello");
+        assert_eq!(sanitise_headline("a\u{1b}]0;x\u{18}hello"), "ahello");
     }
 
     #[test]
