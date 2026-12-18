@@ -272,5 +272,6 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
   `Unknown` 不得自动重放语义一致。
 - v3（2026-12-19）：§7 明确三条 Inbox 路由位于主服务 Task API 前缀下
   （`/api/inbox`、`/api/inbox/{intent_id}/close`、`/api/inbox/{intent_id}/ignore`）；主服务没有
-  鉴权器，英文版曾误写为 trusted-host API，现与中文版一致。`close` / `ignore` 幂等，对不是
-  Inbox 事实的 Intent 返回 `404 inbox_not_found`。
+  鉴权器，英文版曾误写为 trusted-host API，现与中文版一致。`close` / `ignore` 幂等：同一个 Intent
+  至多计一次 `ignore_count`，`ignore` 作用在已 `close` 的 Inbox Intent 上仍计一次；不是 Inbox 事实的
+  Intent（含被人工核验关闭的）返回 `404 inbox_not_found`。

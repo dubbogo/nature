@@ -302,5 +302,7 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 - v3 (2026-12-19): §7 — the three Inbox routes ship under the Task API prefix
   (`/api/inbox`, `/api/inbox/{intent_id}/close`, `/api/inbox/{intent_id}/ignore`) on the main
   service, which has no authenticator; the English text wrongly sent the writes to the
-  trusted-host API and now matches the Chinese original. `close` / `ignore` are idempotent and
-  answer `404 inbox_not_found` for intents that are not Inbox facts.
+  trusted-host API and now matches the Chinese original. `close` / `ignore` are idempotent: one
+  Intent raises `ignore_count` at most once, and `ignore` on an already closed Inbox Intent
+  still records that one penalty; intents that are not Inbox facts (including those closed
+  by a manual review) answer `404 inbox_not_found`.

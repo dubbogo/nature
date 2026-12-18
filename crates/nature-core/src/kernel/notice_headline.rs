@@ -28,7 +28,7 @@ pub const CREDENTIAL_MARKER: &str = "[credential]";
 pub const REDACTED_MARKER: &str = "[redacted]";
 
 /// Credential keys, matched case-insensitively; `=` and `:` forms share one scanner.
-const CREDENTIAL_KEYS: [&str; 12] = [
+const CREDENTIAL_KEYS: [&str; 13] = [
     "token=",
     "password=",
     "secret=",
@@ -41,16 +41,53 @@ const CREDENTIAL_KEYS: [&str; 12] = [
     "apikey:",
     "api-key:",
     "private_key:",
+    "authorization:",
 ];
 
 /// Returns the Inbox-safe form of a signal headline.
 pub fn sanitise_notice_headline(raw: &str) -> String {
+    // The Phase 19 sanitiser cuts at 512 bytes. A credential that straddles the cut keeps only
+    // its prefix and a short tail, too short for the length rules below, so the cut token is
+    // redacted when the input was actually truncated.
+    let truncated = raw.len() > MAX_HEADLINE_BYTES;
     let base = sanitise_headline(raw);
     let stripped = strip_credentials(&strip_paths(&base));
+    let stripped = if truncated {
+        redact_cut_credential(stripped)
+    } else {
+        stripped
+    };
     if stripped.len() > MAX_NOTICE_HEADLINE_BYTES {
         return REDACTED_MARKER.to_string();
     }
     stripped
+}
+
+/// Fragments that mark the last token of a truncated line as the start of a credential.
+const CUT_CREDENTIAL_HINTS: [&str; 9] = [
+    "sk-",
+    "bearer",
+    "token=",
+    "password",
+    "secret=",
+    "api_key",
+    "apikey",
+    "akia",
+    "-----begin",
+];
+
+fn redact_cut_credential(text: String) -> String {
+    let start = text.rfind(is_separator).map_or(0, |index| index + 1);
+    let lowered = text[start..].to_ascii_lowercase();
+    if CUT_CREDENTIAL_HINTS
+        .iter()
+        .any(|hint| lowered.contains(hint))
+    {
+        let mut output = text[..start].to_string();
+        output.push_str(CREDENTIAL_MARKER);
+        return output;
+    }
+    text
 }
 
 /// Token boundaries: a token is a maximal run of characters that are not ASCII whitespace or
@@ -98,7 +135,7 @@ fn strip_paths(text: &str) -> String {
 
 fn is_path_token(token: &str) -> bool {
     let bytes = token.as_bytes();
-    if token.starts_with('/') && token.len() > 1 && token[1..].contains('/') {
+    if token.starts_with('/') && token.len() > 1 {
         return true;
     }
     if token.starts_with("~/") {
@@ -201,6 +238,13 @@ fn strip_credentials(text: &str) -> String {
                 terminator + 1
             } else {
                 value_end(text, value_start)
+            };
+            // `Authorization: <scheme> <token>` carries two tokens; the scheme alone is not
+            // the secret, so the second token is part of the value.
+            let end = if key == "authorization:" && text[end..].starts_with(' ') {
+                value_end(text, end + 1)
+            } else {
+                end
             };
             ranges.push((start, end.max(start)));
             search_from = terminator + 1;
@@ -322,6 +366,7 @@ mod tests {
             strip_paths("and/or 3/4 a:b c:/ / alone"),
             "and/or 3/4 a:b c:/ / alone"
         );
+        assert_eq!(strip_paths("see /root and /etc"), "see [path] and [path]");
     }
 
     #[test]
@@ -347,6 +392,10 @@ mod tests {
         assert_eq!(
             strip_credentials("clone https://bob:hunter2@host/x?y=1"),
             "clone https://[credential]host/x?y=1"
+        );
+        assert_eq!(
+            strip_credentials("Authorization: Basic dXNlcjpwYXNz"),
+            "[credential]"
         );
         assert_eq!(
             strip_credentials("-----BEGIN PRIVATE KEY-----\nMIIEow"),
@@ -396,6 +445,20 @@ mod tests {
 
         // Each short path token grows into a longer marker, so the Phase 19 truncation alone
         // cannot keep the result under the limit.
+        // A credential cut by the 512-byte boundary keeps only a short tail; the cut token is
+        // redacted because the input was truncated.
+        let cut = format!("{} sk-abcdefghij", "x".repeat(505));
+        let cut = sanitise_notice_headline(&cut);
+        assert!(
+            cut == REDACTED_MARKER || cut.ends_with(CREDENTIAL_MARKER),
+            "{cut}"
+        );
+        assert!(!cut.contains("sk-abcdefghij"));
+        assert_eq!(
+            sanitise_notice_headline("note sk-abcdefghij"),
+            "note sk-abcdefghij"
+        );
+
         let expanded = vec!["/a/b"; 200].join(" ");
         assert_eq!(sanitise_notice_headline(&expanded), REDACTED_MARKER);
     }

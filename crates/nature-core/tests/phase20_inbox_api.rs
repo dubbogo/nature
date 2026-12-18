@@ -214,6 +214,41 @@ async fn dlp_strips_credentials_paths_and_long_lines() {
     assert!(!headline.contains("s3cr3t-value"));
 }
 
+/// Length of one `tracing::…!( … )` invocation, following parentheses so a nested call such as
+/// `key = ?digest(x)` does not end the scan early.
+fn macro_invocation_end(source: &str) -> usize {
+    let open = source
+        .find('(')
+        .expect("macro invocation opens a parenthesis");
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, character) in source.char_indices().skip_while(|(index, _)| *index < open) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    source.len()
+}
+
 #[test]
 fn logs_never_contain_headline() {
     // No log subscriber is shipped in the workspace, so the guarantee is pinned statically: no
@@ -228,13 +263,13 @@ fn logs_never_contain_headline() {
         let mut rest = source;
         while let Some(start) = rest.find("tracing::") {
             let invocation = &rest[start..];
-            let end = invocation.find(");").expect("macro invocation ends");
+            let end = macro_invocation_end(invocation);
             assert!(
                 !invocation[..end].contains("headline"),
                 "log statement must not carry the headline: {}",
                 &invocation[..end]
             );
-            rest = &invocation[end + 2..];
+            rest = &invocation[end..];
         }
     }
 }
@@ -352,13 +387,16 @@ async fn close_and_ignore_are_idempotent() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["state"], "closed");
     }
-    // A close followed by an ignore never raises the ignore count.
+    // `ignore` after `close` still records the penalty exactly once per intent; a repeated
+    // ignore never raises it again.
+    let (status, body) = send(app.clone(), post("/api/inbox/close-me/ignore")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let (status, _) = send(app.clone(), post("/api/inbox/close-me/ignore")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         topic_state(&pool).await.1,
-        1,
-        "ignore count is raised exactly once"
+        2,
+        "each intent raises the ignore count at most once"
     );
 
     let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notice_operations")
@@ -366,23 +404,36 @@ async fn close_and_ignore_are_idempotent() {
         .await
         .expect("operations");
     assert_eq!(operations, 0, "manual actions create no Operation");
-    let events = sqlx::query_as::<_, (String, String)>(
-        "SELECT event_kind, payload FROM notice_events ORDER BY event_kind",
+    let events = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT event_kind, intent_id, payload FROM notice_events \
+         ORDER BY event_kind, intent_id",
     )
     .fetch_all(&pool)
     .await
     .expect("events");
     let kinds = events
         .iter()
-        .map(|(kind, _)| kind.as_str())
+        .map(|(kind, intent_id, _)| format!("{kind}:{intent_id}"))
         .collect::<Vec<_>>();
-    assert_eq!(kinds, ["inbox_closed", "inbox_ignored"]);
+    assert_eq!(
+        kinds,
+        [
+            "inbox_closed:close-me",
+            "inbox_ignored:close-me",
+            "inbox_ignored:ignore-me",
+        ]
+    );
     assert!(
         events
             .iter()
-            .all(|(_, payload)| !payload.contains("headline"))
+            .all(|(_, _, payload)| !payload.contains("headline"))
     );
-    assert!(events[1].1.contains("\"ignored\":true"));
+    assert!(events[0].2.contains("\"ignored\":false"));
+    assert!(
+        events[1..]
+            .iter()
+            .all(|(_, _, payload)| payload.contains("\"ignored\":true"))
+    );
 
     for (path, expected) in [
         ("/api/inbox/missing/close", StatusCode::NOT_FOUND),

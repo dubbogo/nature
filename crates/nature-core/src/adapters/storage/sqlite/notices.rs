@@ -817,9 +817,9 @@ impl NoticeRepository for SqliteNoticeRepository {
         .map_err(busy_as_conflict)?
         .ok_or_else(not_found)?;
         if row.5 == "closed" {
-            // Idempotent: a second close or ignore changes nothing, in particular it never
-            // raises `ignore_count` again. An intent closed elsewhere (a manual review) was never
-            // an Inbox fact, so it is reported like an unknown intent.
+            // Closed through the Inbox: a repeated close or ignore changes nothing, in
+            // particular it never raises `ignore_count` twice. An intent closed elsewhere (a
+            // manual review) was never an Inbox fact, so it is reported like an unknown one.
             let closed_here = sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM notice_events \
                  WHERE intent_id = ? AND event_kind IN ('inbox_closed', 'inbox_ignored')",
@@ -828,10 +828,23 @@ impl NoticeRepository for SqliteNoticeRepository {
             .fetch_one(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;
-            tx.commit().await.map_err(busy_as_conflict)?;
-            if closed_here != 1 {
+            if closed_here == 0 {
+                tx.commit().await.map_err(busy_as_conflict)?;
                 return Err(not_found());
             }
+            let ignored_here = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM notice_events WHERE intent_id = ? AND event_kind = 'inbox_ignored'",
+            )
+            .bind(intent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            // `ignore` means "count one ignore and close": when the intent was only closed
+            // before, the first ignore still records the penalty exactly once.
+            if action == InboxAction::Ignore && ignored_here == 0 {
+                Self::record_ignore(&mut tx, intent_id, &row.1, now_millis).await?;
+            }
+            tx.commit().await.map_err(busy_as_conflict)?;
             return InboxEntry::try_from(&row);
         }
         if row.5 != "inbox" {
@@ -852,52 +865,84 @@ impl NoticeRepository for SqliteNoticeRepository {
                 "notice intent {intent_id} changed while being closed"
             )));
         }
-        let (event_kind, ignored) = match action {
-            InboxAction::Close => ("inbox_closed", false),
-            InboxAction::Ignore => {
-                let raised = sqlx::query(
-                    "UPDATE notice_topics SET ignore_count = ignore_count + 1, \
-                     updated_at_millis = ? WHERE topic_id = ? AND ignore_count < 4294967295",
+        // Events carry identifiers only; the headline never leaves the Inbox response.
+        match action {
+            InboxAction::Close => {
+                let payload = serde_json::json!({
+                    "intent_id": intent_id,
+                    "topic_id": row.1,
+                    "ignored": false,
+                })
+                .to_string();
+                sqlx::query(
+                    "INSERT INTO notice_events \
+                     (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+                     VALUES (?, ?, NULL, 'inbox_closed', ?, ?)",
                 )
+                .bind(format!("inbox_closed-{intent_id}"))
+                .bind(intent_id)
+                .bind(&payload)
                 .bind(now_millis)
-                .bind(&row.1)
                 .execute(&mut *tx)
                 .await
-                .map_err(busy_as_conflict)?
-                .rows_affected();
-                if raised != 1 {
-                    return Err(precondition(format!(
-                        "notice topic {} cannot record another ignore",
-                        row.1
-                    )));
-                }
-                ("inbox_ignored", true)
+                .map_err(busy_as_conflict)?;
             }
-        };
-        // Events carry identifiers only; the headline never leaves the Inbox response.
+            InboxAction::Ignore => {
+                Self::record_ignore(&mut tx, intent_id, &row.1, now_millis).await?
+            }
+        }
+        tx.commit().await.map_err(busy_as_conflict)?;
+        let mut closed_row = row;
+        closed_row.5 = "closed".to_string();
+        InboxEntry::try_from(&closed_row)
+    }
+}
+
+impl SqliteNoticeRepository {
+    /// Raises the topic `ignore_count` by one and appends the identifier-only ignore event.
+    ///
+    /// Enforcement point: both writes run in the caller's `BEGIN IMMEDIATE` transaction, and the
+    /// caller invokes this at most once per intent (the `inbox_ignored` event is the record).
+    async fn record_ignore(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        intent_id: &str,
+        topic_id: &str,
+        now_millis: i64,
+    ) -> Result<(), StorageError> {
+        let raised = sqlx::query(
+            "UPDATE notice_topics SET ignore_count = ignore_count + 1, updated_at_millis = ? \
+             WHERE topic_id = ? AND ignore_count < 4294967295",
+        )
+        .bind(now_millis)
+        .bind(topic_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if raised != 1 {
+            return Err(precondition(format!(
+                "notice topic {topic_id} cannot record another ignore"
+            )));
+        }
         let payload = serde_json::json!({
             "intent_id": intent_id,
-            "topic_id": row.1,
-            "ignored": ignored,
+            "topic_id": topic_id,
+            "ignored": true,
         })
         .to_string();
         sqlx::query(
             "INSERT INTO notice_events \
              (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
-             VALUES (?, ?, NULL, ?, ?, ?)",
+             VALUES (?, ?, NULL, 'inbox_ignored', ?, ?)",
         )
-        .bind(format!("{event_kind}-{intent_id}"))
+        .bind(format!("inbox_ignored-{intent_id}"))
         .bind(intent_id)
-        .bind(event_kind)
         .bind(&payload)
         .bind(now_millis)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(busy_as_conflict)?;
-        tx.commit().await.map_err(busy_as_conflict)?;
-        let mut closed_row = row;
-        closed_row.5 = "closed".to_string();
-        InboxEntry::try_from(&closed_row)
+        Ok(())
     }
 }
 
