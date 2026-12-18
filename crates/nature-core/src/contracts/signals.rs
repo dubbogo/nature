@@ -136,6 +136,8 @@ pub enum SourcePoll {
     Unchanged {
         /// Cursor to persist.
         cursor: SourceCursor,
+        /// File rows observed by this poll (RFC 0229 section 2); empty for feed sources.
+        files: Vec<SignalFileState>,
     },
     /// One or more entries changed, or the scan budget was exhausted.
     Changed {
@@ -145,6 +147,8 @@ pub enum SourcePoll {
         entries: Vec<ExternalSignal>,
         /// `true` when the budget ran out; `cursor.resume_after` says where to continue.
         budget_exhausted: bool,
+        /// File rows observed by this poll (RFC 0229 section 2); empty for feed sources.
+        files: Vec<SignalFileState>,
     },
 }
 
@@ -152,7 +156,17 @@ impl SourcePoll {
     /// Cursor to persist for this outcome.
     pub fn cursor(&self) -> &SourceCursor {
         match self {
-            Self::Unchanged { cursor } | Self::Changed { cursor, .. } => cursor,
+            Self::Unchanged { cursor, .. } | Self::Changed { cursor, .. } => cursor,
+        }
+    }
+
+    /// File rows observed by this poll; the caller persists exactly these with the cursor.
+    ///
+    /// They travel with the poll result because the poll is the only observation of the files:
+    /// a second read could see a different state than the one the cursor was computed from.
+    pub fn files(&self) -> &[SignalFileState] {
+        match self {
+            Self::Unchanged { files, .. } | Self::Changed { files, .. } => files,
         }
     }
 }
@@ -177,7 +191,9 @@ pub struct SignalFileState {
 /// the rest, even when it finishes and clears `resume_after`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalCommit {
-    /// Configured source kind; a mismatch with the stored kind resets the source (A6).
+    /// Configured source kind. A mismatch with the stored kind means the source was
+    /// reconfigured: the caller must run [`SignalRepository::reset_state`] before polling the
+    /// new configuration (RFC 0229 A6); `commit_poll` never resets anything by itself.
     pub kind: SignalSourceKind,
     /// Canonical root of a directory source; `None` for feed sources.
     pub root: Option<String>,
@@ -189,7 +205,8 @@ pub struct SignalCommit {
     pub body_digest: Option<[u8; 32]>,
     /// Epoch milliseconds of this poll.
     pub last_polled_at_millis: i64,
-    /// Complete file table of a directory source after this poll; empty for feed sources.
+    /// File rows the poll observed in the leg it processed (RFC 0229 section 2); rows outside
+    /// the leg `(previous resume point, new resume point]` are rejected. Empty for feed sources.
     pub files: Vec<SignalFileState>,
     /// Directory sources: `true` only when this scan started from the root (a full scan).
     /// Feed sources: always `true` (every poll is complete).
@@ -411,7 +428,8 @@ mod tests {
         let cursor = SourceCursor::default();
         assert_eq!(
             SourcePoll::Unchanged {
-                cursor: cursor.clone()
+                cursor: cursor.clone(),
+                files: Vec::new()
             }
             .cursor(),
             &cursor
@@ -421,6 +439,7 @@ mod tests {
                 cursor: cursor.clone(),
                 entries: Vec::new(),
                 budget_exhausted: false,
+                files: Vec::new(),
             }
             .cursor(),
             &cursor

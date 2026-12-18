@@ -181,6 +181,40 @@ impl SignalRepository for SqliteSignalRepository {
         .await
         .map_err(write_error)?
         .flatten();
+        // Enforcement point (RFC 0229 section 2): a scan may span several polls. Each commit
+        // owns exactly the leg it processed, `(previous resume point, new resume point]`; rows
+        // outside the leg belong to earlier legs of the same scan or to the not-yet-scanned
+        // part and are left alone. A scan that started from the root owns `(-inf, resume point]`,
+        // a finished leg owns `(previous, +inf)`, so a completed scan always converges to the
+        // exact file table, however many polls it took. A continuation without a stored resume
+        // point has no leg and would claim the whole table, so it is rejected before any write.
+        let leg = match commit.kind {
+            SignalSourceKind::Directory => {
+                if !commit.full_scan && previous_resume_after.is_none() {
+                    return Err(StorageError::PreconditionFailed {
+                        reason: "continuation without a stored resume point".to_string(),
+                    });
+                }
+                let leg_start = if commit.full_scan {
+                    None
+                } else {
+                    previous_resume_after.as_deref()
+                };
+                Some((leg_start, commit.cursor.resume_after.as_deref()))
+            }
+            SignalSourceKind::Feed => None,
+        };
+        if let Some((leg_start, leg_end)) = leg {
+            let outside = commit.files.iter().any(|file| {
+                leg_start.is_some_and(|start| file.rel_path.as_str() <= start)
+                    || leg_end.is_some_and(|end| file.rel_path.as_str() > end)
+            });
+            if outside {
+                return Err(StorageError::PreconditionFailed {
+                    reason: "file rows outside the processed scan leg".to_string(),
+                });
+            }
+        }
 
         for signal in signals {
             let result = sqlx::query(
@@ -225,19 +259,7 @@ impl SignalRepository for SqliteSignalRepository {
         .await
         .map_err(write_error)?;
 
-        // Enforcement point (RFC 0229 section 2): a scan may span several polls. Each commit
-        // owns exactly the leg it processed, `(previous resume point, new resume point]`, and
-        // replaces the rows of that leg; rows outside the leg belong to earlier legs of the same
-        // scan or to the not-yet-scanned part and are left alone. A scan that started from the
-        // root owns `(-inf, resume point]`, a finished leg owns `(previous, +inf)`, so a completed
-        // scan always converges to the exact file table, however many polls it took.
-        if commit.kind == SignalSourceKind::Directory {
-            let leg_end = commit.cursor.resume_after.as_deref();
-            let leg_start = if commit.full_scan {
-                None
-            } else {
-                previous_resume_after.as_deref()
-            };
+        if let Some((leg_start, leg_end)) = leg {
             sqlx::query(
                 "DELETE FROM signal_source_files \
                  WHERE source_id = ? \
@@ -502,6 +524,53 @@ mod tests {
                     .expect("count rows");
             assert_eq!(rows, expected, "{rel_path} after the completed scan");
         }
+    }
+
+    #[tokio::test]
+    async fn continuation_without_a_stored_resume_point_is_rejected_before_writing() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let mut stray = directory_commit();
+        stray.full_scan = false;
+        stray.cursor.resume_after = Some("b.md".to_string());
+        stray.files = vec![SignalFileState {
+            rel_path: "c.md".to_string(),
+            mtime_millis: 1,
+            len: 1,
+            digest: [1; 32],
+        }];
+        let error = repository
+            .commit_poll(&source, &[signal("a", 1)], &stray)
+            .await
+            .expect_err("a continuation needs a stored resume point");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
+        assert_eq!(repository.load_state(&source).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn file_rows_outside_the_processed_leg_are_rejected() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let mut partial = directory_commit();
+        partial.cursor.resume_after = Some("b.md".to_string());
+        repository
+            .commit_poll(&source, &[], &partial)
+            .await
+            .expect("first leg");
+
+        let mut next_leg = directory_commit();
+        next_leg.full_scan = false;
+        next_leg.files = vec![SignalFileState {
+            rel_path: "a.md".to_string(),
+            mtime_millis: 1,
+            len: 1,
+            digest: [2; 32],
+        }];
+        let error = repository
+            .commit_poll(&source, &[], &next_leg)
+            .await
+            .expect_err("a row before the leg start must be rejected");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
     }
 
     #[tokio::test]

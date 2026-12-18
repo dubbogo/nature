@@ -78,7 +78,16 @@ fn skip_csi(chars: &[char], mut index: usize) -> usize {
 }
 
 /// Consumes an OSC sequence (BEL or ST terminated) or a DCS / SOS / PM / APC string (ST only).
-fn skip_string(chars: &[char], mut index: usize, bel_terminates: bool) -> usize {
+///
+/// `abort_on_esc` follows the terminal convention that an `ESC` other than ST ends an OSC
+/// string and starts a new sequence; DCS / SOS / PM / APC strings end with ST only (RFC 0229 A8),
+/// so any other `ESC` inside their payload is swallowed with the payload.
+fn skip_string(
+    chars: &[char],
+    mut index: usize,
+    bel_terminates: bool,
+    abort_on_esc: bool,
+) -> usize {
     while index < chars.len() {
         let char = chars[index];
         index += 1;
@@ -93,9 +102,11 @@ fn skip_string(chars: &[char], mut index: usize, bel_terminates: bool) -> usize 
                 index += 1;
                 break;
             }
-            // Any other ESC aborts the string and starts a new sequence.
-            index -= 1;
-            break;
+            if abort_on_esc {
+                // Any other ESC aborts the string and starts a new sequence.
+                index -= 1;
+                break;
+            }
         }
     }
     index
@@ -134,11 +145,27 @@ pub fn sanitise_headline(raw: &str) -> String {
         let skip_to = if char == ESC {
             match next < chars.len() {
                 true => {
-                    index = next;
+                    // C0 controls between ESC and its final byte do not change the sequence type.
+                    let mut intro = next;
+                    while intro < chars.len()
+                        && chars[intro].is_control()
+                        && chars[intro] != ESC
+                        && !CANCEL.contains(&chars[intro])
+                    {
+                        intro += 1;
+                    }
+                    if intro >= chars.len() {
+                        return truncate_utf8(kept, MAX_HEADLINE_BYTES);
+                    }
+                    if CANCEL.contains(&chars[intro]) {
+                        index = intro + 1;
+                        continue;
+                    }
+                    index = intro;
                     match introducer_after_esc(chars[index]) {
                         Introducer::Csi => skip_csi(&chars, index + 1),
-                        Introducer::Osc => skip_string(&chars, index + 1, true),
-                        Introducer::String => skip_string(&chars, index + 1, false),
+                        Introducer::Osc => skip_string(&chars, index + 1, true, true),
+                        Introducer::String => skip_string(&chars, index + 1, false, false),
                         Introducer::Other => skip_esc_sequence(&chars, index),
                     }
                 }
@@ -149,8 +176,8 @@ pub fn sanitise_headline(raw: &str) -> String {
         } else if is_c1(char) {
             match introducer_c1(char) {
                 Introducer::Csi => skip_csi(&chars, next),
-                Introducer::Osc => skip_string(&chars, next, true),
-                Introducer::String => skip_string(&chars, next, false),
+                Introducer::Osc => skip_string(&chars, next, true, true),
+                Introducer::String => skip_string(&chars, next, false, false),
                 // Every other C1 code is a complete control function on its own.
                 Introducer::Other => next,
             }
@@ -234,6 +261,23 @@ mod tests {
         assert_eq!(sanitise_headline("a\u{1b}]0;x\u{1b}[2Jb"), "ab");
         assert_eq!(sanitise_headline("a\u{1b}[31\u{1b}"), "a");
         assert_eq!(sanitise_headline("a\u{1b}]0;x\u{1b}"), "a");
+    }
+
+    #[test]
+    fn c0_controls_between_esc_and_its_final_byte_do_not_change_the_sequence() {
+        assert_eq!(sanitise_headline("a\u{1b}\u{7}[31mred\u{1b}[0mb"), "aredb");
+        assert_eq!(sanitise_headline("a\u{1b}\u{8}]8;;x\u{7}b"), "ab");
+        // CAN aborts the sequence; what follows is ordinary text.
+        assert_eq!(sanitise_headline("a\u{1b}\u{18}[31mb"), "a[31mb");
+    }
+
+    #[test]
+    fn string_payload_ends_only_with_st() {
+        assert_eq!(
+            sanitise_headline("a\u{1b}Xhidden\u{1b}cPAYLOAD\u{1b}\\b"),
+            "ab"
+        );
+        assert_eq!(sanitise_headline("a\u{9d}title\u{1b}[2Jb"), "ab");
     }
 
     #[test]
