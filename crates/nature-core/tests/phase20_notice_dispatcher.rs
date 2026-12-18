@@ -812,10 +812,9 @@ impl BlockingSignalSourcePort for RepeatedSource {
 async fn watcher_persists_exactly_one_outcome_for_a_new_signal() {
     let (_temp, pool) = database().await;
     let notices = Arc::new(SqliteNoticeRepository::new(pool.clone()));
-    let gate = Arc::new(
-        NoticeGate::new(notices, config(), false, Arc::new(NoticeMetrics::default()))
-            .expect("gate"),
-    );
+    let gate_metrics = Arc::new(NoticeMetrics::default());
+    let gate =
+        Arc::new(NoticeGate::new(notices, config(), false, gate_metrics.clone()).expect("gate"));
     let watcher = SignalWatcher::new(
         Vec::new(),
         Arc::new(SqliteSignalRepository::new(pool.clone())),
@@ -845,4 +844,14 @@ async fn watcher_persists_exactly_one_outcome_for_a_new_signal() {
         .await
         .expect("outcomes");
     assert_eq!(outcomes, 1);
+    // The second poll re-offers the same signal, which is exactly one legitimate duplicate;
+    // the first poll must not evaluate the just-committed batch a second time.
+    assert!(
+        gate_metrics
+            .export()
+            .lines()
+            .any(|line| line == "quiet_gate_decisions_total{decision=\"duplicate\"} 1"),
+        "the gate must report exactly one duplicate across both polls: {}",
+        gate_metrics.export()
+    );
 }

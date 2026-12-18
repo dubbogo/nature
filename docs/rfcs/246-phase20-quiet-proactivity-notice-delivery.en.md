@@ -214,9 +214,9 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
    **forbidden**.
 4. Manual resolution reuses the Phase 8 outcomes `ConfirmedSuccess` / `ConfirmedFailure` /
    `ManuallyClosed`, stored in a dedicated `notice_operation_reviews` table with the same columns as
-   `operation_reviews`. Only after `ConfirmedFailure` or `ManuallyClosed` may a **new** attempt be
-   created for the same Intent; an Intent whose Operation is `Unreviewed` or `ConfirmedSuccess`
-   must not get another attempt.
+   `operation_reviews`. Only after `ConfirmedFailure` may a **new** attempt be created for the same
+   Intent; `ManuallyClosed` closes the Intent for good and no further attempt may be created; an
+   Intent whose Operation is `Unreviewed` or `ConfirmedSuccess` must not get another attempt.
 
 ## 6. DLP
 
@@ -295,5 +295,8 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 - Deterministic topic clustering (still rule-based, never model-based).
 
 # Amendments
+
+- v2 (2026-12-19): §5(4) clarifies that `ManuallyClosed` closes the Intent with no new attempt,
+   consistent with the spec §12 rule that `Unknown` is never replayed automatically.
 
 - v1 (2026-12-18): initial proposal.

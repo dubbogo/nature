@@ -195,8 +195,9 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
    **禁止** `Executing -> Pending`、`Unknown -> Succeeded` 的自动转换。
 4. 人工处置复用 Phase 8 的核验结论：`ConfirmedSuccess` / `ConfirmedFailure` / `ManuallyClosed`，
    落独立审计表 `notice_operation_reviews`（字段与 `operation_reviews` 相同）。只有
-   `ConfirmedFailure` 或 `ManuallyClosed` 之后才允许为同一 Intent 创建**新的** attempt；
-   `Unreviewed` 或 `ConfirmedSuccess` 的 Intent 不得再创建 attempt。
+   只有 `ConfirmedFailure` 之后才允许为同一 Intent 创建**新的** attempt；`ManuallyClosed`
+   表示人工关闭该 Intent，之后不得再创建 attempt；`Unreviewed` 或 `ConfirmedSuccess` 的
+   Intent 同样不得再创建 attempt。
 
 ## 6. DLP
 
@@ -267,3 +268,5 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 # Amendments
 
 - v1（2026-12-18）：初始提案。
+- v2（2026-12-19）：§5(4) 明确 `ManuallyClosed` 关闭 Intent、不允许新 attempt，与规格 §12 的
+  `Unknown` 不得自动重放语义一致。

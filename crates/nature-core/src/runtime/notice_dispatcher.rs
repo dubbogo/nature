@@ -124,10 +124,19 @@ impl NoticeGate {
         // pass failed or the process stopped. Retry those durable rows first; a duplicate in the
         // current batch is rejected by the storage-level identity check below.
         let mut batch = self.repository.pending_signals(source_id).await?;
+        let persisted_identities = batch
+            .iter()
+            .map(|signal| (signal.key.clone(), signal.content_digest))
+            .collect::<Vec<_>>();
         batch.extend(
             signals
                 .iter()
-                .filter(|signal| signal.source_id == *source_id)
+                .filter(|signal| {
+                    signal.source_id == *source_id
+                        && !persisted_identities.iter().any(|persisted| {
+                            persisted.0 == signal.key && persisted.1 == signal.content_digest
+                        })
+                })
                 .cloned(),
         );
         for signal in &batch {
