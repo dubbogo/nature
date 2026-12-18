@@ -671,6 +671,10 @@ mod tests {
             root.path().display()
         );
         let config = Config::new(data_directory.path())
+            .with_engines(
+                EngineRouting::new("llm:signal-probe", "llm:signal-probe"),
+                FallbackPolicy::default(),
+            )
             .with_signal_sources_toml(&toml)
             .expect("configuration");
         let engine_calls = Arc::new(AtomicUsize::new(0));
@@ -716,6 +720,20 @@ mod tests {
         .expect("signal was not persisted");
         assert_eq!(engine_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        let routed = composition
+            .router()
+            .create_session(SessionOptions::default())
+            .await
+            .expect("probe routing");
+        assert_eq!(routed.engine_id(), "llm:signal-probe");
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        routed
+            .session
+            .prompt("probe".to_string(), event_tx)
+            .await
+            .expect("probe prompt");
+        assert_eq!(engine_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(3), server)
             .await
