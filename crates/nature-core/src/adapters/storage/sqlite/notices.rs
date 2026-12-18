@@ -1,13 +1,623 @@
 // Copyright (c) 2026 nature Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 20 notice-ledger schema assertions (RFC 0246 section 4).
+//! SQLite notice ledger (RFC 0246 sections 4, 5 and 8).
+//!
+//! Every state-changing method owns one `BEGIN IMMEDIATE` transaction. Delivery operations are
+//! claimed to `Executing` before any transport is called, while uncertain results remain
+//! permanent until reviewed.
+
+use sqlx::SqlitePool;
+
+use crate::contracts::errors::StorageError;
+use crate::contracts::notices::{
+    GateDecision, GateInput, NoticeOperation, NoticeRepository, NoticeReview, TopicState, Urgency,
+};
+use crate::kernel::json_digest::canonical_sha256;
+
+use super::{begin_immediate, busy_as_conflict};
+
+fn corrupted(reason: &str) -> StorageError {
+    StorageError::Corrupt {
+        reason: reason.to_string(),
+    }
+}
+
+fn precondition(reason: String) -> StorageError {
+    StorageError::PreconditionFailed { reason }
+}
+
+fn decision_fields(decision: &GateDecision) -> (&'static str, &'static str, Option<i64>) {
+    match decision {
+        GateDecision::Duplicate => ("duplicate", "", None),
+        GateDecision::Inbox { reason } => (
+            "inbox",
+            match reason {
+                crate::contracts::notices::InboxReason::Cooldown => "cooldown",
+                crate::contracts::notices::InboxReason::BelowThreshold => "below_threshold",
+                crate::contracts::notices::InboxReason::NoChannel => "no_channel",
+                crate::contracts::notices::InboxReason::TooLarge => "too_large",
+            },
+            None,
+        ),
+        GateDecision::Deferred {
+            reason,
+            deliver_after_millis,
+        } => (
+            "deferred",
+            match reason {
+                crate::contracts::notices::DeferReason::QuietHours => "quiet_hours",
+                crate::contracts::notices::DeferReason::DailyQuota => "daily_quota",
+            },
+            Some(*deliver_after_millis),
+        ),
+        GateDecision::Notice => ("queued", "", None),
+    }
+}
+
+fn urgency_text(urgency: Urgency) -> &'static str {
+    match urgency {
+        Urgency::Normal => "normal",
+        Urgency::Urgent => "urgent",
+    }
+}
+
+/// SQLite implementation of the notice ledger contract.
+#[derive(Debug, Clone)]
+pub struct SqliteNoticeRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteNoticeRepository {
+    /// Builds the repository over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    fn operation_id(prefix: &str, intent_id: &str, attempt: i64) -> String {
+        format!("{prefix}-{intent_id}-{attempt}")
+    }
+
+    fn event_id(kind: &str, operation_id: &str) -> String {
+        format!("{kind}-{operation_id}")
+    }
+}
+
+#[async_trait::async_trait]
+impl NoticeRepository for SqliteNoticeRepository {
+    async fn reconcile_executing(&self, now_millis: i64) -> Result<u64, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let executing = sqlx::query_as::<_, (String, String)>(
+            "SELECT operation_id, intent_id FROM notice_operations WHERE status = 'Executing'",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        for (operation_id, intent_id) in &executing {
+            let updated = sqlx::query(
+                "UPDATE notice_operations \
+                 SET status = 'Unknown', review_status = 'Unreviewed', \
+                 finished_at_millis = ?, result_summary = 'startup reconciliation' \
+                 WHERE operation_id = ? AND status = 'Executing'",
+            )
+            .bind(now_millis)
+            .bind(operation_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?
+            .rows_affected();
+            if updated != 1 {
+                return Err(precondition(format!(
+                    "operation {operation_id} changed during notice recovery"
+                )));
+            }
+            let event_id = Self::event_id("notice-recovery", operation_id);
+            let payload = serde_json::json!({
+                "intent_id": intent_id,
+                "operation_id": operation_id,
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO notice_events \
+                 (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+                 VALUES (?, ?, ?, 'executing_recovered_unknown', ?, ?)",
+            )
+            .bind(&event_id)
+            .bind(intent_id)
+            .bind(operation_id)
+            .bind(&payload)
+            .bind(now_millis)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        }
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(executing.len() as u64)
+    }
+
+    async fn load_topic_and_duplicate(
+        &self,
+        input: &GateInput,
+        dedupe_key: &str,
+    ) -> Result<(TopicState, bool), StorageError> {
+        let duplicate = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM notice_decisions WHERE decision_id = ?",
+        )
+        .bind(format!("notice-decision-{dedupe_key}"))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?
+            != 0;
+        let topic = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
+            "SELECT salience, ignore_count, last_notice_at_millis \
+             FROM notice_topics WHERE topic_id = ?",
+        )
+        .bind(&input.topic_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+        let state = match topic {
+            Some((salience, ignore_count, last_notice_at_millis)) => TopicState {
+                salience: u32::try_from(salience)
+                    .map_err(|_| corrupted("notice topic salience is invalid"))?,
+                ignore_count: u32::try_from(ignore_count)
+                    .map_err(|_| corrupted("notice topic ignore count is invalid"))?,
+                last_notice_at_millis,
+            },
+            None => TopicState {
+                salience: 0,
+                ignore_count: 0,
+                last_notice_at_millis: None,
+            },
+        };
+        Ok((state, duplicate))
+    }
+
+    async fn count_local_dispatched(
+        &self,
+        now_millis: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<u64, StorageError> {
+        let millis_per_day = 24 * 60 * 60 * 1000;
+        let offset_millis = i64::from(utc_offset_minutes) * 60 * 1000;
+        let local_day = (now_millis + offset_millis).div_euclid(millis_per_day);
+        let day_start = local_day * millis_per_day - offset_millis;
+        let day_end = (local_day + 1) * millis_per_day - offset_millis;
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM notice_operations o \
+             JOIN notice_intents i ON i.intent_id = o.intent_id \
+             WHERE i.urgency = 'normal' AND o.dispatched_at_millis IS NOT NULL \
+             AND o.dispatched_at_millis >= ? AND o.dispatched_at_millis < ?",
+        )
+        .bind(day_start)
+        .bind(day_end)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+        u64::try_from(count).map_err(|_| corrupted("notice dispatch count is invalid"))
+    }
+
+    async fn apply_gate_decision(
+        &self,
+        input: &GateInput,
+        decision: &GateDecision,
+        dedupe_key: &str,
+        now_millis: i64,
+        topic_after: &TopicState,
+    ) -> Result<bool, StorageError> {
+        if matches!(decision, GateDecision::Duplicate) {
+            return Ok(false);
+        }
+        let (state, reason, deliver_after) = decision_fields(decision);
+        let mut tx = begin_immediate(&self.pool).await?;
+        let existing = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM notice_decisions \
+             WHERE topic_id = ? AND signal_key = ? AND content_digest = ?",
+        )
+        .bind(&input.topic_id)
+        .bind(&input.signal_key)
+        .bind(&input.content_digest[..])
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        if existing != 0 {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO notice_topics \
+             (topic_id, source_id, urgency, salience, ignore_count, last_notice_at_millis, \
+              updated_at_millis) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (topic_id) DO UPDATE SET \
+             salience = excluded.salience, ignore_count = excluded.ignore_count, \
+             last_notice_at_millis = excluded.last_notice_at_millis, \
+             updated_at_millis = excluded.updated_at_millis",
+        )
+        .bind(&input.topic_id)
+        .bind(&input.source_id)
+        .bind(urgency_text(input.urgency))
+        .bind(i64::from(topic_after.salience))
+        .bind(i64::from(topic_after.ignore_count))
+        .bind(topic_after.last_notice_at_millis)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let decision_id = format!("notice-decision-{dedupe_key}");
+        let insert_decision = sqlx::query(
+            "INSERT INTO notice_decisions \
+             (decision_id, topic_id, signal_key, content_digest, urgency, decision, reason, \
+              deliver_after_millis, decided_at_millis) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&decision_id)
+        .bind(&input.topic_id)
+        .bind(&input.signal_key)
+        .bind(&input.content_digest[..])
+        .bind(urgency_text(input.urgency))
+        .bind(state)
+        .bind(reason)
+        .bind(deliver_after)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = insert_decision {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(busy_as_conflict(error));
+        }
+        let intent_id = format!("notice-intent-{dedupe_key}");
+        let intent_state = if state == "deferred" {
+            "deferred"
+        } else {
+            state
+        };
+        let intent_reason = if reason.is_empty() { state } else { reason };
+        sqlx::query(
+            "INSERT INTO notice_intents \
+             (intent_id, topic_id, urgency, dedupe_key, headline, state, reason, \
+              deliver_after_millis, created_at_millis, updated_at_millis) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&intent_id)
+        .bind(&input.topic_id)
+        .bind(urgency_text(input.urgency))
+        .bind(dedupe_key)
+        .bind(&input.headline)
+        .bind(intent_state)
+        .bind(intent_reason)
+        .bind(deliver_after)
+        .bind(now_millis)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        sqlx::query("UPDATE notice_decisions SET intent_id = ? WHERE decision_id = ?")
+            .bind(&intent_id)
+            .bind(&decision_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+
+        let event_id = format!("notice-gate-{decision_id}");
+        let payload = serde_json::json!({
+            "decision": state,
+            "intent_id": intent_id,
+            "topic_id": input.topic_id,
+            "urgency": urgency_text(input.urgency),
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO notice_events \
+             (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+             VALUES (?, ?, NULL, 'quiet_gate_decision', ?, ?)",
+        )
+        .bind(&event_id)
+        .bind(&intent_id)
+        .bind(&payload)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(true)
+    }
+
+    async fn claim_due_notice(
+        &self,
+        now_millis: i64,
+    ) -> Result<Option<NoticeOperation>, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let eligible = sqlx::query_as::<_, (String, i64)>(
+            "SELECT i.intent_id, COALESCE(MAX(o.attempt), 0) + 1 \
+             FROM notice_intents i LEFT JOIN notice_operations o ON o.intent_id = i.intent_id \
+             WHERE i.state IN ('queued', 'deferred') \
+             AND COALESCE(i.deliver_after_millis, 0) <= ? \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM notice_operations active \
+                 WHERE active.intent_id = i.intent_id AND active.status IN ('Pending', 'Executing')) \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM notice_operations last \
+                 WHERE last.intent_id = i.intent_id AND last.review_status IN \
+                     ('Unreviewed', 'ConfirmedSuccess')) \
+             GROUP BY i.intent_id LIMIT 1",
+        )
+        .bind(now_millis)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let Some((intent_id, attempt)) = eligible else {
+            tx.commit().await.map_err(busy_as_conflict)?;
+            return Ok(None);
+        };
+        let operation_id = Self::operation_id("notice-op", &intent_id, attempt);
+        let idempotency_key = canonical_sha256(&serde_json::json!({
+            "attempt": attempt,
+            "intent_id": intent_id,
+        }));
+        sqlx::query(
+            "INSERT INTO notice_operations \
+             (operation_id, intent_id, channel, attempt, idempotency_key, status, review_status, \
+              created_at_millis) \
+             VALUES (?, ?, '', ?, ?, 'Pending', 'Unreviewed', ?)",
+        )
+        .bind(&operation_id)
+        .bind(&intent_id)
+        .bind(attempt)
+        .bind(&idempotency_key)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let claimed_operation = sqlx::query(
+            "UPDATE notice_operations \
+             SET status = 'Executing', started_at_millis = ?, dispatched_at_millis = ? \
+             WHERE operation_id = ? AND status = 'Pending'",
+        )
+        .bind(now_millis)
+        .bind(now_millis)
+        .bind(&operation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if claimed_operation != 1 {
+            return Err(precondition(format!(
+                "notice operation {operation_id} could not be claimed"
+            )));
+        }
+        let claimed = sqlx::query(
+            "UPDATE notice_intents SET state = 'queued', updated_at_millis = ? \
+             WHERE intent_id = ? AND state IN ('queued', 'deferred')",
+        )
+        .bind(now_millis)
+        .bind(&intent_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        if claimed.rows_affected() != 1 {
+            return Err(precondition(format!(
+                "notice intent {intent_id} changed during delivery claim"
+            )));
+        }
+        let event_id = Self::event_id("notice-claim", &operation_id);
+        let payload = serde_json::json!({
+            "attempt": attempt,
+            "intent_id": intent_id,
+            "operation_id": operation_id,
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO notice_events \
+             (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+             VALUES (?, ?, ?, 'delivery_claimed', ?, ?)",
+        )
+        .bind(&event_id)
+        .bind(&intent_id)
+        .bind(&operation_id)
+        .bind(&payload)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(Some(NoticeOperation {
+            operation_id,
+            intent_id,
+        }))
+    }
+
+    async fn complete_notice(
+        &self,
+        operation_id: &str,
+        succeeded: bool,
+        now_millis: i64,
+    ) -> Result<(), StorageError> {
+        let status = if succeeded { "Succeeded" } else { "Failed" };
+        let mut tx = begin_immediate(&self.pool).await?;
+        let updated = sqlx::query(
+            "UPDATE notice_operations \
+             SET status = ?, finished_at_millis = ?, result_summary = 'transport result' \
+             WHERE operation_id = ? AND status = 'Executing'",
+        )
+        .bind(status)
+        .bind(now_millis)
+        .bind(operation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        if updated.rows_affected() != 1 {
+            return Err(precondition(format!(
+                "notice operation {operation_id} is not Executing"
+            )));
+        }
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(())
+    }
+
+    async fn mark_unknown(
+        &self,
+        operation_id: &str,
+        now_millis: i64,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let intent_id = sqlx::query_scalar::<_, String>(
+            "SELECT intent_id FROM notice_operations WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let Some(intent_id) = intent_id else {
+            return Err(precondition(format!(
+                "notice operation {operation_id} does not exist"
+            )));
+        };
+        let updated = sqlx::query(
+            "UPDATE notice_operations \
+             SET status = 'Unknown', review_status = 'Unreviewed', \
+             finished_at_millis = ?, result_summary = ? \
+             WHERE operation_id = ? AND status = 'Executing'",
+        )
+        .bind(now_millis)
+        .bind(reason)
+        .bind(operation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        if updated.rows_affected() != 1 {
+            return Err(precondition(format!(
+                "notice operation {operation_id} is not Executing"
+            )));
+        }
+        let event_id = Self::event_id("notice-unknown", operation_id);
+        let payload = serde_json::json!({
+            "intent_id": intent_id,
+            "operation_id": operation_id,
+            "reason": reason,
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO notice_events \
+             (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+             VALUES (?, ?, ?, 'delivery_unknown', ?, ?)",
+        )
+        .bind(&event_id)
+        .bind(&intent_id)
+        .bind(operation_id)
+        .bind(&payload)
+        .bind(now_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(())
+    }
+
+    async fn submit_review(&self, review: NoticeReview) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let operation = sqlx::query_as::<_, (String, String)>(
+            "SELECT status, review_status FROM notice_operations WHERE operation_id = ?",
+        )
+        .bind(&review.operation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let Some((status, review_status)) = operation else {
+            return Err(precondition(format!(
+                "notice operation {} does not exist",
+                review.operation_id
+            )));
+        };
+        if status != "Unknown" || review_status != "Unreviewed" {
+            return Err(precondition(format!(
+                "notice operation {} is not an unreviewed Unknown operation",
+                review.operation_id
+            )));
+        }
+        let reviewed = sqlx::query(
+            "UPDATE notice_operations SET review_status = ? WHERE operation_id = ? \
+             AND status = 'Unknown' AND review_status = 'Unreviewed'",
+        )
+        .bind(review.outcome.as_str())
+        .bind(&review.operation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if reviewed != 1 {
+            return Err(precondition(format!(
+                "notice operation {} changed during review",
+                review.operation_id
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO notice_operation_reviews \
+             (review_id, operation_id, reviewer, reviewed_at, review_outcome, evidence_type, \
+              evidence_ref) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&review.review_id)
+        .bind(&review.operation_id)
+        .bind(&review.reviewer)
+        .bind(review.reviewed_at_millis)
+        .bind(review.outcome.as_str())
+        .bind(review.evidence_type.as_str())
+        .bind(&review.evidence_ref)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let intent_id = sqlx::query_scalar::<_, String>(
+            "SELECT intent_id FROM notice_operations WHERE operation_id = ?",
+        )
+        .bind(&review.operation_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let event_id = format!("notice-review-{}", review.review_id);
+        let payload = serde_json::json!({
+            "intent_id": intent_id,
+            "operation_id": review.operation_id,
+            "review_id": review.review_id,
+            "review_outcome": review.outcome.as_str(),
+            "evidence_type": review.evidence_type.as_str(),
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO notice_events \
+             (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+             VALUES (?, ?, ?, 'delivery_reviewed', ?, ?)",
+        )
+        .bind(&event_id)
+        .bind(&intent_id)
+        .bind(&review.operation_id)
+        .bind(&payload)
+        .bind(review.reviewed_at_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(())
+    }
+
+    async fn unknown_count(&self) -> Result<u64, StorageError> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM notice_operations WHERE status = 'Unknown'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+        u64::try_from(count).map_err(|_| corrupted("notice unknown count is invalid"))
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use sqlx::{Row, SqlitePool};
-
     use super::super::{migration_delta_after_second_run, open};
+    use super::*;
+    use crate::contracts::notices::{NoticeEvidenceType, NoticeReviewOutcome};
     use tempfile::TempDir;
 
     async fn pool() -> (TempDir, SqlitePool) {
@@ -21,73 +631,114 @@ mod tests {
         (temp, pool)
     }
 
-    #[tokio::test]
-    async fn notice_ledger_schema_is_created_and_dedupe_is_unique() {
-        let (_temp, pool) = pool().await;
-        sqlx::query(
-            "INSERT INTO notice_topics              (topic_id, source_id, urgency, salience, ignore_count, updated_at_millis)              VALUES ('topic', 'docs', 'normal', 0, 0, 1)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert topic");
-        sqlx::query(
-            "INSERT INTO notice_intents              (intent_id, topic_id, urgency, dedupe_key, headline, state, reason,               created_at_millis, updated_at_millis)              VALUES ('intent', 'topic', 'normal', 'digest', 'headline', 'inbox', 'no_channel', 1, 1)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert intent");
-        let error = sqlx::query(
-            "INSERT INTO notice_intents              (intent_id, topic_id, urgency, dedupe_key, headline, state, reason,               created_at_millis, updated_at_millis)              VALUES ('other', 'topic', 'normal', 'digest', 'headline', 'inbox', 'no_channel', 2, 2)",
-        )
-        .execute(&pool)
-        .await
-        .expect_err("dedupe key must be unique");
-        assert!(matches!(error, sqlx::Error::Database(_)));
+    fn input() -> GateInput {
+        GateInput {
+            source_id: "docs".to_string(),
+            signal_key: "a.md".to_string(),
+            content_digest: [1; 32],
+            headline: "headline".to_string(),
+            topic_id: "docs".to_string(),
+            urgency: Urgency::Normal,
+            observed_at_millis: 100,
+        }
     }
 
     #[tokio::test]
-    async fn only_one_pending_or_executing_operation_is_allowed_per_intent() {
+    async fn gate_decision_is_persisted_exactly_once() {
         let (_temp, pool) = pool().await;
-        sqlx::query(
-            "INSERT INTO notice_topics              (topic_id, source_id, urgency, salience, ignore_count, updated_at_millis)              VALUES ('topic', 'docs', 'normal', 0, 0, 1)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert topic");
-        sqlx::query(
-            "INSERT INTO notice_intents              (intent_id, topic_id, urgency, dedupe_key, headline, state, reason,               created_at_millis, updated_at_millis)              VALUES ('intent', 'topic', 'normal', 'digest', 'headline', 'queued', 'no_channel', 1, 1)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert intent");
-        let insert = "INSERT INTO notice_operations              (operation_id, intent_id, channel, attempt, idempotency_key, status, review_status,               created_at_millis)              VALUES (?, 'intent', '', 1, ?, ?, 'Unreviewed', 1)";
-        sqlx::query(insert)
-            .bind("pending")
-            .bind("idempotent-pending")
-            .bind("Pending")
-            .execute(&pool)
+        let repository = SqliteNoticeRepository::new(pool);
+        let first = repository
+            .apply_gate_decision(
+                &input(),
+                &GateDecision::Inbox {
+                    reason: crate::contracts::notices::InboxReason::NoChannel,
+                },
+                "digest",
+                100,
+                &TopicState {
+                    salience: 0,
+                    ignore_count: 0,
+                    last_notice_at_millis: None,
+                },
+            )
             .await
-            .expect("insert pending operation");
-        let conflicting = sqlx::query(insert)
-            .bind("executing")
-            .bind("idempotent-executing")
-            .bind("Executing")
-            .execute(&pool)
+            .expect("apply first decision");
+        assert!(first);
+        let second = repository
+            .apply_gate_decision(
+                &input(),
+                &GateDecision::Inbox {
+                    reason: crate::contracts::notices::InboxReason::NoChannel,
+                },
+                "digest",
+                101,
+                &TopicState {
+                    salience: 0,
+                    ignore_count: 0,
+                    last_notice_at_millis: None,
+                },
+            )
             .await
-            .expect_err("partial index must block a second active operation");
-        assert!(matches!(conflicting, sqlx::Error::Database(_)));
-        sqlx::query(insert)
-            .bind("succeeded")
-            .bind("idempotent-succeeded")
-            .bind("Succeeded")
-            .execute(&pool)
+            .expect("apply duplicate decision");
+        assert!(!second);
+        let decisions = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM notice_decisions")
+            .fetch_one(&repository.pool)
             .await
-            .expect("terminal operations do not conflict");
-        let count = sqlx::query("SELECT COUNT(*) AS count FROM notice_operations")
-            .fetch_one(&pool)
+            .expect("count decisions");
+        assert_eq!(decisions, 1);
+    }
+
+    #[tokio::test]
+    async fn claim_and_unknown_lifecycle_never_replays() {
+        let (_temp, pool) = pool().await;
+        let repository = SqliteNoticeRepository::new(pool);
+        repository
+            .apply_gate_decision(
+                &input(),
+                &GateDecision::Notice,
+                "digest",
+                100,
+                &TopicState {
+                    salience: 0,
+                    ignore_count: 0,
+                    last_notice_at_millis: Some(100),
+                },
+            )
             .await
-            .expect("count operations")
-            .get::<i64, _>("count");
-        assert_eq!(count, 2);
+            .expect("queue notice");
+        let operation = repository
+            .claim_due_notice(101)
+            .await
+            .expect("claim notice")
+            .expect("queued notice");
+        assert!(
+            repository
+                .claim_due_notice(102)
+                .await
+                .expect("second claim")
+                .is_none()
+        );
+        repository
+            .mark_unknown(&operation.operation_id, 103, "startup reconciliation")
+            .await
+            .expect("mark unknown");
+        assert_eq!(repository.unknown_count().await.expect("unknown count"), 1);
+        repository
+            .submit_review(NoticeReview {
+                review_id: "review".to_string(),
+                operation_id: operation.operation_id,
+                reviewer: "operator".to_string(),
+                reviewed_at_millis: 104,
+                outcome: NoticeReviewOutcome::ConfirmedFailure,
+                evidence_type: NoticeEvidenceType::HumanVoucher,
+                evidence_ref: "voucher".to_string(),
+            })
+            .await
+            .expect("submit review");
+        let replay = repository
+            .claim_due_notice(105)
+            .await
+            .expect("claim after confirmed failure");
+        assert!(replay.is_some());
     }
 }

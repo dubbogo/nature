@@ -8,6 +8,8 @@
 
 use async_trait::async_trait;
 
+use crate::contracts::errors::StorageError;
+
 /// Urgency configured on a signal source; it is never inferred from content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Urgency {
@@ -115,6 +117,48 @@ pub enum GateDecision {
     Notice,
 }
 
+/// A signal offered to the Quiet Gate, with the identity needed for durable audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateInput {
+    /// Signal source identifier.
+    pub source_id: String,
+    /// Stable signal key inside the source.
+    pub signal_key: String,
+    /// SHA-256 content digest observed by the signal source.
+    pub content_digest: [u8; 32],
+    /// Signal headline, already sanitised by the signal source.
+    pub headline: String,
+    /// Topic selected by the configured source kind.
+    pub topic_id: String,
+    /// Notice urgency configured on the source.
+    pub urgency: Urgency,
+    /// Signal observation time supplied by the injected watcher clock.
+    pub observed_at_millis: i64,
+}
+
+/// One new notice fact that must be persisted exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedNotice {
+    /// Stable intent identifier supplied by the caller.
+    pub intent_id: String,
+    /// Canonical RFC 0246 signal identity.
+    pub dedupe_key: String,
+    /// Topic that accumulated this notice.
+    pub topic_id: String,
+    /// Configured urgency.
+    pub urgency: Urgency,
+    /// Sanitised signal headline.
+    pub headline: String,
+    /// One of `inbox`, `deferred` or `queued`.
+    pub state: &'static str,
+    /// Sanitised reason stored with the intent.
+    pub reason: &'static str,
+    /// Delivery eligibility boundary for a deferred intent.
+    pub deliver_after_millis: Option<i64>,
+    /// Deterministic decision outcome for metrics and audit.
+    pub decision: &'static str,
+}
+
 /// Errors defined by the notice domain.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NoticeError {
@@ -140,4 +184,141 @@ pub enum NoticeError {
 pub trait NoticeDeliveryPort: Send + Sync {
     /// Delivers one already persisted Intent and returns a transport-level outcome.
     async fn deliver(&self, intent_id: &str) -> Result<bool, NoticeError>;
+}
+
+/// Durable notice ledger operations required by the Quiet Gate and dispatcher.
+#[async_trait]
+pub trait NoticeRepository: Send + Sync {
+    /// Reconciles every in-flight delivery to `Unknown` at startup and records one recovery
+    /// event per changed operation.
+    async fn reconcile_executing(&self, now_millis: i64) -> Result<u64, StorageError>;
+
+    /// Loads accumulated topic state and whether this exact signal was already processed.
+    async fn load_topic_and_duplicate(
+        &self,
+        input: &GateInput,
+        dedupe_key: &str,
+    ) -> Result<(TopicState, bool), StorageError>;
+
+    /// Counts normal deliveries recorded on the current local day.
+    async fn count_local_dispatched(
+        &self,
+        now_millis: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<u64, StorageError>;
+
+    /// Persists one new gate outcome atomically, including the accumulated topic state.
+    ///
+    /// Returns `false` when another writer persisted the same signal first.
+    async fn apply_gate_decision(
+        &self,
+        input: &GateInput,
+        decision: &GateDecision,
+        dedupe_key: &str,
+        now_millis: i64,
+        topic_after: &TopicState,
+    ) -> Result<bool, StorageError>;
+
+    /// Claims one due queued intent for delivery.
+    ///
+    /// Returns `None` when no eligible work exists. The returned operation is already
+    /// `Executing`; no delivery call may occur unless this method returns an operation.
+    async fn claim_due_notice(
+        &self,
+        now_millis: i64,
+    ) -> Result<Option<NoticeOperation>, StorageError>;
+
+    /// Records the verified transport result after `NoticeDeliveryPort` returned.
+    async fn complete_notice(
+        &self,
+        operation_id: &str,
+        succeeded: bool,
+        now_millis: i64,
+    ) -> Result<(), StorageError>;
+
+    /// Marks an interrupted delivery as unconfirmable after a cancellation race.
+    async fn mark_unknown(
+        &self,
+        operation_id: &str,
+        now_millis: i64,
+        reason: &str,
+    ) -> Result<(), StorageError>;
+
+    /// Resolves an `Unknown` notice operation after external human verification.
+    async fn submit_review(&self, review: NoticeReview) -> Result<(), StorageError>;
+
+    /// Number of persisted `Unknown` operations.
+    async fn unknown_count(&self) -> Result<u64, StorageError>;
+}
+
+/// One crash-safe in-flight notice delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeOperation {
+    /// Delivery operation identifier.
+    pub operation_id: String,
+    /// Intent passed to the delivery adapter.
+    pub intent_id: String,
+}
+
+/// Human review of an uncertain notice delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeReview {
+    /// Unique review identifier supplied by the trusted boundary.
+    pub review_id: String,
+    /// Uncertain operation identifier.
+    pub operation_id: String,
+    /// Sanitized reviewer identity supplied by the trusted boundary.
+    pub reviewer: String,
+    /// Epoch milliseconds supplied by an injected clock.
+    pub reviewed_at_millis: i64,
+    /// Human conclusion; only failure/closed resolutions permit a later attempt.
+    pub outcome: NoticeReviewOutcome,
+    /// Evidence classification.
+    pub evidence_type: NoticeEvidenceType,
+    /// Controlled evidence reference, never raw external output.
+    pub evidence_ref: String,
+}
+
+/// Human conclusion for an uncertain notice delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeReviewOutcome {
+    /// Evidence proves the uncertain side effect succeeded.
+    ConfirmedSuccess,
+    /// Evidence proves the uncertain side effect failed.
+    ConfirmedFailure,
+    /// A human decided not to continue this notice.
+    ManuallyClosed,
+}
+
+impl NoticeReviewOutcome {
+    /// Stable database spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedSuccess => "ConfirmedSuccess",
+            Self::ConfirmedFailure => "ConfirmedFailure",
+            Self::ManuallyClosed => "ManuallyClosed",
+        }
+    }
+}
+
+/// Evidence class accepted for notice review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeEvidenceType {
+    /// Read-only query against the external system.
+    ReadOnlyExternalQuery,
+    /// Query for the result of an explicitly idempotent side effect.
+    IdempotentResultQuery,
+    /// Human voucher bound to the notice operation.
+    HumanVoucher,
+}
+
+impl NoticeEvidenceType {
+    /// Stable database spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnlyExternalQuery => "ReadOnlyExternalQuery",
+            Self::IdempotentResultQuery => "IdempotentResultQuery",
+            Self::HumanVoucher => "HumanVoucher",
+        }
+    }
 }

@@ -13,11 +13,13 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
+use crate::contracts::notices::Urgency;
 use crate::contracts::signals::{
     BlockingSignalSourcePort, SignalCommit, SignalRepository, SignalSourceCounters,
     SignalSourceError, SignalSourceId, SignalSourceKind, SignalSourcePort, SourceCursor,
     SourcePoll,
 };
+use crate::runtime::notice_dispatcher::NoticeGate;
 
 /// Default delay after one poll completes and the next one starts.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(300);
@@ -65,6 +67,7 @@ pub struct WatcherSource {
     kind: SignalSourceKind,
     root: Option<String>,
     feed_url: Option<String>,
+    urgency: Urgency,
     driver: SourceDriver,
 }
 
@@ -93,6 +96,7 @@ impl WatcherSource {
             kind,
             root,
             feed_url,
+            urgency: Urgency::Normal,
             driver: SourceDriver::Async(port),
         })
     }
@@ -108,8 +112,15 @@ impl WatcherSource {
             kind: SignalSourceKind::Directory,
             root: Some(root),
             feed_url: None,
+            urgency: Urgency::Normal,
             driver: SourceDriver::Blocking(port),
         }
+    }
+
+    /// Selects the configured urgency without inferring it from signal content.
+    pub fn with_urgency(mut self, urgency: Urgency) -> Self {
+        self.urgency = urgency;
+        self
     }
 
     fn validate_metadata(
@@ -208,6 +219,7 @@ pub enum SignalWatcherError {
 pub struct SignalWatcher {
     sources: Vec<WatcherSource>,
     repository: Arc<dyn SignalRepository>,
+    notice_gate: Option<Arc<NoticeGate>>,
     timing: WatcherTiming,
     clock: WatcherClock,
     source_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -246,10 +258,17 @@ impl SignalWatcher {
         Ok(Self {
             sources,
             repository,
+            notice_gate: None,
             timing,
             clock,
             source_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Runs the quiet gate after every signal commit in the same source task.
+    pub fn with_notice_gate(mut self, notice_gate: Arc<NoticeGate>) -> Self {
+        self.notice_gate = Some(notice_gate);
+        self
     }
 
     /// Runs all source tasks until cancellation. With no sources this returns immediately.
@@ -388,6 +407,20 @@ impl SignalWatcher {
             _ = shutdown.cancelled() => return Ok(None),
             result = self.repository.commit_poll(source.source_id(), entries, &commit) => result?,
         };
+        if let Some(notice_gate) = &self.notice_gate {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(None),
+                result = notice_gate.process(
+                    source.source_id(),
+                    source.kind,
+                    source.urgency,
+                    entries,
+                    commit.last_polled_at_millis,
+                    &shutdown,
+                ) => result?,
+            };
+        }
         let counters = source.counters();
         tracing::info!(
             source_id = %source.source_id(),
