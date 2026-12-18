@@ -72,12 +72,13 @@ pub struct ExternalSignal {
 
 pub struct SourceCursor {
     pub value: String,               // opaque, source-defined cursor
+    pub resume_after: Option<String>, // directory: where to continue after budget exhaustion
     pub validators: ConditionalValidators, // feed: ETag / Last-Modified; empty for directories
 }
 
 pub enum SourcePoll {
     Unchanged,
-    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal> },
+    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool },
 }
 
 #[async_trait]
@@ -87,8 +88,8 @@ pub trait SignalSourcePort: Send + Sync {
 ```
 
 `SignalSourceError` is a classified error: `InvalidConfig`, `ForbiddenTarget` (escape / SSRF),
-`TooLarge`, `Timeout`, `Transport`, `Malformed`, `BudgetExhausted`, `Cancelled`. Control flow never
-depends on string matching.
+`TooLarge`, `Timeout`, `Transport`, `Malformed`, `Cancelled`. Budget exhaustion is not an error,
+see §2. Control flow never depends on string matching.
 
 Phase 19 does not persist entry bodies. How content enters a context (whether it is summarised,
 whether the original file is read again) is decided by the Phase 20 RFC; this phase only
@@ -96,23 +97,32 @@ guarantees that "which content changed" is identified without duplicates.
 
 ## 2. Directory source
 
-- Configuration: `root` (absolute path). At startup `root` is canonicalised and must be a real
-  directory; if `root` itself is a symlink the source is rejected (`symlink_metadata`), while
-  ancestors are not restricted because temporary directories on some systems live below a symlink.
-  The canonical path is the only comparison base at run time.
-- The walk follows directory entries only and **never follows a symlink**: each entry is inspected
-  with `symlink_metadata`; a symlink is counted as `skipped_symlink` and skipped. The entry is
-  then canonicalised as "canonical root + relative path" and must still have the canonical root as
-  prefix, otherwise it is counted as `skipped_escape`. Because the walk never dereferences a link
-  and never joins `..`, there is no reachable path escape.
+- Configuration: `root` (absolute path). At startup `root` is **opened without following a final
+  symlink**; the handle is checked to be a directory that is not a symlink or reparse point, and
+  that handle is kept as the traversal anchor for the whole lifetime. A failing open is
+  `InvalidConfig`. Ancestors are not restricted because temporary directories on some systems live
+  below a symlink. `root` is never re-opened by path after startup, so there is no window in which
+  it can be replaced between the check and the open.
+- **Open by handle, never by path**: every entry is opened relative to its parent directory handle
+  with no-follow semantics (Unix: `openat` + `O_NOFOLLOW`; Windows: `FILE_FLAG_OPEN_REPARSE_POINT`),
+  and the type is then confirmed **on the opened handle**: anything that is neither a directory nor
+  a regular file (symlink, junction or other reparse point, FIFO, socket, device) is counted as
+  `skipped_symlink` or `skipped_special` and closed. Validation and reading target the same opened
+  object, so a "swapped for a symlink after the check" race is not exploitable; an entry replaced
+  by a symlink pointing outside the root fails at `openat` with `ELOOP`.
+- Only **regular files** are processed. FIFOs, sockets and device files are rejected before any
+  read, so a read can never block indefinitely and the exit bound in §4 holds.
 - Budget: at most 10,000 files, 1 MiB per file and 64 MiB in total per poll; all three limits are
   configurable. A file above the per-file limit is counted as `skipped_too_large` and yields no
-  signal; when the total budget is exhausted the poll stops with `BudgetExhausted`, commits what
-  was processed, and leaves the rest for the next poll.
+  signal. When the budget is exhausted the poll returns `Changed { budget_exhausted: true, .. }`:
+  the signals and file state of the processed files are committed, `cursor.resume_after` records
+  the last processed relative path, and the next poll continues at the first entry sorted after
+  it, instead of spending the budget on the head of the manifest every time.
 - Cursor: `value` is the SHA-256 of the current file manifest (sorted relative paths); SQLite
   additionally stores `(rel_path, mtime_millis, len, digest)` per file. Every poll recomputes
   the digest of every file in the manifest instead of trusting mtime + length, so "same mtime,
-  different content" is always detected.
+  different content" is always detected. While a continuation is pending, `value` keeps the
+  manifest digest of the last committed full scan and is updated only when a full scan completes.
 - The entry key is the relative path (`/`-separated, UTF-8). The first poll has no cursor, so
   every current non-empty file yields one signal as the baseline. Deleting a file produces no
   fact; when a file is recreated under the same name, an identical digest is deduplicated and a
@@ -143,10 +153,17 @@ guarantees that "which content changed" is identified without duplicates.
   configuration loading and every redirect hop apply the same rejection check to the literal
   directly; host names and IP literals share one `is_forbidden_address` decision, and the
   table-driven tests cover both.
-- Rejected set: unspecified, loopback, private (10/8, 172.16/12, 192.168/16), link-local
-  (169.254/16, which covers cloud metadata addresses), CGNAT (100.64/10), multicast and reserved
-  ranges; for IPv6 `::1`, `fc00::/7`, `fe80::/10`, multicast and IPv4-mapped addresses (decoded
-  to IPv4 first).
+- The address decision is an **allow list**, not a deny list; both spellings share one
+  `is_allowed_address`:
+  - IPv4: global unicast only; unspecified, loopback, private (10/8, 172.16/12, 192.168/16),
+    link-local (169.254/16, which covers cloud metadata addresses), CGNAT (100.64/10),
+    multicast, reserved and documentation / benchmarking ranges are rejected.
+  - IPv6: global unicast inside `2000::/3` only, additionally rejecting transition and
+    translation prefixes with an embedded IPv4 address: IPv4-mapped `::ffff:0:0/96`, NAT64
+    `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001::/32`, plus multicast,
+    `::1`, `fc00::/7`, `fe80::/10` and the documentation range `2001:db8::/32`. A literal such
+    as `[64:ff9b::a9fe:a9fe]`, which encodes the metadata address inside IPv6, is therefore
+    rejected on every network, independent of whether NAT64 is deployed.
 - Redirects are never followed automatically. A 3xx is followed manually for at most 3 hops; each
   `Location` is resolved to an absolute URL and then goes through the full protocol, host and DNS
   validation again; any failing hop is `ForbiddenTarget`. Conditional request headers are sent
@@ -190,8 +207,12 @@ loop {
 One task per source. The timer starts only after a poll completes, so one source never re-enters.
 On cancellation an in-flight HTTP request is dropped with its future. Directory reads and hashing
 are synchronous file IO; they run per file inside `spawn_blocking` and never block a runtime
-worker thread. Cancellation waits for the one file being read (≤ 1 MiB) to finish, so the exit
-bound is one bounded read. After cancellation no timer wakes any task again.
+worker thread. The watcher owns the `JoinHandle` of each blocking task: after cancellation it
+schedules no further file and **awaits** the one task that is running, instead of dropping the
+handle and letting it detach (Tokio does not abort a blocking task because its `JoinHandle` was
+dropped). Because only regular files are allowed and a file is ≤ 1 MiB, that wait is bounded, so
+the exit bound is one bounded read. The uncommitted batch is discarded with the poll. After
+cancellation no timer wakes any task again.
 
 ## 5. Persistence, cursor and deduplication
 
@@ -236,11 +257,18 @@ tokens it must relax the constraint through a migration and may not write other 
 
 ## 6. Dependencies
 
-No new crate. The only change is that `nature-core` enables the `net` feature of `tokio`: the
-validating resolver needs `tokio::net::lookup_host`, and that feature is currently dev-only.
-`reqwest` already enables `net` through hyper, so `Cargo.lock` is unchanged and the
-`nature-archcheck` dependency allowlist is unaffected; the implementation PR must still note the
-feature change in the Phase 19 row of spec §15.2.
+No new crate, `Cargo.lock` is unchanged and the `nature-archcheck` dependency allowlist is
+unaffected. Two existing dependencies change their feature declarations:
+
+1. `net` on `tokio`: the validating resolver needs `tokio::net::lookup_host`. `cargo tree -e
+   features` shows that the feature is **already** active in the product dependency graph through
+   `sqlx-core` and `hyper-util`, so this only turns an implicit activation into an explicit
+   declaration and adds no capability.
+2. `fs` on `rustix` (Unix only): the directory adapter needs `openat` + `O_NOFOLLOW`; only
+   `process` is enabled today. The Windows side uses the standard library's
+   `FILE_FLAG_OPEN_REPARSE_POINT` and needs no new dependency.
+
+The implementation PR must still note both feature changes in the Phase 19 row of spec §15.2.
 
 Verified against the local `reqwest 0.12.28` sources: `redirect::Policy::none()`,
 `ClientBuilder::{dns_resolver, no_proxy, https_only, connect_timeout}`, `RequestBuilder::timeout`,
@@ -268,9 +296,12 @@ controllable clock, never waiting on production intervals:
 | Slow request does not re-enter | `slow_source_is_not_polled_concurrently` (counter inside the source, max concurrency asserted as 1) |
 | Cancellation | `cancel_during_poll_discards_the_batch`; `cancel_while_idle_exits_promptly` |
 | Restart recovery | `restart_resumes_from_committed_cursor` (rebuild the watcher, assert no duplicate rows) |
-| Directory escape | `escape_via_parent_segment_is_skipped`; `root_through_symlink_is_rejected` |
-| Symlinks | `symlinked_entry_is_skipped` |
+| Directory escape | `escape_via_symlink_outside_root_is_rejected`; `root_through_symlink_is_rejected` |
+| Symlinks | `symlinked_entry_is_skipped`; `entry_swapped_for_symlink_after_check_is_rejected` (Unix, `cfg(unix)`) |
+| Windows reparse points | `junction_entry_is_skipped` (`cfg(windows)`) |
+| Special files | `fifo_entry_is_skipped_without_blocking` (`cfg(unix)`) |
 | Oversized file | `oversized_file_is_skipped_without_signal` |
+| Budget continuation | `budget_exhaustion_resumes_after_last_processed_file` |
 | Delete / recreate | `recreated_same_content_is_deduplicated`; `recreated_new_content_is_new_signal` |
 | Same mtime, different content | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
@@ -278,7 +309,7 @@ controllable clock, never waiting on production intervals:
 | Timeout | `slow_feed_times_out_without_retry` |
 | Oversized response | `oversized_body_is_rejected` (including the streaming case without `Content-Length`) |
 | Redirects | `redirect_is_revalidated_per_hop`; `redirect_to_private_host_is_rejected` |
-| Intranet / metadata addresses, illegal protocol | table-driven cases for loopback, private, link-local, `169.254.169.254`, IPv4-mapped, `http`, `file` |
+| Intranet / metadata addresses, illegal protocol | table-driven cases for loopback, private, link-local, `169.254.169.254`, IPv4-mapped, NAT64 `[64:ff9b::a9fe:a9fe]`, 6to4, `http`, `file`, once via host name and once via IP literal |
 | Duplicate input | `duplicate_input_yields_one_row`; `two_sources_same_file_yield_two_rows` |
 | 0-Token | `watcher_never_touches_engine_or_tools` |
 
@@ -288,8 +319,10 @@ The 0-Token proof has two parts:
    that record and panic on any call; after several polls the probes show zero calls, the row
    counts of `sessions`, `operations` and `outbox` are unchanged, and every
    `external_signals.token_class` is `zero`.
-2. Structure: the `use` lists of `runtime/signal_watcher.rs` and both adapters contain no engine,
-   model provider or tool registry; review is based on that list.
+2. Structure: the `SignalWatcher` constructor takes only the signal sources, the
+   `SignalRepository`, the timing and the clock. It has no engine, model provider or tool registry
+   parameter, so no call path exists inside the module; the composition test builds the watcher
+   through exactly that signature. The `use` list check is supporting evidence only, not proof.
 
 # Drawbacks
 
@@ -298,8 +331,10 @@ The 0-Token proof has two parts:
   does not depend on mtime.
 - JSON Feed only: most existing feeds are RSS / Atom, so the first version can subscribe to a
   limited set.
-- Enabling the `net` feature of `tokio` adds a block of network primitives to the product crate,
-  even though only the validating resolver uses them.
+- Opening by handle gives the directory adapter platform-specific branches (Unix `openat` /
+  Windows reparse-point flag); both platform paths need their own tests.
+- Enabling the `fs` feature of `rustix` adds a set of file-system calls on the Unix side, used only
+  by the directory adapter.
 - Content that returns to a previously seen digest (A → B → A) yields no new signal: the unique
   key treats "back to old content" as an already acknowledged signal. Phase 19 accepts this in
   exchange for strict deduplication.

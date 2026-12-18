@@ -282,7 +282,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 - 先提交中英双语 RFC，固定目录/Feed 信号模型、SSRF 边界、游标与 0-Token 证明方式。
 - RFC 0229 的决定：信号键为 source + 条目标识 + 内容摘要；目录每次轮询重算摘要、不跟随
   符号链接；Feed 只支持 HTTPS 上的 JSON Feed 1.1，重定向逐跳校验，DNS 校验在解析器内完成；
-  Atom / RSS 留待单独 RFC；不新增 crate，仅启用 `tokio` 的 `net` feature。
+  Atom / RSS 留待单独 RFC；不新增 crate，只显式启用 `tokio` 的 `net` 与 `rustix` 的 `fs` feature。
 - 实现确定性 SignalWatcher、Dir/Feed Adapter、SQLite cursor 与严格去重。
 - 默认 5 分钟、最低 10 秒、慢请求不重入；取消与退出有界。
 - 本阶段不发送通知、不创建 Task、不调用模型或工具。

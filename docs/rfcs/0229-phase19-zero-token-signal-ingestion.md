@@ -66,12 +66,13 @@ pub struct ExternalSignal {
 
 pub struct SourceCursor {
     pub value: String,               // 源自定义的不透明游标
+    pub resume_after: Option<String>, // 目录：预算耗尽时的续扫位置
     pub validators: ConditionalValidators, // Feed：ETag / Last-Modified；目录为空
 }
 
 pub enum SourcePoll {
     Unchanged,
-    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal> },
+    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool },
 }
 
 #[async_trait]
@@ -81,7 +82,7 @@ pub trait SignalSourcePort: Send + Sync {
 ```
 
 `SignalSourceError` 是分类错误：`InvalidConfig`、`ForbiddenTarget`（逃逸 / SSRF）、
-`TooLarge`、`Timeout`、`Transport`、`Malformed`、`BudgetExhausted`、`Cancelled`。
+`TooLarge`、`Timeout`、`Transport`、`Malformed`、`Cancelled`。预算耗尽不是错误，见 §2。
 控制流不依赖字符串匹配。
 
 Phase 19 不持久化条目正文。正文如何进入上下文（是否摘要、是否再读取原文件）由
@@ -89,19 +90,27 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
 
 ## 2. 目录信号源
 
-- 配置：`root`（绝对路径）。启动时对 `root` 做 `canonicalize`，并要求它是一个真实目录；
-  `root` 本身若是符号链接则拒绝（`symlink_metadata`），祖先不做限制，因为部分系统的
-  临时目录本身就位于符号链接之下。canonical 路径是运行期唯一的比较基准。
-- 遍历只跟随目录项，**不跟随任何符号链接**：每个条目先取 `symlink_metadata`，是符号
-  链接即计为 `skipped_symlink` 并跳过；随后对“规范根 + 相对路径”做 `canonicalize` 并
-  要求结果仍以规范根为前缀，否则计为 `skipped_escape`。因为遍历从不解引用链接、
-  从不拼接 `..`，路径逃逸没有可达路径。
+- 配置：`root`（绝对路径）。启动时**以不跟随最终符号链接的方式打开** `root`，在句柄上
+  确认它是目录且不是符号链接 / 重解析点，然后把该句柄作为整个生命周期的遍历锚点；
+  启动失败即 `InvalidConfig`。祖先不做限制，因为部分系统的临时目录本身就位于符号
+  链接之下。启动后不再按路径重新打开 `root`，所以不存在“检查与打开之间被替换”的窗口。
+- **按句柄、不按路径打开**：每个条目都相对父目录句柄以“不跟随”语义打开
+  （Unix：`openat` + `O_NOFOLLOW`；Windows：`FILE_FLAG_OPEN_REPARSE_POINT`），然后在
+  **已打开的句柄**上确认类型：不是目录且不是普通文件（符号链接、junction / 其他
+  重解析点、FIFO、socket、设备）即计为 `skipped_symlink` 或 `skipped_special` 并关闭。
+  校验与读取针对同一个已打开对象，所以“检查之后、读取之前被换成符号链接”的竞态
+  不可利用；被替换成指向根外的符号链接会在 `openat` 处以 `ELOOP` 失败。
+- 只处理**普通文件**。FIFO、socket、设备文件在任何读取之前被拒绝，因此读取不会无限期
+  阻塞，§4 的退出上界才成立。
 - 预算：每次轮询最多 10,000 个文件、单文件最多 1 MiB、合计最多 64 MiB；三个上限均可
-  配置。超限文件计为 `skipped_too_large`，不产生信号；合计预算耗尽时本次轮询停止并
-  返回 `BudgetExhausted`，已处理部分照常提交，剩余文件留到下次。
+  配置。超限文件计为 `skipped_too_large`，不产生信号。预算耗尽时本次轮询返回
+  `Changed { budget_exhausted: true, .. }`：已处理文件的信号与文件状态照常提交，
+  `cursor.resume_after` 记录最后一个已处理的相对路径，下次轮询从排序在其后的第一个
+  条目继续，不会每次都从清单头部重新消耗预算。
 - 游标：`value` 为当前文件清单（排序后的相对路径）的 SHA-256；SQLite 另存每个文件的
   `(rel_path, mtime_millis, len, digest)` 状态。每次轮询对清单内的文件**都重新计算
   摘要**，不依赖 mtime + 长度判断变化，所以“mtime 相同、内容不同”必然被识别。
+  续扫期间 `value` 取上一轮提交的清单摘要，整轮扫描完成后才更新。
 - 条目键为相对路径（`/` 分隔、UTF-8）。首次轮询没有游标，当前所有非空文件各产生一条
   信号作为基线。文件被删除不产生任何事实；同名重建时摘要相同则被去重，不同则产生
   一条新信号。内容为空的文件不产生信号。
@@ -128,9 +137,15 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
 - 主机是 IP 字面量（含 IPv4 映射的 IPv6 字面量）时不会经过解析器，所以配置加载与每个
   重定向跳转都先直接对字面量做同一套拒绝判断；主机名与 IP 字面量两条路径共用一个
   `is_forbidden_address` 判定，表驱动测试同时覆盖两者。
-- 拒绝集合：未指定地址、回环、私有（10/8、172.16/12、192.168/16）、链路本地
-  （169.254/16，含云元数据地址）、CGNAT（100.64/10）、组播、保留段，以及 IPv6 的
-  `::1`、`fc00::/7`、`fe80::/10`、组播与 IPv4 映射地址（先解出 IPv4 再判断）。
+- 地址判定是**允许清单**而不是拒绝清单，两种写法共用一个 `is_allowed_address`：
+  - IPv4：只允许全局单播，拒绝未指定、回环、私有（10/8、172.16/12、192.168/16）、
+    链路本地（169.254/16，含云元数据地址）、CGNAT（100.64/10）、组播、保留段与
+    文档 / 基准测试段。
+  - IPv6：只允许 `2000::/3` 内的全球单播，并额外拒绝内嵌 IPv4 的过渡 / 转换前缀：
+    IPv4 映射 `::ffff:0:0/96`、NAT64 `64:ff9b::/96` 与 `64:ff9b:1::/48`、
+    6to4 `2002::/16`、Teredo `2001::/32`，以及组播、`::1`、`fc00::/7`、`fe80::/10`、
+    文档段 `2001:db8::/32`。这样 `[64:ff9b::a9fe:a9fe]` 这类把元数据地址编进 IPv6
+    的写法在任何网络下都被拒绝，而不依赖部署网络是否启用 NAT64。
 - 重定向：不自动跟随。3xx 最多手动跟随 3 跳，每个 `Location` 先解析为绝对 URL，再
   完整重做协议、主机与 DNS 校验；任一跳失败即 `ForbiddenTarget`。条件请求头只在与
   保存校验器的 URL 完全相同时发送，跨源跳转不携带。
@@ -169,8 +184,11 @@ loop {
 
 每个源一个任务。计时在轮询完成之后才开始，所以同一源不会重入。取消时正在进行的
 HTTP 请求随 future 一起丢弃。目录的读取与哈希是同步文件 IO，放在 `spawn_blocking` 里
-按文件执行，不在 Runtime 工作线程上阻塞；取消时等待正在读的那一个文件结束（≤ 1 MiB），
-所以退出上界是一次有界读取。取消后定时器不再唤醒任何任务。
+按文件执行，不在 Runtime 工作线程上阻塞。watcher 持有每个阻塞任务的 `JoinHandle`：
+取消后不再调度新的文件，并**等待**正在执行的这一个任务结束，而不是丢弃句柄让它脱离
+（Tokio 不会因为 `JoinHandle` 被丢弃而中止阻塞任务）。因为只允许普通文件且单文件
+≤ 1 MiB，这一次等待有界，所以退出上界是一次有界读取。未提交的批次随轮询一起丢弃。
+取消后定时器不再唤醒任何任务。
 
 ## 5. 持久化、游标与去重
 
@@ -214,10 +232,16 @@ Phase 4 以来的做法一致。
 
 ## 6. 依赖
 
-不新增 crate。唯一变化是 `nature-core` 对 `tokio` 启用 `net` feature：校验解析器需要
-`tokio::net::lookup_host`，而该 feature 目前只在 dev-dependencies 中。`reqwest` 自身已
-通过 hyper 启用 `net`，因此 `Cargo.lock` 不变，`nature-archcheck` 的依赖允许清单不受
-影响；实现 PR 仍须在规格 §15.2 的 Phase 19 行注明这一 feature 变化。
+不新增 crate，`Cargo.lock` 不变，`nature-archcheck` 的依赖允许清单不受影响。两个
+现有依赖的 feature 声明会变化：
+
+1. `tokio` 的 `net`：校验解析器需要 `tokio::net::lookup_host`。`cargo tree -e features`
+   显示该 feature 在产品依赖图里**已经**被 `sqlx-core` 与 `hyper-util` 激活，所以这只是
+   把隐式激活改为显式声明，不新增任何能力。
+2. `rustix` 的 `fs`（仅 Unix）：目录 Adapter 需要 `openat` + `O_NOFOLLOW`，当前只启用了
+   `process`。Windows 一侧使用标准库的 `FILE_FLAG_OPEN_REPARSE_POINT`，不需要新依赖。
+
+实现 PR 仍须在规格 §15.2 的 Phase 19 行注明这两处 feature 变化。
 
 已对照本机 `reqwest 0.12.28` 源码核实：`redirect::Policy::none()`、
 `ClientBuilder::{dns_resolver, no_proxy, https_only, connect_timeout}`、
@@ -243,9 +267,12 @@ Phase 4 以来的做法一致。
 | 慢请求防重入 | `slow_source_is_not_polled_concurrently`（源内计数器，断言最大并发为 1） |
 | 取消 | `cancel_during_poll_discards_the_batch`；`cancel_while_idle_exits_promptly` |
 | 重启恢复 | `restart_resumes_from_committed_cursor`（重建 watcher，断言无重复行） |
-| 目录逃逸 | `escape_via_parent_segment_is_skipped`；`root_through_symlink_is_rejected` |
-| 符号链接 | `symlinked_entry_is_skipped` |
+| 目录逃逸 | `escape_via_symlink_outside_root_is_rejected`；`root_through_symlink_is_rejected` |
+| 符号链接 | `symlinked_entry_is_skipped`；`entry_swapped_for_symlink_after_check_is_rejected`（Unix，`cfg(unix)`） |
+| Windows 重解析点 | `junction_entry_is_skipped`（`cfg(windows)`） |
+| 特殊文件 | `fifo_entry_is_skipped_without_blocking`（`cfg(unix)`） |
 | 超限文件 | `oversized_file_is_skipped_without_signal` |
+| 预算续扫 | `budget_exhaustion_resumes_after_last_processed_file` |
 | 删除 / 重建 | `recreated_same_content_is_deduplicated`；`recreated_new_content_is_new_signal` |
 | 相同 mtime 不同内容 | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
@@ -253,7 +280,7 @@ Phase 4 以来的做法一致。
 | 超时 | `slow_feed_times_out_without_retry` |
 | 响应过大 | `oversized_body_is_rejected`（含无 `Content-Length` 的流式用例） |
 | 重定向 | `redirect_is_revalidated_per_hop`；`redirect_to_private_host_is_rejected` |
-| 内网 / 元数据地址、非法协议 | 表驱动用例覆盖回环、私网、链路本地、`169.254.169.254`、IPv4 映射、`http`、`file` |
+| 内网 / 元数据地址、非法协议 | 表驱动用例覆盖回环、私网、链路本地、`169.254.169.254`、IPv4 映射、NAT64 `[64:ff9b::a9fe:a9fe]`、6to4、`http`、`file`，主机名与 IP 字面量各一遍 |
 | 重复输入 | `duplicate_input_yields_one_row`；`two_sources_same_file_yield_two_rows` |
 | 0-Token | `watcher_never_touches_engine_or_tools` |
 
@@ -262,15 +289,18 @@ Phase 4 以来的做法一致。
 1. 行为：组合根注入探针 Engine / Router / Tool Registry（任何调用都记录并 panic），
    运行若干轮询后断言探针零调用，`sessions`、`operations`、`outbox` 行数不变，
    `external_signals.token_class` 全部为 `zero`。
-2. 结构：`runtime/signal_watcher.rs` 与两个 Adapter 的 `use` 列表不包含 engine、
-   模型提供方或工具注册表；评审以此为准。
+2. 结构：`SignalWatcher` 的构造函数只接收信号源、`SignalRepository`、计时与时钟，
+   没有任何 engine、模型提供方或工具注册表参数，因此模块内不存在可达的调用路径；
+   组合测试以该签名构造 watcher。`use` 列表检查只作为辅助证据，不作为证明。
 
 # Drawbacks
 
 - 每次轮询重新哈希目录内全部文件：对 10,000 × 1 MiB 的上限而言最坏约 64 MiB 读取
   （受合计预算约束）。换来的是不依赖 mtime 的确定性，代价可接受。
 - 只支持 JSON Feed：大部分现有 Feed 是 RSS / Atom，首版可订阅的范围有限。
-- 启用 `tokio` 的 `net` feature 让产品 crate 多出一块网络原语，尽管它只被校验解析器使用。
+- 按句柄打开使目录 Adapter 带有平台分支（Unix `openat` / Windows 重解析点标志），
+  两条平台路径都需要各自的测试。
+- 启用 `rustix` 的 `fs` feature 让 Unix 侧多出一组文件系统调用，只被目录 Adapter 使用。
 - 内容改回曾经出现过的摘要（A → B → A）不会产生新信号：唯一键把“回到旧内容”也视为
   已确认信号。Phase 19 接受这一点，换取严格去重。
 
