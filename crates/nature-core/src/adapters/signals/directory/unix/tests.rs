@@ -411,6 +411,23 @@ fn root_through_symlink_is_rejected_and_ancestor_symlinks_are_allowed() {
 }
 
 #[test]
+fn replacing_the_root_after_validation_does_not_replace_the_anchor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"original");
+    let config =
+        DirectorySourceConfig::new("inbox", root.to_str().unwrap(), DirectoryLimits::default())
+            .unwrap();
+    fs::rename(&root, temp.path().join("original")).unwrap();
+    write(&root, "a.txt", b"replacement");
+    let source = config.build().unwrap();
+    let (signals, _, _, _) = changed(source.scan(None).unwrap());
+    let expected_digest: [u8; 32] = Sha256::digest(b"original").into();
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].content_digest, expected_digest);
+}
+
+#[test]
 fn invalid_configuration_is_rejected_before_any_open() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");

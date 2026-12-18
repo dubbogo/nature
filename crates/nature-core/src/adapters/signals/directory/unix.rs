@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -80,6 +81,7 @@ pub struct DirectorySourceConfig {
     source_id: SignalSourceId,
     root: PathBuf,
     limits: DirectoryLimits,
+    anchor: OwnedFd,
 }
 
 impl std::fmt::Debug for DirectorySourceConfig {
@@ -134,28 +136,31 @@ impl DirectorySourceConfig {
         if canonical.to_str().is_none() {
             return Err(invalid("root", "must be valid UTF-8"));
         }
-        Ok(Self {
-            source_id,
-            root: canonical,
-            limits,
-        })
-    }
-
-    /// Opens the root handle and builds the source.
-    pub fn build(self) -> Result<DirectorySource, SignalSourceError> {
         let anchor = rustix::fs::open(
-            &self.root,
+            &canonical,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|_| invalid("root", "cannot be opened without following symlinks"))?;
+        verify_identity(&anchor, metadata.dev(), metadata.ino())
+            .map_err(|_| invalid("root", "changed during validation"))?;
+        Ok(Self {
+            source_id,
+            root: canonical,
+            limits,
+            anchor,
+        })
+    }
+
+    /// Builds the source from the root handle pinned during validation.
+    pub fn build(self) -> Result<DirectorySource, SignalSourceError> {
         let root = self.root.to_str().unwrap_or_default().to_string();
         Ok(DirectorySource {
             inner: Arc::new(Inner {
                 source_id: self.source_id,
                 root,
                 limits: self.limits,
-                anchor,
+                anchor: self.anchor,
                 counters: Mutex::new(ScanCounters::default()),
             }),
         })
