@@ -129,6 +129,31 @@ fn entry_swapped_for_symlink_after_check_is_rejected() {
 }
 
 #[test]
+fn wide_tree_scan_does_not_lose_sibling_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    for index in 0..128 {
+        write(&root, &format!("dir{index:03}/entry.txt"), b"content");
+    }
+    let source = source(&root);
+    let (signals, _, _, _) = changed(source.scan(None).unwrap());
+    assert_eq!(signals.len(), 128);
+}
+
+#[test]
+fn cancellation_stops_directory_enumeration_before_file_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"content");
+    let source = source(&root);
+    assert!(matches!(
+        source.scan_with_cancellation(None, &|| true),
+        Err(SignalSourceError::Cancelled)
+    ));
+    assert_eq!(source.counters().files_read, 0);
+}
+
+#[test]
 fn replaced_parent_directory_is_rejected_before_file_read() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");

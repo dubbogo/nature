@@ -21,6 +21,7 @@ pub mod retention_orchestration_host;
 pub mod retention_orchestration_http;
 
 pub mod service_lifecycle;
+pub mod signal_watcher;
 pub mod status_monitor;
 pub mod task_lane;
 pub mod task_manager;

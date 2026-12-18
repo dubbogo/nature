@@ -9,7 +9,7 @@
 //! the default value — config-file parsing waits until a phase that introduces TOML support
 //! through `serde`, so no dependency is added ahead of time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::contracts::models::EngineKind;
+use crate::contracts::signals::{SignalSourceId, SignalSourceKind};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 
 /// Environment variable that explicitly sets the data directory.
@@ -62,6 +63,8 @@ pub const ENV_LLM_TASK_PROVIDER: &str = "NATURE_LLM_TASK_PROVIDER";
 pub const ENV_SERVICE_BIND: &str = "NATURE_SERVICE_BIND";
 /// Environment variable holding the graceful shutdown timeout in milliseconds.
 pub const ENV_SERVICE_SHUTDOWN_TIMEOUT_MS: &str = "NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS";
+/// Environment variable naming the UTF-8 TOML file containing `[[signal_sources]]` entries.
+pub const ENV_SIGNAL_SOURCES_FILE: &str = "NATURE_SIGNAL_SOURCES_FILE";
 
 /// Runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,75 @@ pub struct Config {
     fallback: FallbackPolicy,
     llms: BTreeMap<String, LlmSettings>,
     service: ServiceConfig,
+    signal_sources: Vec<SignalSourceSettings>,
+    signal_poll_interval: Duration,
+}
+
+/// Plain settings of one `[[signal_sources]]` entry; concrete adapters are built only by the
+/// composition root.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignalSourceSettings {
+    pub(crate) id: SignalSourceId,
+    pub(crate) kind: SignalSourceKind,
+    pub(crate) root: Option<String>,
+    pub(crate) feed_url: Option<String>,
+    pub(crate) max_files_per_poll: usize,
+    pub(crate) max_file_bytes: u64,
+    pub(crate) max_total_bytes: u64,
+    pub(crate) max_dir_entries_per_poll: usize,
+    pub(crate) max_depth: usize,
+    pub(crate) max_body_bytes: usize,
+}
+
+impl std::fmt::Debug for SignalSourceSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SignalSourceSettings")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SignalSourceSettings {
+    /// Creates directory settings with the RFC 0229 defaults; startup performs path validation.
+    pub fn directory(id: &str, root: &str) -> Result<Self, ConfigError> {
+        let id = validated_id(id)?;
+        Ok(Self {
+            id,
+            kind: SignalSourceKind::Directory,
+            root: Some(root.to_string()),
+            feed_url: None,
+            max_files_per_poll: 10_000,
+            max_file_bytes: 1_048_576,
+            max_total_bytes: 67_108_864,
+            max_dir_entries_per_poll: 100_000,
+            max_depth: 16,
+            max_body_bytes: 1_048_576,
+        })
+    }
+
+    /// Creates feed settings with the RFC 0229 defaults; startup performs URL validation.
+    pub fn feed(id: &str, feed_url: &str) -> Result<Self, ConfigError> {
+        let id = validated_id(id)?;
+        Ok(Self {
+            id,
+            kind: SignalSourceKind::Feed,
+            root: None,
+            feed_url: Some(feed_url.to_string()),
+            max_files_per_poll: 10_000,
+            max_file_bytes: 1_048_576,
+            max_total_bytes: 67_108_864,
+            max_dir_entries_per_poll: 100_000,
+            max_depth: 16,
+            max_body_bytes: 1_048_576,
+        })
+    }
+
+    /// Validated stable identifier.
+    pub fn id(&self) -> &SignalSourceId {
+        &self.id
+    }
 }
 
 /// Phase 7 service lifecycle configuration.
@@ -140,7 +212,31 @@ impl Config {
             fallback: FallbackPolicy::default(),
             llms: BTreeMap::new(),
             service: ServiceConfig::default(),
+            signal_sources: Vec::new(),
+            signal_poll_interval: Duration::from_secs(300),
         }
+    }
+
+    /// Replaces the signal source list after validating identifiers and uniqueness.
+    pub fn with_signal_sources(
+        mut self,
+        sources: Vec<SignalSourceSettings>,
+    ) -> Result<Self, ConfigError> {
+        validate_unique_sources(&sources)?;
+        self.signal_sources = sources;
+        Ok(self)
+    }
+
+    /// Parses only the strict `[[signal_sources]]` configuration surface defined by RFC 0229.
+    pub fn with_signal_sources_toml(mut self, input: &str) -> Result<Self, ConfigError> {
+        self.signal_sources = signal_sources_from_toml(input)?;
+        Ok(self)
+    }
+
+    /// Sets the global watcher interval; `SignalWatcher` enforces its ten-second minimum.
+    pub fn with_signal_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.signal_poll_interval = poll_interval;
+        self
     }
 
     /// Configures the Chat Lane model-provider engine.
@@ -211,6 +307,8 @@ impl Config {
             Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
             _ => default_data_dir()?,
         };
+        let signal_sources =
+            signal_sources_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
         let task = std::env::var(ENV_ENGINE_TASK).ok();
         let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
@@ -279,6 +377,8 @@ impl Config {
             fallback,
             llms,
             service,
+            signal_sources,
+            signal_poll_interval: Duration::from_secs(300),
         })
     }
 
@@ -310,6 +410,346 @@ impl Config {
     /// Phase 7 service lifecycle settings.
     pub fn service(&self) -> &ServiceConfig {
         &self.service
+    }
+
+    /// Configured external signal sources.
+    pub fn signal_sources(&self) -> &[SignalSourceSettings] {
+        &self.signal_sources
+    }
+
+    /// Global interval shared by all signal source tasks.
+    pub fn signal_poll_interval(&self) -> Duration {
+        self.signal_poll_interval
+    }
+}
+
+#[derive(Debug)]
+enum RawValue {
+    String(String),
+    Integer(u64),
+}
+
+type RawEntry = BTreeMap<String, RawValue>;
+
+/// Parses the deliberately small TOML surface without adding a TOML dependency to Phase 19.
+/// Basic and literal single-line strings, decimal integers, comments and array tables are
+/// accepted; every other table or value form is rejected instead of being silently ignored.
+pub fn signal_sources_from_toml(input: &str) -> Result<Vec<SignalSourceSettings>, ConfigError> {
+    let mut entries = Vec::new();
+    let mut current: Option<(RawEntry, Option<(String, String)>)> = None;
+    for original in input.lines() {
+        let line = strip_comment(original).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[signal_sources]]" {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some((RawEntry::new(), None));
+            continue;
+        }
+        if line.starts_with('[') {
+            return Err(source_error(
+                "<unknown>",
+                "table",
+                "only [[signal_sources]] is supported",
+            ));
+        }
+        let Some((entry, deferred_error)) = current.as_mut() else {
+            return Err(source_error(
+                "<unknown>",
+                "table",
+                "fields must follow a [[signal_sources]] header",
+            ));
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            defer_entry_error(deferred_error, "entry", "expected field = value");
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            defer_entry_error(deferred_error, "field", "invalid field name");
+            continue;
+        }
+        if entry.contains_key(key) {
+            defer_entry_error(deferred_error, key, "duplicate field");
+            continue;
+        }
+        let Some(value) = parse_raw_value(value.trim()) else {
+            defer_entry_error(deferred_error, key, "invalid value type or syntax");
+            continue;
+        };
+        entry.insert(key.to_string(), value);
+    }
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    let sources = entries
+        .iter()
+        .map(|(entry, deferred_error)| {
+            if let Some((field, reason)) = deferred_error {
+                return Err(source_error(entry_id(entry), field, reason));
+            }
+            settings_from_raw(entry)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_unique_sources(&sources)?;
+    Ok(sources)
+}
+
+fn defer_entry_error(error: &mut Option<(String, String)>, field: &str, reason: &str) {
+    if error.is_none() {
+        *error = Some((field.to_string(), reason.to_string()));
+    }
+}
+
+fn signal_sources_from_file(
+    path: Option<&OsStr>,
+) -> Result<Vec<SignalSourceSettings>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let bytes = std::fs::read(path).map_err(|_| ConfigError::InvalidSignalSourceFile {
+        reason: "file cannot be read",
+    })?;
+    let input = String::from_utf8(bytes).map_err(|_| ConfigError::InvalidSignalSourceFile {
+        reason: "file must be UTF-8",
+    })?;
+    signal_sources_from_toml(&input)
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, character) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(active), current) if active == current => quote = None,
+            (None, '"' | '\'') => quote = Some(character),
+            (None, '#') => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_raw_value(value: &str) -> Option<RawValue> {
+    if value.starts_with('"') {
+        return parse_basic_string(value).map(RawValue::String);
+    }
+    if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
+        let inner = &value[1..value.len() - 1];
+        if !inner.contains('\'') && !inner.contains(['\n', '\r']) {
+            return Some(RawValue::String(inner.to_string()));
+        }
+        return None;
+    }
+    if (value.len() > 1 && value.starts_with('0'))
+        || value.starts_with('_')
+        || value.ends_with('_')
+        || value.contains("__")
+        || value
+            .split('_')
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let digits = value.replace('_', "");
+    digits.parse().ok().map(RawValue::Integer)
+}
+
+fn parse_basic_string(value: &str) -> Option<String> {
+    let mut normalised = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            if character == '\u{7f}' {
+                return None;
+            }
+            normalised.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('U') => {
+                let digits = characters.by_ref().take(8).collect::<String>();
+                if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let scalar = u32::from_str_radix(&digits, 16).ok()?;
+                if scalar <= 0xffff {
+                    if (0xd800..=0xdfff).contains(&scalar) {
+                        return None;
+                    }
+                    normalised.push_str(&format!("\\u{scalar:04x}"));
+                } else if scalar <= 0x10ffff {
+                    let supplementary = scalar - 0x10000;
+                    let high = 0xd800 + (supplementary >> 10);
+                    let low = 0xdc00 + (supplementary & 0x3ff);
+                    normalised.push_str(&format!("\\u{high:04x}\\u{low:04x}"));
+                } else {
+                    return None;
+                }
+            }
+            Some('u') => {
+                let digits = characters.by_ref().take(4).collect::<String>();
+                if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let scalar = u32::from_str_radix(&digits, 16).ok()?;
+                if (0xd800..=0xdfff).contains(&scalar) {
+                    return None;
+                }
+                normalised.push_str("\\u");
+                normalised.push_str(&digits);
+            }
+            Some('/') => return None,
+            Some(escaped) => {
+                normalised.push('\\');
+                normalised.push(escaped);
+            }
+            None => normalised.push('\\'),
+        }
+    }
+    serde_json::from_str(&normalised).ok()
+}
+
+fn settings_from_raw(entry: &RawEntry) -> Result<SignalSourceSettings, ConfigError> {
+    let id = match entry.get("id") {
+        Some(RawValue::String(id)) => validated_id(id)?,
+        Some(_) => return Err(source_error("<invalid>", "id", "must be a string")),
+        None => return Err(source_error("<unknown>", "id", "required field is missing")),
+    };
+    let label = id.as_str();
+    let kind = match required_string(entry, "kind", label)? {
+        "directory" => SignalSourceKind::Directory,
+        "feed" => SignalSourceKind::Feed,
+        _ => return Err(source_error(label, "kind", "must be directory or feed")),
+    };
+    let common = ["id", "kind"];
+    let directory = [
+        "root",
+        "max_files_per_poll",
+        "max_file_bytes",
+        "max_total_bytes",
+        "max_dir_entries_per_poll",
+        "max_depth",
+    ];
+    let feed = ["feed_url", "max_body_bytes"];
+    for field in entry.keys() {
+        let applicable = common.contains(&field.as_str())
+            || match kind {
+                SignalSourceKind::Directory => directory.contains(&field.as_str()),
+                SignalSourceKind::Feed => feed.contains(&field.as_str()),
+            };
+        if !applicable {
+            return Err(source_error(label, field, "unknown or inapplicable field"));
+        }
+    }
+    let mut settings = match kind {
+        SignalSourceKind::Directory => {
+            SignalSourceSettings::directory(label, required_string(entry, "root", label)?)?
+        }
+        SignalSourceKind::Feed => {
+            SignalSourceSettings::feed(label, required_string(entry, "feed_url", label)?)?
+        }
+    };
+    settings.max_files_per_poll = optional_integer(entry, "max_files_per_poll", label)?
+        .unwrap_or(settings.max_files_per_poll as u64)
+        .try_into()
+        .map_err(|_| source_error(label, "max_files_per_poll", "value is too large"))?;
+    settings.max_file_bytes =
+        optional_integer(entry, "max_file_bytes", label)?.unwrap_or(settings.max_file_bytes);
+    settings.max_total_bytes =
+        optional_integer(entry, "max_total_bytes", label)?.unwrap_or(settings.max_total_bytes);
+    settings.max_dir_entries_per_poll = optional_integer(entry, "max_dir_entries_per_poll", label)?
+        .unwrap_or(settings.max_dir_entries_per_poll as u64)
+        .try_into()
+        .map_err(|_| source_error(label, "max_dir_entries_per_poll", "value is too large"))?;
+    settings.max_depth = optional_integer(entry, "max_depth", label)?
+        .unwrap_or(settings.max_depth as u64)
+        .try_into()
+        .map_err(|_| source_error(label, "max_depth", "value is too large"))?;
+    settings.max_body_bytes = optional_integer(entry, "max_body_bytes", label)?
+        .unwrap_or(settings.max_body_bytes as u64)
+        .try_into()
+        .map_err(|_| source_error(label, "max_body_bytes", "value is too large"))?;
+    for (field, value) in [
+        ("max_files_per_poll", settings.max_files_per_poll as u64),
+        ("max_file_bytes", settings.max_file_bytes),
+        ("max_total_bytes", settings.max_total_bytes),
+        (
+            "max_dir_entries_per_poll",
+            settings.max_dir_entries_per_poll as u64,
+        ),
+        ("max_depth", settings.max_depth as u64),
+        ("max_body_bytes", settings.max_body_bytes as u64),
+    ] {
+        if value == 0 {
+            return Err(source_error(label, field, "must be a positive integer"));
+        }
+    }
+    if settings.max_depth > 64 {
+        return Err(source_error(label, "max_depth", "must be within 1..=64"));
+    }
+    Ok(settings)
+}
+
+fn required_string<'a>(entry: &'a RawEntry, field: &str, id: &str) -> Result<&'a str, ConfigError> {
+    match entry.get(field) {
+        Some(RawValue::String(value)) => Ok(value),
+        Some(_) => Err(source_error(id, field, "must be a string")),
+        None => Err(source_error(id, field, "required field is missing")),
+    }
+}
+
+fn optional_integer(entry: &RawEntry, field: &str, id: &str) -> Result<Option<u64>, ConfigError> {
+    match entry.get(field) {
+        Some(RawValue::Integer(value)) => Ok(Some(*value)),
+        Some(_) => Err(source_error(id, field, "must be a positive integer")),
+        None => Ok(None),
+    }
+}
+
+fn validated_id(value: &str) -> Result<SignalSourceId, ConfigError> {
+    SignalSourceId::new(value)
+        .map_err(|_| source_error("<invalid>", "id", "must match [a-z0-9_-]{1,64}"))
+}
+
+fn validate_unique_sources(sources: &[SignalSourceSettings]) -> Result<(), ConfigError> {
+    let mut ids = BTreeSet::new();
+    for source in sources {
+        if !ids.insert(source.id.as_str()) {
+            return Err(source_error(
+                source.id.as_str(),
+                "id",
+                "duplicate source id",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn entry_id(entry: &RawEntry) -> &str {
+    match entry.get("id") {
+        Some(RawValue::String(id)) if SignalSourceId::new(id).is_ok() => id,
+        _ => "<unknown>",
+    }
+}
+
+fn source_error(id: &str, field: &str, reason: &str) -> ConfigError {
+    ConfigError::InvalidSignalSource {
+        id: id.to_string(),
+        field: field.to_string(),
+        reason: reason.to_string(),
     }
 }
 
@@ -493,6 +933,22 @@ pub fn default_data_dir_from(
 /// Configuration loading errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
+    /// The configured signal source file cannot be loaded. The path is deliberately omitted.
+    #[error("invalid signal source configuration file: {reason}")]
+    InvalidSignalSourceFile {
+        /// Non-sensitive loading failure.
+        reason: &'static str,
+    },
+    /// A signal source table violates the strict RFC 0229 schema. Values are never included.
+    #[error("invalid signal source {id}: {field}: {reason}")]
+    InvalidSignalSource {
+        /// Validated identifier, or a fixed placeholder for a missing/invalid identifier.
+        id: String,
+        /// Field or table defect.
+        field: String,
+        /// Non-sensitive validation reason.
+        reason: String,
+    },
     /// Neither `HOME` nor `USERPROFILE` is set.
     #[error("cannot determine home directory: neither HOME nor USERPROFILE is set")]
     NoHome,
@@ -559,4 +1015,60 @@ fn apply_llm_defaults(
         routing = EngineRouting::new(routing.chat().to_string(), task);
     }
     routing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_source_file_is_loaded_and_validated() {
+        let directory = tempfile::TempDir::new().expect("tempdir");
+        let path = directory.path().join("signals.toml");
+        std::fs::write(
+            &path,
+            "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'",
+        )
+        .expect("write signal source file");
+        let sources = signal_sources_from_file(Some(path.as_os_str())).expect("load sources");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id(), &SignalSourceId::new("docs").expect("id"));
+        assert!(
+            signal_sources_from_file(None)
+                .expect("unset file")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn signal_source_file_failures_do_not_leak_the_path() {
+        let directory = tempfile::TempDir::new().expect("tempdir");
+        let secret = directory.path().join("private-signal-sources.toml");
+        let missing = signal_sources_from_file(Some(secret.as_os_str()))
+            .expect_err("missing file")
+            .to_string();
+        assert!(!missing.contains("private-signal-sources"), "{missing}");
+
+        std::fs::write(&secret, [0xff, 0xfe]).expect("write non-UTF-8 file");
+        let invalid = signal_sources_from_file(Some(secret.as_os_str()))
+            .expect_err("non-UTF-8 file")
+            .to_string();
+        assert!(invalid.contains("UTF-8"), "{invalid}");
+        assert!(!invalid.contains("private-signal-sources"), "{invalid}");
+    }
+
+    #[test]
+    fn toml_basic_strings_support_eight_digit_unicode_escapes() {
+        let sources = signal_sources_from_toml(
+            "[[signal_sources]]\nid='emoji'\nkind='directory'\nroot=\"/tmp/\\U0001F600\"",
+        )
+        .expect("TOML Unicode escape");
+        assert_eq!(sources[0].root.as_deref(), Some("/tmp/😀"));
+        assert!(
+            signal_sources_from_toml(
+                "[[signal_sources]]\nid='bad'\nkind='directory'\nroot=\"/tmp/\\U0000D800\"",
+            )
+            .is_err()
+        );
+    }
 }

@@ -35,8 +35,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::contracts::signals::{
-    ConditionalValidators, ExternalSignal, SignalSourceError, SignalSourceId, SignalSourcePort,
-    SourceCursor, SourcePoll,
+    ConditionalValidators, ExternalSignal, SignalSourceCounters, SignalSourceError, SignalSourceId,
+    SignalSourcePort, SourceCursor, SourcePoll,
 };
 use crate::kernel::json_digest::canonical_json;
 use crate::kernel::signal_headline::sanitise_headline;
@@ -401,6 +401,13 @@ impl SignalSourcePort for FeedSource {
             .unwrap_or(Err(SignalSourceError::Timeout {
                 reason: "the whole redirect chain and body exceeded the deadline".to_string(),
             }))
+    }
+
+    fn counters(&self) -> SignalSourceCounters {
+        SignalSourceCounters {
+            skipped_no_identity: self.skipped_no_identity(),
+            ..SignalSourceCounters::default()
+        }
     }
 }
 

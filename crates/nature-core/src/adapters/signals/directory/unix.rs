@@ -3,7 +3,7 @@
 
 //! Unix directory source (Linux and macOS, RFC 0229 A2).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
@@ -17,8 +17,8 @@ use async_trait::async_trait;
 
 use super::{DirectoryLimits, ScanCounters};
 use crate::contracts::signals::{
-    ExternalSignal, SignalFileState, SignalSourceError, SignalSourceId, SignalSourcePort,
-    SourceCursor, SourcePoll,
+    BlockingSignalSourcePort, ExternalSignal, SignalFileState, SignalSourceCounters,
+    SignalSourceError, SignalSourceId, SignalSourcePort, SourceCursor, SourcePoll,
 };
 use crate::kernel::signal_headline::sanitise_headline;
 
@@ -46,6 +46,11 @@ impl std::fmt::Debug for DirectorySource {
 }
 
 impl DirectorySource {
+    /// The validated source identifier.
+    pub fn source_id(&self) -> &SignalSourceId {
+        &self.inner.source_id
+    }
+
     /// The canonical root text persisted in `signal_source_state.root` (A6).
     pub fn root(&self) -> &str {
         &self.inner.root
@@ -72,6 +77,34 @@ impl SignalSourcePort for DirectorySource {
         tokio::task::spawn_blocking(move || source.scan(cursor.as_ref()))
             .await
             .map_err(|_| SignalSourceError::Cancelled)?
+    }
+
+    fn counters(&self) -> SignalSourceCounters {
+        directory_counters(self.counters())
+    }
+}
+
+impl BlockingSignalSourcePort for DirectorySource {
+    fn poll_blocking(
+        &self,
+        cursor: Option<&SourceCursor>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<SourcePoll, SignalSourceError> {
+        self.scan_with_cancellation(cursor, is_cancelled)
+    }
+
+    fn counters(&self) -> SignalSourceCounters {
+        directory_counters(self.counters())
+    }
+}
+
+fn directory_counters(counters: ScanCounters) -> SignalSourceCounters {
+    SignalSourceCounters {
+        files_read: counters.files_read as u64,
+        skipped_non_utf8_name: counters.skipped_non_utf8_name as u64,
+        skipped_special: counters.skipped_special as u64,
+        skipped_too_large: counters.skipped_too_large as u64,
+        skipped_no_identity: 0,
     }
 }
 
@@ -231,11 +264,24 @@ impl DirectorySource {
     /// point, and the poll after a finished continuation is a full scan again. Enumeration
     /// beyond `max_dir_entries_per_poll` or `max_depth` is `TooLarge` and commits nothing.
     pub fn scan(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
+        self.scan_with_cancellation(cursor, &|| false)
+    }
+
+    fn scan_with_cancellation(
+        &self,
+        cursor: Option<&SourceCursor>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<SourcePoll, SignalSourceError> {
         let resume_after = cursor.and_then(|cursor| cursor.resume_after.clone());
         let mut counters = ScanCounters::default();
         let mut candidates = Vec::new();
         let mut directories = HashMap::new();
-        self.enumerate(&mut candidates, &mut directories, &mut counters)?;
+        self.enumerate_with_cancellation(
+            &mut candidates,
+            &mut directories,
+            &mut counters,
+            is_cancelled,
+        )?;
         // Byte order of the relative path, without locale, case folding or normalisation (A2).
         candidates.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
 
@@ -248,6 +294,9 @@ impl DirectorySource {
         let mut parents = ParentCache::default();
 
         for candidate in &candidates {
+            if is_cancelled() {
+                return Err(SignalSourceError::Cancelled);
+            }
             if resume_after
                 .as_deref()
                 .is_some_and(|point| candidate.rel_path.as_str() <= point)
@@ -353,13 +402,23 @@ impl DirectorySource {
     }
 
     /// Walks the whole tree from the anchor with handle-relative, no-follow opens.
+    #[cfg(test)]
     fn enumerate(
         &self,
         candidates: &mut Vec<Candidate>,
         directories: &mut HashMap<String, DirectoryIdentity>,
         counters: &mut ScanCounters,
     ) -> Result<(), SignalSourceError> {
-        let mut pending: VecDeque<(String, OwnedFd, usize)> = VecDeque::new();
+        self.enumerate_with_cancellation(candidates, directories, counters, &|| false)
+    }
+
+    fn enumerate_with_cancellation(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        directories: &mut HashMap<String, DirectoryIdentity>,
+        counters: &mut ScanCounters,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), SignalSourceError> {
         let root_stat =
             rustix::fs::fstat(&self.inner.anchor).map_err(|_| SignalSourceError::Transport {
                 reason: "root handle cannot be inspected".to_string(),
@@ -376,91 +435,122 @@ impl DirectorySource {
         let root = duplicate(&self.inner.anchor).map_err(|_| SignalSourceError::Transport {
             reason: "root handle cannot be duplicated".to_string(),
         })?;
-        pending.push_back((String::new(), root, 0));
         let mut entries_seen = 0usize;
+        self.enumerate_directory(
+            String::new(),
+            root,
+            0,
+            &mut entries_seen,
+            candidates,
+            directories,
+            counters,
+            is_cancelled,
+        )
+    }
 
-        while let Some((prefix, directory, depth)) = pending.pop_front() {
-            let mut listing =
-                Dir::read_from(&directory).map_err(|_| SignalSourceError::Transport {
-                    reason: "directory listing failed".to_string(),
-                })?;
-            for entry in listing.by_ref() {
-                let entry = entry.map_err(|_| SignalSourceError::Transport {
-                    reason: "directory listing failed".to_string(),
-                })?;
-                let name = entry.file_name();
-                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+    #[allow(clippy::too_many_arguments)]
+    fn enumerate_directory(
+        &self,
+        prefix: String,
+        directory: OwnedFd,
+        depth: usize,
+        entries_seen: &mut usize,
+        candidates: &mut Vec<Candidate>,
+        directories: &mut HashMap<String, DirectoryIdentity>,
+        counters: &mut ScanCounters,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), SignalSourceError> {
+        let mut listing = Dir::read_from(&directory).map_err(|_| SignalSourceError::Transport {
+            reason: "directory listing failed".to_string(),
+        })?;
+        for entry in listing.by_ref() {
+            if is_cancelled() {
+                return Err(SignalSourceError::Cancelled);
+            }
+            let entry = entry.map_err(|_| SignalSourceError::Transport {
+                reason: "directory listing failed".to_string(),
+            })?;
+            let name = entry.file_name();
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
+            *entries_seen += 1;
+            if *entries_seen > self.inner.limits.max_dir_entries_per_poll {
+                return Err(SignalSourceError::TooLarge {
+                    reason: "directory entries exceed max_dir_entries_per_poll".to_string(),
+                });
+            }
+            let Some(name_text) = name.to_str().ok() else {
+                counters.skipped_non_utf8_name += 1;
+                continue;
+            };
+            let rel_path = if prefix.is_empty() {
+                name_text.to_string()
+            } else {
+                format!("{prefix}/{name_text}")
+            };
+            let stat = match rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(error) if expected_errno(error) => {
+                    counters.skipped_special += 1;
                     continue;
                 }
-                entries_seen += 1;
-                if entries_seen > self.inner.limits.max_dir_entries_per_poll {
-                    return Err(SignalSourceError::TooLarge {
-                        reason: "directory entries exceed max_dir_entries_per_poll".to_string(),
+                Err(_) => {
+                    return Err(SignalSourceError::Transport {
+                        reason: "directory entry metadata cannot be read".to_string(),
                     });
                 }
-                let Some(name_text) = name.to_str().ok() else {
-                    counters.skipped_non_utf8_name += 1;
-                    continue;
-                };
-                let rel_path = if prefix.is_empty() {
-                    name_text.to_string()
-                } else {
-                    format!("{prefix}/{name_text}")
-                };
-                let stat = match rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => stat,
-                    Err(error) if expected_errno(error) => {
-                        counters.skipped_special += 1;
-                        continue;
-                    }
-                    Err(_) => {
-                        return Err(SignalSourceError::Transport {
-                            reason: "directory entry metadata cannot be read".to_string(),
+            };
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => candidates.push(Candidate {
+                    rel_path,
+                    parent: prefix.clone(),
+                    name: name.to_owned(),
+                    dev: stat.st_dev,
+                    ino: stat.st_ino,
+                    len: stat.st_size.max(0) as u64,
+                }),
+                FileType::Directory => {
+                    if depth + 1 > self.inner.limits.max_depth {
+                        return Err(SignalSourceError::TooLarge {
+                            reason: "directory depth exceeds max_depth".to_string(),
                         });
                     }
-                };
-                match FileType::from_raw_mode(stat.st_mode) {
-                    FileType::RegularFile => candidates.push(Candidate {
-                        rel_path,
-                        parent: prefix.clone(),
-                        name: name.to_owned(),
-                        dev: stat.st_dev,
-                        ino: stat.st_ino,
-                        len: stat.st_size.max(0) as u64,
-                    }),
-                    FileType::Directory => {
-                        if depth + 1 > self.inner.limits.max_depth {
-                            return Err(SignalSourceError::TooLarge {
-                                reason: "directory depth exceeds max_depth".to_string(),
+                    match open_child(&directory, name, OFlags::DIRECTORY).and_then(|child| {
+                        verify_identity(&child, stat.st_dev, stat.st_ino)?;
+                        Ok(child)
+                    }) {
+                        Ok(child) => {
+                            directories.insert(
+                                rel_path.clone(),
+                                DirectoryIdentity {
+                                    dev: stat.st_dev,
+                                    ino: stat.st_ino,
+                                },
+                            );
+                            self.enumerate_directory(
+                                rel_path,
+                                child,
+                                depth + 1,
+                                entries_seen,
+                                candidates,
+                                directories,
+                                counters,
+                                is_cancelled,
+                            )?;
+                        }
+                        Err(error) if expected_entry_race(&error) => {
+                            counters.skipped_special += 1;
+                        }
+                        Err(_) => {
+                            return Err(SignalSourceError::Transport {
+                                reason: "subdirectory cannot be opened reliably".to_string(),
                             });
                         }
-                        match open_child(&directory, name, OFlags::DIRECTORY).and_then(|child| {
-                            verify_identity(&child, stat.st_dev, stat.st_ino)?;
-                            Ok(child)
-                        }) {
-                            Ok(child) => {
-                                directories.insert(
-                                    rel_path.clone(),
-                                    DirectoryIdentity {
-                                        dev: stat.st_dev,
-                                        ino: stat.st_ino,
-                                    },
-                                );
-                                pending.push_back((rel_path, child, depth + 1));
-                            }
-                            Err(error) if expected_entry_race(&error) => {
-                                counters.skipped_special += 1;
-                            }
-                            Err(_) => {
-                                return Err(SignalSourceError::Transport {
-                                    reason: "subdirectory cannot be opened reliably".to_string(),
-                                });
-                            }
-                        }
                     }
-                    // Symlinks, sockets, FIFOs and devices are never opened.
-                    _ => counters.skipped_special += 1,
                 }
+                // Symlinks, sockets, FIFOs and devices are never opened.
+                _ => counters.skipped_special += 1,
             }
         }
         Ok(())
