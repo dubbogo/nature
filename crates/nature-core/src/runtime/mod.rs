@@ -8,6 +8,7 @@ pub mod chat_lane;
 pub mod chat_pool;
 pub mod context_manager;
 pub mod memory_manager;
+pub mod notice_dispatcher;
 
 pub mod observability;
 pub mod operation_retention_host;

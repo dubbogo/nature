@@ -29,16 +29,19 @@ use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransp
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
+use crate::adapters::storage::sqlite::notices::SqliteNoticeRepository;
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
 use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
+use crate::contracts::notices::NoticeRepository;
 use crate::contracts::ports::StartupReconciliation;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::runtime::notice_dispatcher::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
@@ -76,6 +79,8 @@ pub struct Composition {
     service: Option<ServiceLifecycle>,
     operation_review_host: Option<Arc<OperationReviewHostService>>,
     signal_watcher: Option<Arc<SignalWatcher>>,
+    notice_repository: Option<Arc<SqliteNoticeRepository>>,
+    notice_metrics: Option<Arc<NoticeMetrics>>,
 }
 
 impl Composition {
@@ -168,6 +173,16 @@ impl Composition {
     pub fn signal_watcher(&self) -> Option<&Arc<SignalWatcher>> {
         self.signal_watcher.as_ref()
     }
+
+    /// Phase 20 notice ledger, present when persistence is wired.
+    pub fn notice_repository(&self) -> Option<&Arc<SqliteNoticeRepository>> {
+        self.notice_repository.as_ref()
+    }
+
+    /// Phase 20 sanitized notice metrics, present when persistence is wired.
+    pub fn notice_metrics(&self) -> Option<&Arc<NoticeMetrics>> {
+        self.notice_metrics.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -200,6 +215,8 @@ fn build_with_registry(config: &Config, registry: EngineRegistry) -> Composition
         service: None,
         operation_review_host: None,
         signal_watcher: None,
+        notice_repository: None,
+        notice_metrics: None,
     }
 }
 
@@ -254,6 +271,12 @@ async fn build_persistent_with_registry(
     migration_delta_after_second_run(&pool).await?;
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     reconciliation.reconcile_on_startup().await?;
+    let notice_repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let recovered_notices = notice_repository
+        .reconcile_executing(system_epoch_millis() as i64)
+        .await?;
+    let notice_metrics = Arc::new(NoticeMetrics::default());
+    notice_metrics.record_unknown(recovered_notices);
     let task_ledger = SqliteTaskLedger::new(pool.clone());
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let watchdog_feed = TaskWatchdogFeed::new(64);
@@ -287,11 +310,24 @@ async fn build_persistent_with_registry(
                 signal_timing,
                 Arc::new(|| system_epoch_millis() as i64),
             )
-            .map_err(|error| {
-                crate::contracts::errors::StorageError::PreconditionFailed {
+            .map_err(
+                |error| crate::contracts::errors::StorageError::PreconditionFailed {
                     reason: error.to_string(),
-                }
-            })?,
+                },
+            )?
+            .with_notice_gate(Arc::new(
+                NoticeGate::new(
+                    notice_repository.clone(),
+                    *config.quiet_gate(),
+                    false,
+                    notice_metrics.clone(),
+                )
+                .map_err(|error| {
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: error.to_string(),
+                    }
+                })?,
+            )),
         ))
     };
     let monitor = RuntimeStatusMonitor::new(
@@ -345,6 +381,8 @@ async fn build_persistent_with_registry(
             .with_task(move |background| Box::pin(async move { watcher.run(background).await }));
     }
     composition.signal_watcher = signal_watcher;
+    composition.notice_repository = Some(notice_repository);
+    composition.notice_metrics = Some(notice_metrics);
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
@@ -382,6 +420,7 @@ fn build_signal_sources(
                         source.root().to_string(),
                         Arc::new(source),
                     )
+                    .with_urgency(settings.urgency())
                 })
                 .map_err(|error| signal_source_config_error(settings, error))
             }
@@ -401,11 +440,12 @@ fn build_signal_sources(
                     Some(feed.feed_url().to_string()),
                     Arc::new(FeedSource::new(feed, Arc::new(transport))),
                 )
-                .map_err(|error| {
-                    crate::contracts::errors::StorageError::PreconditionFailed {
+                .map_err(
+                    |error| crate::contracts::errors::StorageError::PreconditionFailed {
                         reason: error.to_string(),
-                    }
-                })
+                    },
+                )
+                .map(|watcher| watcher.with_urgency(settings.urgency()))
             }
         })
         .collect()
