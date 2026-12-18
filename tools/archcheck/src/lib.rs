@@ -2474,10 +2474,8 @@ fn check_phase_dependencies(
         };
         if target_scope
             .is_some_and(|scope| scope.windows_only_deps.iter().any(|name| *name == dep.name))
+            && (dep.kind != DepKind::Normal || dep.target.as_deref() != Some("cfg(windows)"))
         {
-            if dep.kind == DepKind::Normal && dep.target.as_deref() == Some("cfg(windows)") {
-                continue;
-            }
             report.fail(format!(
                 "{rel_path}: {label} `{name}`{target} must be declared only in \
                  [target.'cfg(windows)'.dependencies] for Phase {phase} (§16)",

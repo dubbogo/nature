@@ -8,13 +8,12 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0～18 已完成，Phase 19 已实施，完整验收待完成**。仓库已有核心契约、双引擎、MCP、
+**Phase 0～18 已完成，Phase 19 已实施**。仓库已有核心契约、双引擎、MCP、
 双 Lane、SQLite 安全恢复、Memory / Worktree、Task HTTP API、Operation Review 与可信宿主保留边界；
 Phase 18 已把 Outbox、审批恢复、票据绑定、SSE/监控和 trusted-host Router 接入主服务。
 Phase 0～17 的 contract/library 交付与验证边界记录在对应 Issue 的关闭评论中，仓库不再保留
 阶段报告文件。Phase 19 已交付 SignalWatcher、SQLite cursor、Feed Adapter、Unix/Windows 目录
-Adapter 与服务装配；Windows 目录源由 #239 收口，真实 macOS 运行证据仍为 `NOT_RUN`，因此
-当前不是 Phase 19 完整验收。Phase 20～22 仍按顺序等待后续阶段。
+Adapter 与服务装配。Linux、Windows 与 macOS 的验收范围和结果以 [#239](https://github.com/dubbogo/nature/issues/239) 关闭评论为准。Phase 20～22 尚未启动。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -35,7 +34,7 @@ Adapter 与服务装配；Windows 目录源由 #239 收口，真实 macOS 运行
 | 服务生命周期与发布准备 | `docs/DEPLOYMENT.md` | Phase 7 已交付 |
 | Operation Review 与可信宿主保留边界 | `crates/nature-core/src/runtime/`、`crates/nature-core/src/adapters/storage/` | Phase 8～17 已交付 contract/library 范围 |
 | 生产装配收口 | `bootstrap/composition_root.rs`、服务生命周期与端到端测试 | Phase 18 已交付 |
-| 0-Token 外部信号感知 | `crates/nature-core/src/runtime/signal_watcher.rs`、`crates/nature-core/src/adapters/signals/` | Phase 19 Unix/Windows 范围已交付；完整验收待 macOS 证据 |
+| 0-Token 外部信号感知 | `crates/nature-core/src/runtime/signal_watcher.rs`、`crates/nature-core/src/adapters/signals/` | Phase 19 Unix/Windows 范围已交付；跨平台验收见 #239 |
 
 ## 设计要点
 

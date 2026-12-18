@@ -434,13 +434,32 @@ fn change_before_the_continuation_point_is_detected_on_next_full_pass() {
 }
 
 #[test]
+fn invalid_entry_bytes_are_counted_without_affecting_valid_names() {
+    let mut counters = ScanCounters::default();
+    assert_eq!(entry_name(c"fo\x80", &mut counters), None);
+    assert_eq!(entry_name(c"a.txt", &mut counters), Some("a.txt"));
+    assert_eq!(counters.skipped_non_utf8_name, 1);
+}
+
+#[test]
 fn non_utf8_name_is_skipped_and_counted() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     write(&root, "a.txt", b"a");
     use std::os::unix::ffi::OsStringExt;
     let bad = std::ffi::OsString::from_vec(vec![0x66, 0x6F, 0x80]);
-    fs::write(root.join(bad), b"x").unwrap();
+    let created = fs::write(root.join(bad), b"x");
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &created
+        && error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error())
+    {
+        let source = source(&root);
+        let (signals, _, _, _) = changed(source.scan(None).unwrap());
+        assert_eq!(signals.len(), 1);
+        assert_eq!(source.counters().skipped_non_utf8_name, 0);
+        return;
+    }
+    created.unwrap();
     let source = source(&root);
     let (signals, _, _, _) = changed(source.scan(None).unwrap());
     assert_eq!(signals.len(), 1);

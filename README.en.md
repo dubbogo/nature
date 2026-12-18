@@ -8,7 +8,7 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–18 are delivered; Phase 19 is implemented and awaits complete acceptance.** The repository
+**Phases 0–18 are delivered; Phase 19 is implemented.** The repository
 contains the core contracts, dual engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the
 Task HTTP API, Operation Review, and trusted-host retention boundaries; Phase 18 wires the Outbox
 publisher, approval resume, ticket binding, SSE/monitoring, and the trusted-host router into the main
@@ -16,8 +16,7 @@ service. The contract/library scope and validation boundary of Phases 0–17 are
 comments of the
 corresponding issues; the repository no longer keeps phase report files. Phase 19 delivers the
 SignalWatcher, SQLite cursor, Feed Adapter, Unix/Windows directory Adapters, and service wiring.
-The Windows directory source is closed by #239 and real macOS runtime evidence remains `NOT_RUN`,
-so Phase 19 is not completely accepted. Phases 20–22 still wait in sequence.
+See the closing comment on [#239](https://github.com/dubbogo/nature/issues/239) for Linux, Windows and macOS acceptance scope and results. Phases 20–22 have not started.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -38,7 +37,7 @@ so Phase 19 is not completely accepted. Phases 20–22 still wait in sequence.
 | Service lifecycle and release readiness | `docs/DEPLOYMENT.md` | Phase 7 delivered |
 | Operation review and trusted-host retention boundaries | `crates/nature-core/src/runtime/`, `crates/nature-core/src/adapters/storage/` | Phases 8–17 delivered at contract/library scope |
 | Production wiring closure | `bootstrap/composition_root.rs`, service lifecycle and end-to-end tests | Phase 18 delivered |
-| Zero-token external signal ingestion | `crates/nature-core/src/runtime/signal_watcher.rs`, `crates/nature-core/src/adapters/signals/` | Phase 19 Unix/Windows scope delivered; complete acceptance awaits macOS evidence |
+| Zero-token external signal ingestion | `crates/nature-core/src/runtime/signal_watcher.rs`, `crates/nature-core/src/adapters/signals/` | Phase 19 Unix/Windows scope delivered; see #239 for platform evidence |
 
 ## Design highlights
 
