@@ -27,7 +27,9 @@ thiserror.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
 rmcp.workspace = true
-tokio.workspace = true
+# `net` (RFC 0229 §6): the feed signal source resolves host names through
+# `tokio::net::lookup_host`; the feature was already active transitively.
+tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 tracing.workspace = true
 agent-client-protocol.workspace = true
