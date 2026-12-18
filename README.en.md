@@ -8,13 +8,14 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–17 are historical deliveries; Phase 18 is next.** The repository contains the core
-contracts, dual engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the Task HTTP API,
-Operation Review, and trusted-host retention boundaries. Phase reports record the contract/library
-scope and validation boundary at each close-out; a module or focused test does not by itself prove
-that the main service wires the capability. Phase 18 closes Outbox, approval resume, ticket binding,
-SSE/monitoring, and trusted-host router wiring before Phases 19–22 add deterministic signal
-ingestion, quiet proactivity, controlled evolution, and an independent process supervisor.
+**Phases 0–18 are delivered; Phase 19 is next.** The repository contains the core contracts, dual
+engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the Task HTTP API, Operation Review,
+and trusted-host retention boundaries; Phase 18 wires the Outbox publisher, approval resume, ticket
+binding, SSE/monitoring, and the trusted-host router into the main service. The Phase 0–17 reports
+record the contract/library scope and validation boundary at each close-out; from Phase 18 on,
+acceptance evidence is recorded in the closing comments of the corresponding issue. Phases 19–22
+then add deterministic signal ingestion, quiet proactivity, controlled evolution, and an independent
+process supervisor.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -34,7 +35,7 @@ ingestion, quiet proactivity, controlled evolution, and an independent process s
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Delivered in Phase 6 |
 | Service lifecycle and release readiness | `docs/DEPLOYMENT.md`, `docs/PHASE7_REPORT.md` | Phase 7 delivered |
 | Operation review and trusted-host retention boundaries | `crates/nature-core/src/runtime/`, `crates/nature-core/src/adapters/storage/` | Phases 8–17 delivered at contract/library scope |
-| Production wiring closure | `bootstrap/composition_root.rs`, service lifecycle and end-to-end tests | Phase 18 planned |
+| Production wiring closure | `bootstrap/composition_root.rs`, service lifecycle and end-to-end tests | Phase 18 delivered |
 
 ## Design highlights
 

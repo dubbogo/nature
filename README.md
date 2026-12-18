@@ -8,12 +8,12 @@ nature 不是模型 SDK，也不是某个 Coding Agent 的包装器。它把「A
 
 ## 当前状态
 
-**Phase 0～17 已完成历史交付，Phase 18 待实施**。仓库已有核心契约、双引擎、MCP、双 Lane、
-SQLite 安全恢复、Memory / Worktree、Task HTTP API、Operation Review 与可信宿主保留边界。
-阶段报告记录的是各阶段当时的 contract/library 交付与验证边界；模块存在或专项测试通过不代表
-已经接入主服务。Phase 18 将优先补齐 Outbox、审批恢复、票据绑定、SSE/监控和 trusted-host
-Router 的生产装配，Phase 19～22 再按顺序实现确定性信号感知、安静主动性、受控能力进化与独立
-进程监督。
+**Phase 0～18 已完成，Phase 19 待实施**。仓库已有核心契约、双引擎、MCP、双 Lane、
+SQLite 安全恢复、Memory / Worktree、Task HTTP API、Operation Review 与可信宿主保留边界；
+Phase 18 已把 Outbox、审批恢复、票据绑定、SSE/监控和 trusted-host Router 接入主服务。
+Phase 0～17 的阶段报告记录的是各阶段当时的 contract/library 交付与验证边界；自 Phase 18 起，
+验收证据记录在对应 Issue 的关闭评论。Phase 19～22 再按顺序实现确定性信号感知、安静主动性、
+受控能力进化与独立进程监督。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Router 的生产装配，Phase 19～22 再按顺序实现确定性信号感知�
 | HTTP / SSE / Watchdog / Sandbox | `crates/nature-core/src/` | Phase 6 已交付 |
 | 服务生命周期与发布准备 | `docs/DEPLOYMENT.md`、`docs/PHASE7_REPORT.md` | Phase 7 已交付 |
 | Operation Review 与可信宿主保留边界 | `crates/nature-core/src/runtime/`、`crates/nature-core/src/adapters/storage/` | Phase 8～17 已交付 contract/library 范围 |
-| 生产装配收口 | `bootstrap/composition_root.rs`、服务生命周期与端到端测试 | Phase 18 计划 |
+| 生产装配收口 | `bootstrap/composition_root.rs`、服务生命周期与端到端测试 | Phase 18 已交付 |
 
 ## 设计要点
 
