@@ -24,6 +24,9 @@ use crate::runtime::quiet_gate::{
 
 /// Upper bound for re-evaluating a signal whose topic snapshot lost a concurrent write race.
 const MAX_GATE_ATTEMPTS: usize = 8;
+/// Ledger-only retries after the delivery port already returned.
+const FINALIZATION_ATTEMPTS: usize = 5;
+const FINALIZATION_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Sanitized counters for quiet-gate decisions and uncertain delivery operations.
 #[derive(Debug, Default)]
@@ -204,6 +207,20 @@ impl NoticeGate {
                         });
                     }
                 };
+                // RFC 0246 section 2 step 4: without any channel nothing is deferred or queued;
+                // every accepted signal stays as a user-visible `Inbox{NoChannel}` fact.
+                let decision = if self.channel_configured {
+                    decision
+                } else {
+                    match decision {
+                        GateDecision::Deferred { .. } | GateDecision::Notice => {
+                            GateDecision::Inbox {
+                                reason: InboxReason::NoChannel,
+                            }
+                        }
+                        other => other,
+                    }
+                };
                 let consumes_salience = matches!(
                     decision,
                     GateDecision::Deferred { .. }
@@ -341,22 +358,40 @@ impl NoticeDispatcher {
             _ = shutdown.cancelled() => None,
             outcome = &mut delivery => Some(outcome),
         };
-        match outcome {
-            Some(Ok(succeeded)) => {
-                self.repository
-                    .complete_notice(&operation.operation_id, succeeded, now_millis)
-                    .await?;
+        // Enforcement point: the port is called exactly once per claim. Only the ledger write is
+        // retried; a finalization that still fails leaves the operation `Executing`, which the
+        // next startup reconciliation turns into `Unknown` without replaying the side effect.
+        let uncertain = !matches!(outcome, Some(Ok(_)));
+        for attempt in 0..FINALIZATION_ATTEMPTS {
+            let write = match outcome {
+                Some(Ok(succeeded)) => {
+                    self.repository
+                        .complete_notice(&operation.operation_id, succeeded, now_millis)
+                        .await
+                }
+                Some(Err(_)) | None => {
+                    self.repository
+                        .mark_unknown(
+                            &operation.operation_id,
+                            now_millis,
+                            "delivery outcome uncertain",
+                        )
+                        .await
+                }
+            };
+            match write {
+                Ok(()) => break,
+                Err(error @ StorageError::Conflict { .. })
+                    if attempt + 1 < FINALIZATION_ATTEMPTS =>
+                {
+                    Self::log_storage_error("notice finalization conflicted", &error);
+                    tokio::time::sleep(FINALIZATION_BACKOFF).await;
+                }
+                Err(error) => return Err(error),
             }
-            Some(Err(_)) | None => {
-                self.repository
-                    .mark_unknown(
-                        &operation.operation_id,
-                        now_millis,
-                        "delivery outcome uncertain",
-                    )
-                    .await?;
-                self.metrics.record_unknown(1);
-            }
+        }
+        if uncertain {
+            self.metrics.record_unknown(1);
         }
         Ok(true)
     }

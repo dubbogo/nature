@@ -324,7 +324,7 @@ pub struct NoticeReview {
     pub reviewer: String,
     /// Epoch milliseconds supplied by an injected clock.
     pub reviewed_at_millis: i64,
-    /// Human conclusion; only failure/closed resolutions permit a later attempt.
+    /// Human conclusion; only a confirmed failure permits a later attempt.
     pub outcome: NoticeReviewOutcome,
     /// Evidence classification.
     pub evidence_type: NoticeEvidenceType,
@@ -339,7 +339,7 @@ pub enum NoticeReviewOutcome {
     ConfirmedSuccess,
     /// Evidence proves the uncertain side effect failed.
     ConfirmedFailure,
-    /// A human decided not to continue this notice.
+    /// A human decided not to continue this notice; the Intent is closed and never claimed again.
     ManuallyClosed,
 }
 

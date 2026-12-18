@@ -577,6 +577,214 @@ async fn dispatcher_never_exceeds_the_last_daily_quota_slot() {
     assert!(deferred[0].2 > 12 * HOUR);
 }
 
+#[tokio::test]
+async fn quota_blocked_normal_intent_does_not_delay_an_urgent_one() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let probe = Arc::new(Probe::default());
+    let dispatcher = Arc::new(
+        NoticeDispatcher::new(
+            repository.clone(),
+            probe.clone(),
+            Arc::new(NoticeMetrics::default()),
+            Duration::from_millis(10),
+        )
+        .with_daily_quota(0, config().quiet_hours),
+    );
+    // The urgent signal is queued directly; the normal one is deferred by the gate's quota
+    // fallback and then made due.
+    let urgent = GateInput {
+        source_id: "docs".to_string(),
+        signal_key: "urgent/file".to_string(),
+        content_digest: [3; 32],
+        headline: "headline".to_string(),
+        topic_id: "docs/urgent".to_string(),
+        urgency: Urgency::Urgent,
+        observed_at_millis: 12 * HOUR,
+    };
+    repository
+        .apply_gate_decision(GateWrite {
+            input: &urgent,
+            decision: &GateDecision::Notice,
+            dedupe_key: "urgent",
+            now_millis: 12 * HOUR,
+            topic_before: fresh_topic(),
+            topic_after: TopicState {
+                salience: 0,
+                ignore_count: 0,
+                last_notice_at_millis: Some(12 * HOUR),
+            },
+            quota: None,
+        })
+        .await
+        .expect("queue urgent");
+    let normal = GateInput {
+        source_id: "docs".to_string(),
+        signal_key: "normal/file".to_string(),
+        content_digest: [4; 32],
+        headline: "headline".to_string(),
+        topic_id: "docs/normal".to_string(),
+        urgency: Urgency::Normal,
+        observed_at_millis: 12 * HOUR,
+    };
+    let deferred = GateDecision::Deferred {
+        reason: nature_core::contracts::notices::DeferReason::DailyQuota,
+        deliver_after_millis: 12 * HOUR,
+    };
+    repository
+        .apply_gate_decision(GateWrite {
+            input: &normal,
+            decision: &deferred,
+            dedupe_key: "normal",
+            now_millis: 12 * HOUR,
+            topic_before: fresh_topic(),
+            topic_after: fresh_topic(),
+            quota: None,
+        })
+        .await
+        .expect("defer normal");
+    let normal_decision = sqlx::query_scalar::<_, String>(
+        "SELECT decision || ':' || reason FROM notice_decisions WHERE signal_key = 'normal/file'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("normal decision");
+    assert_eq!(normal_decision, "deferred:daily_quota");
+    let shutdown = CancellationToken::new();
+    // Both intents are due; the urgent one is claimed although the normal one is quota-blocked.
+    assert!(
+        dispatcher
+            .dispatch_once(12 * HOUR, &shutdown)
+            .await
+            .expect("first claim")
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    let delivered = sqlx::query_scalar::<_, String>(
+        "SELECT i.urgency FROM notice_operations o \
+         JOIN notice_intents i ON i.intent_id = o.intent_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("delivered urgency");
+    assert_eq!(delivered, "urgent");
+    // With no urgent intent left, the blocked normal one is deferred to the next local day.
+    assert!(
+        !dispatcher
+            .dispatch_once(12 * HOUR, &shutdown)
+            .await
+            .expect("second claim")
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    let deliver_after = sqlx::query_scalar::<_, i64>(
+        "SELECT i.deliver_after_millis FROM notice_intents i \
+         JOIN notice_decisions d ON d.intent_id = i.intent_id \
+         WHERE d.signal_key = 'normal/file'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("deferred until");
+    assert!(deliver_after > 12 * HOUR);
+}
+
+#[tokio::test]
+async fn manually_closed_notice_is_never_claimed_again() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let input = GateInput {
+        source_id: "docs".to_string(),
+        signal_key: "topic/file".to_string(),
+        content_digest: [6; 32],
+        headline: "headline".to_string(),
+        topic_id: "docs/topic".to_string(),
+        urgency: Urgency::Normal,
+        observed_at_millis: 12 * HOUR,
+    };
+    repository
+        .apply_gate_decision(GateWrite {
+            input: &input,
+            decision: &GateDecision::Notice,
+            dedupe_key: "closed",
+            now_millis: 12 * HOUR,
+            topic_before: fresh_topic(),
+            topic_after: TopicState {
+                salience: 0,
+                ignore_count: 0,
+                last_notice_at_millis: Some(12 * HOUR),
+            },
+            quota: None,
+        })
+        .await
+        .expect("queue");
+    let operation = repository
+        .claim_due_notice(12 * HOUR, None)
+        .await
+        .expect("claim")
+        .expect("operation");
+    repository
+        .mark_unknown(&operation.operation_id, 13 * HOUR, "startup reconciliation")
+        .await
+        .expect("unknown");
+    repository
+        .submit_review(NoticeReview {
+            review_id: "closed".to_string(),
+            operation_id: operation.operation_id,
+            reviewer: "operator".to_string(),
+            reviewed_at_millis: 14 * HOUR,
+            outcome: NoticeReviewOutcome::ManuallyClosed,
+            evidence_type: NoticeEvidenceType::HumanVoucher,
+            evidence_ref: "voucher".to_string(),
+        })
+        .await
+        .expect("review");
+    let state =
+        sqlx::query_scalar::<_, String>("SELECT state FROM notice_intents WHERE intent_id = ?")
+            .bind(&operation.intent_id)
+            .fetch_one(&pool)
+            .await
+            .expect("intent state");
+    assert_eq!(state, "closed");
+    assert!(
+        repository
+            .claim_due_notice(15 * HOUR, None)
+            .await
+            .expect("claim after closure")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn no_channel_records_inbox_instead_of_deferred_delivery_work() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let mut quiet = config();
+    quiet.quiet_hours = QuietHours {
+        start_minute: 23 * 60,
+        end_minute: 8 * 60,
+        utc_offset_minutes: 0,
+    };
+    let gate = NoticeGate::new(repository, quiet, false, Arc::new(NoticeMetrics::default()))
+        .expect("gate");
+    // 00:00 is inside quiet hours, but without a channel the fact is still Inbox{NoChannel}.
+    process(&gate, "docs", &[signal("docs", "topic/file", 8)], 0).await;
+    let intent = sqlx::query_as::<_, (String, String, Option<i64>)>(
+        "SELECT state, reason, deliver_after_millis FROM notice_intents",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("intents");
+    assert_eq!(
+        intent,
+        vec![("inbox".to_string(), "no_channel".to_string(), None)]
+    );
+    let decisions = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM notice_decisions WHERE decision = 'deferred'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("deferred count");
+    assert_eq!(decisions, 0);
+}
+
 struct RepeatedSource {
     signal: ExternalSignal,
 }

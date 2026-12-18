@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use crate::contracts::errors::StorageError;
 use crate::contracts::notices::{
     GateApplyOutcome, GateDecision, GateInput, GateWrite, NoticeOperation, NoticeRepository,
-    NoticeReview, QuotaGuard, TopicState, Urgency,
+    NoticeReview, NoticeReviewOutcome, QuotaGuard, TopicState, Urgency,
 };
 use crate::contracts::signals::{ExternalSignal, SignalSourceId};
 use crate::kernel::json_digest::canonical_sha256;
@@ -224,12 +224,9 @@ impl NoticeRepository for SqliteNoticeRepository {
         }
         let mut tx = begin_immediate(&self.pool).await?;
         let existing = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM notice_decisions \
-             WHERE source_id = ? AND signal_key = ? AND content_digest = ?",
+            "SELECT COUNT(*) FROM notice_decisions WHERE decision_id = ?",
         )
-        .bind(&input.source_id)
-        .bind(&input.signal_key)
-        .bind(&input.content_digest[..])
+        .bind(format!("notice-decision-{dedupe_key}"))
         .fetch_one(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;
@@ -390,66 +387,81 @@ impl NoticeRepository for SqliteNoticeRepository {
                  SELECT 1 FROM notice_operations last \
                  WHERE last.intent_id = i.intent_id AND last.review_status IN \
                      ('Unreviewed', 'ConfirmedSuccess')) \
-             GROUP BY i.intent_id LIMIT 1",
+             GROUP BY i.intent_id \
+             ORDER BY CASE i.urgency WHEN 'urgent' THEN 0 ELSE 1 END, \
+                      COALESCE(i.deliver_after_millis, 0), i.intent_id \
+             LIMIT 64",
         )
         .bind(now_millis)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;
-        let Some((intent_id, attempt, intent_urgency)) = eligible else {
+        // Urgent intents sort first, and a quota-blocked normal intent is deferred without
+        // ending the scan, so it can never delay an eligible urgent delivery by a poll interval.
+        let mut selected = None;
+        for (intent_id, attempt, intent_urgency) in eligible {
+            if let Some(guard) = quota.filter(|_| intent_urgency == "normal") {
+                let dispatched =
+                    count_local_dispatched_in(&mut *tx, now_millis, guard.utc_offset_minutes)
+                        .await?;
+                if dispatched >= guard.limit {
+                    let GateDecision::Deferred {
+                        deliver_after_millis,
+                        ..
+                    } = guard.quota_fallback
+                    else {
+                        return Err(precondition(
+                            "notice quota fallback must be a deferred decision".to_string(),
+                        ));
+                    };
+                    let deferred = sqlx::query(
+                        "UPDATE notice_intents SET state = 'deferred', reason = 'daily_quota', \
+                         deliver_after_millis = ?, updated_at_millis = ? \
+                         WHERE intent_id = ? AND state IN ('queued', 'deferred')",
+                    )
+                    .bind(*deliver_after_millis)
+                    .bind(now_millis)
+                    .bind(&intent_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(busy_as_conflict)?
+                    .rows_affected();
+                    if deferred != 1 {
+                        return Err(precondition(format!(
+                            "notice intent {intent_id} changed during quota deferral"
+                        )));
+                    }
+                    let event_id = Self::event_id(
+                        "notice-quota",
+                        &format!("{intent_id}-{deliver_after_millis}"),
+                    );
+                    let payload = serde_json::json!({
+                        "intent_id": intent_id,
+                        "reason": "daily_quota",
+                    })
+                    .to_string();
+                    sqlx::query(
+                        "INSERT INTO notice_events \
+                         (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+                         VALUES (?, ?, NULL, 'delivery_deferred_by_quota', ?, ?)",
+                    )
+                    .bind(&event_id)
+                    .bind(&intent_id)
+                    .bind(&payload)
+                    .bind(now_millis)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(busy_as_conflict)?;
+                    continue;
+                }
+            }
+            selected = Some((intent_id, attempt));
+            break;
+        }
+        let Some((intent_id, attempt)) = selected else {
             tx.commit().await.map_err(busy_as_conflict)?;
             return Ok(None);
         };
-        if let Some(guard) = quota.filter(|_| intent_urgency == "normal") {
-            let dispatched =
-                count_local_dispatched_in(&mut *tx, now_millis, guard.utc_offset_minutes).await?;
-            if dispatched >= guard.limit {
-                let GateDecision::Deferred {
-                    deliver_after_millis,
-                    ..
-                } = guard.quota_fallback
-                else {
-                    return Err(precondition(
-                        "notice quota fallback must be a deferred decision".to_string(),
-                    ));
-                };
-                let deferred = sqlx::query(
-                    "UPDATE notice_intents SET state = 'deferred', reason = 'daily_quota', \
-                     deliver_after_millis = ?, updated_at_millis = ? \
-                     WHERE intent_id = ? AND state IN ('queued', 'deferred')",
-                )
-                .bind(*deliver_after_millis)
-                .bind(now_millis)
-                .bind(&intent_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(busy_as_conflict)?
-                .rows_affected();
-                if deferred != 1 {
-                    return Err(precondition(format!(
-                        "notice intent {intent_id} changed during quota deferral"
-                    )));
-                }
-                let event_id = Self::event_id("notice-quota", &intent_id);
-                let payload =
-                    serde_json::json!({ "intent_id": intent_id, "reason": "daily_quota" })
-                        .to_string();
-                sqlx::query(
-                    "INSERT INTO notice_events \
-                     (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
-                     VALUES (?, ?, NULL, 'delivery_deferred_by_quota', ?, ?)",
-                )
-                .bind(&event_id)
-                .bind(&intent_id)
-                .bind(&payload)
-                .bind(now_millis)
-                .execute(&mut *tx)
-                .await
-                .map_err(busy_as_conflict)?;
-                tx.commit().await.map_err(busy_as_conflict)?;
-                return Ok(None);
-            }
-        }
         let operation_id = Self::operation_id("notice-op", &intent_id, attempt);
         let idempotency_key = canonical_sha256(&serde_json::json!({
             "attempt": attempt,
@@ -652,6 +664,28 @@ impl NoticeRepository for SqliteNoticeRepository {
                 review.operation_id
             )));
         }
+        // `ManuallyClosed` is the human decision to abandon this notice: the intent is closed so
+        // no later claim can replay it. Only `ConfirmedFailure` leaves the intent eligible for a
+        // new attempt.
+        if review.outcome == NoticeReviewOutcome::ManuallyClosed {
+            let closed = sqlx::query(
+                "UPDATE notice_intents SET state = 'closed', updated_at_millis = ? \
+                 WHERE intent_id = (SELECT intent_id FROM notice_operations WHERE operation_id = ?) \
+                 AND state IN ('queued', 'deferred')",
+            )
+            .bind(review.reviewed_at_millis)
+            .bind(&review.operation_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?
+            .rows_affected();
+            if closed != 1 {
+                return Err(precondition(format!(
+                    "notice intent of operation {} cannot be closed",
+                    review.operation_id
+                )));
+            }
+        }
         sqlx::query(
             "INSERT INTO notice_operation_reviews \
              (review_id, operation_id, reviewer, reviewed_at, review_outcome, evidence_type, \
@@ -757,7 +791,7 @@ async fn count_local_dispatched_in(
 mod tests {
     use super::super::{migration_delta_after_second_run, open};
     use super::*;
-    use crate::contracts::notices::{NoticeEvidenceType, NoticeReviewOutcome};
+    use crate::contracts::notices::NoticeEvidenceType;
     use tempfile::TempDir;
 
     fn fresh_topic() -> TopicState {
@@ -766,6 +800,84 @@ mod tests {
             ignore_count: 0,
             last_notice_at_millis: None,
         }
+    }
+
+    #[tokio::test]
+    async fn notice_ledger_schema_is_created_and_dedupe_is_unique() {
+        let (_temp, pool) = pool().await;
+        sqlx::query(
+            "INSERT INTO notice_topics              (topic_id, source_id, urgency, salience, ignore_count, updated_at_millis)              VALUES ('topic', 'docs', 'normal', 0, 0, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert topic");
+        sqlx::query(
+            "INSERT INTO notice_intents              (intent_id, topic_id, urgency, dedupe_key, headline, state, reason,               created_at_millis, updated_at_millis)              VALUES ('intent', 'topic', 'normal', 'digest', 'headline', 'inbox', 'no_channel', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert intent");
+        let error = sqlx::query(
+            "INSERT INTO notice_intents              (intent_id, topic_id, urgency, dedupe_key, headline, state, reason,               created_at_millis, updated_at_millis)              VALUES ('other', 'topic', 'normal', 'digest', 'headline', 'inbox', 'no_channel', 2, 2)",
+        )
+        .execute(&pool)
+        .await
+        .expect_err("dedupe key must be unique");
+        assert!(matches!(error, sqlx::Error::Database(_)));
+        let audit = sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT COUNT(*) FROM notice_decisions) \
+             + (SELECT COUNT(*) FROM notice_operation_reviews) \
+             + (SELECT COUNT(*) FROM notice_events)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("audit tables exist");
+        assert_eq!(audit, 0);
+    }
+
+    #[tokio::test]
+    async fn only_one_pending_or_executing_operation_is_allowed_per_intent() {
+        let (_temp, pool) = pool().await;
+        sqlx::query(
+            "INSERT INTO notice_topics              (topic_id, source_id, urgency, salience, ignore_count, updated_at_millis)              VALUES ('topic', 'docs', 'normal', 0, 0, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert topic");
+        sqlx::query(
+            "INSERT INTO notice_intents              (intent_id, topic_id, urgency, dedupe_key, headline, state, reason,               created_at_millis, updated_at_millis)              VALUES ('intent', 'topic', 'normal', 'digest', 'headline', 'queued', 'no_channel', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert intent");
+        let insert = "INSERT INTO notice_operations              (operation_id, intent_id, channel, attempt, idempotency_key, status, review_status,               created_at_millis)              VALUES (?, 'intent', '', 1, ?, ?, 'Unreviewed', 1)";
+        sqlx::query(insert)
+            .bind("pending")
+            .bind("idempotent-pending")
+            .bind("Pending")
+            .execute(&pool)
+            .await
+            .expect("insert pending operation");
+        let conflicting = sqlx::query(insert)
+            .bind("executing")
+            .bind("idempotent-executing")
+            .bind("Executing")
+            .execute(&pool)
+            .await
+            .expect_err("partial index must block a second active operation");
+        assert!(matches!(conflicting, sqlx::Error::Database(_)));
+        sqlx::query(insert)
+            .bind("succeeded")
+            .bind("idempotent-succeeded")
+            .bind("Succeeded")
+            .execute(&pool)
+            .await
+            .expect("terminal operations do not conflict");
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM notice_operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 2);
     }
 
     async fn pool() -> (TempDir, SqlitePool) {
