@@ -191,6 +191,11 @@ guarantees that "which content changed" is identified without duplicates.
 
 - Each source persists `ETag` and `Last-Modified`; requests carry `If-None-Match` /
   `If-Modified-Since`, and a `304` is `Unchanged`.
+- Validators are persisted together with the **canonical original URL** they belong to. If the
+  configured URL differs from the persisted one at startup (an operator changed the address but
+  kept the `source_id`), the old validators and body digest are dropped and one unconditional
+  request is sent to the new address; otherwise an ETag from the old upstream would be sent to
+  the new one, which might wrongly answer `304`.
 - On `200` the new validators are saved. A source without validators falls back to comparing the
   response body digest; an unchanged digest is `Unchanged`.
 - Each request (redirect hops and body reading included) has a total timeout of 8 seconds;
@@ -266,6 +271,7 @@ CREATE TABLE signal_source_state (
   etag         TEXT,
   last_modified TEXT,
   resume_after TEXT,
+  feed_url     TEXT,
   body_digest  BLOB,
   last_polled_at_millis INTEGER NOT NULL
 );
@@ -340,6 +346,7 @@ controllable clock, never waiting on production intervals:
 | Delete / recreate | `recreated_same_content_is_deduplicated`; `recreated_new_content_is_new_signal` |
 | Same mtime, different content | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
+| Feed URL change | `changed_feed_url_drops_saved_validators` |
 | ETag update | `changed_etag_yields_entries` |
 | Timeout | `slow_feed_times_out_without_retry` |
 | Oversized response | `oversized_body_is_rejected` (including the streaming case without `Content-Length`) |

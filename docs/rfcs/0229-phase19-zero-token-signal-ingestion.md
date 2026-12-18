@@ -168,6 +168,9 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
 
 - 每个源持久化 `ETag` 与 `Last-Modified`；请求携带 `If-None-Match` / `If-Modified-Since`，
   `304` 即 `Unchanged`。
+- 校验器与其**规范化原始 URL** 一起持久化。启动时配置里的 URL 与持久化的不一致
+  （运维改了地址但沿用同一个 `source_id`），就丢弃旧校验器与响应体摘要，对新地址发
+  一次无条件请求；否则旧上游的 `ETag` 会被发给新上游，新上游可能错误地回 `304`。
 - `200` 时保存新的校验器。没有校验器的源退化为比较响应体摘要，摘要不变即 `Unchanged`。
 - 每次请求（含重定向跳转与读体）总超时 8 秒，`RequestBuilder::timeout` 与连接超时
   同时设为 8 秒；超时是 `Timeout`，不重试，下次轮询再试。
@@ -235,6 +238,7 @@ CREATE TABLE signal_source_state (
   etag         TEXT,
   last_modified TEXT,
   resume_after TEXT,
+  feed_url     TEXT,
   body_digest  BLOB,
   last_polled_at_millis INTEGER NOT NULL
 );
@@ -303,6 +307,7 @@ Phase 4 以来的做法一致。
 | 删除 / 重建 | `recreated_same_content_is_deduplicated`；`recreated_new_content_is_new_signal` |
 | 相同 mtime 不同内容 | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
+| Feed 地址变更 | `changed_feed_url_drops_saved_validators` |
 | ETag 更新 | `changed_etag_yields_entries` |
 | 超时 | `slow_feed_times_out_without_retry` |
 | 响应过大 | `oversized_body_is_rejected`（含无 `Content-Length` 的流式用例） |
