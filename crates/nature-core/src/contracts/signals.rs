@@ -170,7 +170,10 @@ pub struct SignalFileState {
     pub digest: [u8; 32],
 }
 
-/// Everything one poll replaces in `signal_source_state` and `signal_source_files`.
+/// Everything one poll writes to `signal_source_state` and `signal_source_files`.
+///
+/// For a directory source the file table is replaced only when `cursor.resume_after` is `None`
+/// (a completed full scan); a partial scan upserts the files it processed and leaves the rest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalCommit {
     /// Configured source kind; a mismatch with the stored kind resets the source (A6).
@@ -300,8 +303,9 @@ pub trait SignalSourcePort: Send + Sync {
 /// Persists signals and source state atomically (RFC 0229 section 5).
 ///
 /// Enforcement point: `commit_poll` inserts every signal with `ON CONFLICT DO NOTHING`, replaces
-/// the source state row and the complete file table in one `BEGIN IMMEDIATE` transaction and
-/// returns the number of newly inserted signals. A failure anywhere leaves the previous state.
+/// the source state row and rewrites the file table (completely after a full scan, otherwise the
+/// processed files only) in one `BEGIN IMMEDIATE` transaction, and returns the number of newly
+/// inserted signals. A failure anywhere leaves the previous state.
 #[async_trait]
 pub trait SignalRepository: Send + Sync {
     /// Loads the committed state of a source, or `None` when it has never committed.

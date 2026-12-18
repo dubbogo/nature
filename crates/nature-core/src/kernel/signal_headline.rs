@@ -98,13 +98,22 @@ fn skip_string(chars: &[char], mut index: usize, bel_terminates: bool) -> usize 
 }
 
 /// Consumes an `ESC Fe` / `ESC nF` sequence: optional intermediates `0x20–0x2F`, then one final
-/// byte `0x30–0x7E`. A byte outside those ranges is not part of the sequence and is left alone.
+/// byte `0x30–0x7E`. C0 controls embedded in the sequence are executed by the terminal and do not
+/// end it, so they are skipped; CAN / SUB abort the sequence; a new `ESC` starts a new one and is
+/// left for the caller.
 fn skip_esc_sequence(chars: &[char], mut index: usize) -> usize {
-    while index < chars.len() && ('\u{20}'..='\u{2f}').contains(&chars[index]) {
+    while let Some(char) = chars.get(index) {
+        if *char == ESC {
+            break;
+        }
         index += 1;
-    }
-    if index < chars.len() && ('\u{30}'..='\u{7e}').contains(&chars[index]) {
-        index += 1;
+        if CANCEL.contains(char) || ('\u{30}'..='\u{7e}').contains(char) {
+            break;
+        }
+        let embedded_control = char.is_control();
+        if !(embedded_control || ('\u{20}'..='\u{2f}').contains(char)) {
+            break;
+        }
     }
     index
 }
@@ -206,6 +215,13 @@ mod tests {
         assert_eq!(sanitise_headline("a\u{1b}[31\u{18}hello"), "ahello");
         assert_eq!(sanitise_headline("a\u{1b}[31\u{1a}hello"), "ahello");
         assert_eq!(sanitise_headline("a\u{1b}]0;x\u{18}hello"), "ahello");
+    }
+
+    #[test]
+    fn embedded_c0_controls_do_not_end_an_esc_sequence() {
+        assert_eq!(sanitise_headline("a\u{1b}\u{7}cb"), "ab");
+        assert_eq!(sanitise_headline("a\u{1b}(\u{8}Bb"), "ab");
+        assert_eq!(sanitise_headline("a\u{1b}\u{7}\u{1b}[31mb"), "ab");
     }
 
     #[test]

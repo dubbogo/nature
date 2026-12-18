@@ -216,13 +216,18 @@ impl SignalRepository for SqliteSignalRepository {
         .await
         .map_err(write_error)?;
 
-        sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
-            .bind(source_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(write_error)?;
+        // Enforcement point (RFC 0229 section 2): rows missing from the new table are removed only
+        // after a completed full scan. A partial scan (budget exhausted, `resume_after` set)
+        // carries only the files it processed, so the untouched rows must survive.
+        if commit.cursor.resume_after.is_none() {
+            sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
+                .bind(source_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(write_error)?;
+        }
         for file in &commit.files {
-            insert_file(&mut tx, source_id, file).await?;
+            upsert_file(&mut tx, source_id, file).await?;
         }
 
         tx.commit().await.map_err(write_error)?;
@@ -230,14 +235,16 @@ impl SignalRepository for SqliteSignalRepository {
     }
 }
 
-async fn insert_file(
+async fn upsert_file(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     source_id: &SignalSourceId,
     file: &SignalFileState,
 ) -> Result<(), StorageError> {
     sqlx::query(
         "INSERT INTO signal_source_files (source_id, rel_path, mtime_millis, len, digest) \
-         VALUES (?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (source_id, rel_path) DO UPDATE SET \
+         mtime_millis = excluded.mtime_millis, len = excluded.len, digest = excluded.digest",
     )
     .bind(source_id.as_str())
     .bind(&file.rel_path)
@@ -637,6 +644,55 @@ mod tests {
         assert_eq!(
             stored, 0,
             "the signal of the failed transaction is rolled back"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_scan_keeps_untouched_file_rows_until_a_full_scan() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let pool = repository.pool.clone();
+        let file = |rel_path: &str| SignalFileState {
+            rel_path: rel_path.to_string(),
+            mtime_millis: 1,
+            len: 1,
+            digest: [1; 32],
+        };
+        let mut full = directory_commit();
+        full.files = vec![file("a.md"), file("b.md"), file("c.md")];
+        repository
+            .commit_poll(&source, &[], &full)
+            .await
+            .expect("baseline full scan");
+
+        let mut partial = directory_commit();
+        partial.cursor.resume_after = Some("b.md".to_string());
+        partial.files = vec![file("a.md"), file("b.md")];
+        repository
+            .commit_poll(&source, &[], &partial)
+            .await
+            .expect("partial scan");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'c.md'")
+                .fetch_one(&pool)
+                .await
+                .expect("count untouched rows");
+        assert_eq!(rows, 1, "a partial scan must not erase untouched file rows");
+
+        let mut full_again = directory_commit();
+        full_again.files = vec![file("b.md"), file("c.md")];
+        repository
+            .commit_poll(&source, &[], &full_again)
+            .await
+            .expect("full scan after the continuation");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'a.md'")
+                .fetch_one(&pool)
+                .await
+                .expect("count stale rows");
+        assert_eq!(
+            rows, 0,
+            "a full scan removes rows missing from the new table"
         );
     }
 }
