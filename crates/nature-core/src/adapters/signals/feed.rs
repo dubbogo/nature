@@ -427,9 +427,15 @@ async fn poll_once(
         url = next;
     };
 
-    let validators = ConditionalValidators {
-        etag: response.etag.clone(),
-        last_modified: response.last_modified.clone(),
+    // Validators are bound to the configured URL (RFC 0229 §3.3): those of a redirect target
+    // are never persisted, so they can never be sent to the configured URL on the next poll.
+    let validators = if url == source.config.feed_url {
+        ConditionalValidators {
+            etag: response.etag.clone(),
+            last_modified: response.last_modified.clone(),
+        }
+    } else {
+        ConditionalValidators::default()
     };
     match response.status {
         HTTP_NOT_MODIFIED => {
@@ -939,6 +945,11 @@ mod tests {
         let saved = cursor(&hex_digest(b"old"), Some("\"v1\""));
         let outcome = source(transport.clone()).poll(Some(&saved)).await.unwrap();
         assert!(matches!(outcome, SourcePoll::Changed { .. }));
+        assert_eq!(
+            outcome.cursor().validators,
+            ConditionalValidators::default(),
+            "validators of the redirect target are not persisted"
+        );
         let requests = transport.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].etag.as_deref(), Some("\"v1\""));
