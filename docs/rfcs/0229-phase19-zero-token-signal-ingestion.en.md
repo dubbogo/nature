@@ -436,13 +436,16 @@ implementation PRs.
 - **A1 (§1)** `SourcePoll::Unchanged` carries the cursor: `Unchanged { cursor }`. When a `200`
   leaves the body digest unchanged, the new validators must still be persistable, so `commit_poll`
   replaces the state row for both outcomes.
-- **A2 (§2) Platform scope.** "Unix" means Linux and macOS; both use the libc backend of rustix
-  (its `fs` calls carry `cfg(apple)`). APFS on macOS is case-insensitive by default and
-  normalisation-insensitive while preserving the stored form: a rename that differs only in case or
-  only in normalisation form shows up as "delete + create", and an identical digest is deduplicated
-  without a new signal. Entry keys and the ordering of `resume_after` are compared by the UTF-8
-  bytes of the relative path, without locale ordering, case folding or normalisation. A non-UTF-8
-  file name is skipped and counted as `skipped_non_utf8_name`; there is no lossy conversion.
+- **A2 (§2) Platform scope.** "Unix" means Linux and macOS; both use `openat` +
+  `O_NOFOLLOW | O_NONBLOCK` through the `fs` calls of rustix, whose backend is `linux_raw` by
+  default on Linux and libc on macOS (its `fs` calls carry `cfg(apple)`). Entry keys and the
+  ordering of `resume_after` are compared by the UTF-8 bytes of the relative path, without locale
+  ordering, case folding or normalisation. Signal identity is `(source_id, key, content_digest)`:
+  a rename (including a case-only rename on a case-insensitive file system such as default APFS)
+  changes `key`, so it is a new signal with a different primary key even when the content is
+  unchanged; only a match on the whole primary key is deduplicated. A non-UTF-8 file name is
+  skipped and counted as `skipped_non_utf8_name`; there is no
+  lossy conversion.
 - **A3 (§2, §6) Windows directory source.** The text above requires "open relative to the parent
   directory handle and compare volume serial number and file index", but the Rust 1.95 standard
   library has no open relative to a directory handle on Windows, and `file_index` /
@@ -477,11 +480,14 @@ implementation PRs.
 - **A9 (§3.4) Digest algorithm.** The feed entry digest uses the repository's existing Canonical
   JSON (`kernel/json_digest`) over the complete entry object; no arbitrary serialisation is hashed.
 - **A10 (§8) Added tests.** `unchanged_response_persists_new_validators`,
-  `root_or_kind_change_resets_state`, `case_only_rename_is_deduplicated`
-  (`cfg(target_os = "macos")`), `non_utf8_name_is_skipped`,
+  `root_or_kind_change_resets_state`, `case_only_rename_is_a_new_signal_if_key_differs`
+  (`cfg(target_os = "macos")`, relying on the case-insensitivity of default APFS),
+  `non_utf8_name_is_skipped`,
   `whole_redirect_chain_exceeds_deadline_is_timeout`,
   `failing_source_retries_at_fixed_interval`, and the Windows handle-relative identity cases.
-- **A11 (§8) Platform evidence.** Linux and macOS evidence comes from the CI test job (the matrix
-  already includes `macos-latest`); Windows is not in CI, so its evidence comes from a local run
-  and is labelled as such in the acceptance record; a platform that was not run is `NOT_RUN`.
+- **A11 (§8) Platform evidence.** The CI test job of an ordinary pull request runs on Ubuntu only;
+  macOS evidence comes from a manually triggered `workflow_dispatch` (input
+  `runner = macos-latest`) and the acceptance record links that run; Windows is not in CI, so its
+  evidence comes from a local run and is labelled as such. A platform that was not run is `NOT_RUN`
+  and must not be reported as PASS.
 - **A12 (§6)** "No new crate" is broken only by the Windows exception in A3.

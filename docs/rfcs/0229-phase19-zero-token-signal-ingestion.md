@@ -379,12 +379,14 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
 
 - **A1（§1）** `SourcePoll::Unchanged` 携带游标：`Unchanged { cursor }`。`200` 但正文摘要不变
   时新校验器必须能落盘，所以 `commit_poll` 对两种结果都替换状态行。
-- **A2（§2）平台范围。** “Unix”指 Linux 与 macOS，二者共用 rustix 的 libc backend
-  （其 `fs` 调用含 `cfg(apple)`）。macOS 的 APFS 默认大小写不敏感、文件名归一化不敏感但
-  保留原形式：仅大小写或仅归一化形式不同的重命名表现为“删除 + 新建”，摘要相同则被去重，
-  不产生新信号。条目键、`resume_after` 的排序与比较一律按相对路径的 UTF-8 字节序，
-  不做 locale 排序、大小写折叠或归一化。非 UTF-8 文件名跳过并计为 `skipped_non_utf8_name`，
-  不做有损转换。
+- **A2（§2）平台范围。** “Unix”指 Linux 与 macOS，二者都通过 rustix 的 `fs` 调用使用
+  `openat` + `O_NOFOLLOW | O_NONBLOCK`；Linux 默认走 `linux_raw` backend，macOS 走 libc
+  backend（其 `fs` 调用含 `cfg(apple)`）。条目键、`resume_after` 的排序与比较一律按相对
+  路径的 UTF-8 字节序，不做 locale 排序、大小写折叠或归一化。信号身份是
+  `(source_id, key, content_digest)`：重命名（含大小写不敏感文件系统如默认 APFS 上仅大小写
+  不同的重命名）改变了 `key`，因此是主键不同的新信号，即使内容未变；只有整个主键相同
+  才去重。非 UTF-8 文件名跳过
+  并计为 `skipped_non_utf8_name`，不做有损转换。
 - **A3（§2、§6）Windows 目录源。** 原文要求“相对父目录句柄打开 + 比对卷序列号与文件索引”，
   但 Rust 1.95 的标准库在 Windows 上没有相对目录句柄的打开，`file_index` /
   `volume_serial_number` 仍是 unstable（`windows_by_handle`），用标准库做不到。
@@ -411,9 +413,11 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
 - **A9（§3.4）摘要算法。** Feed 条目摘要使用仓库现有的 Canonical JSON（`kernel/json_digest`）
   对完整条目对象计算，不直接对任意序列化结果哈希。
 - **A10（§8）新增测试。** `unchanged_response_persists_new_validators`、
-  `root_or_kind_change_resets_state`、`case_only_rename_is_deduplicated`（`cfg(target_os = "macos")`）、
+  `root_or_kind_change_resets_state`、`case_only_rename_is_a_new_signal_if_key_differs`
+  （`cfg(target_os = "macos")`，依赖默认 APFS 的大小写不敏感）、
   `non_utf8_name_is_skipped`、`whole_redirect_chain_exceeds_deadline_is_timeout`、
   `failing_source_retries_at_fixed_interval`，以及 Windows 句柄相对打开的身份比对用例。
-- **A11（§8）平台证据。** Linux 与 macOS 的证据来自 CI 的 test job（矩阵已含 `macos-latest`）；
-  Windows 不在 CI 中，证据来自本机运行并在验收记录里注明；未运行的平台写 `NOT_RUN`。
+- **A11（§8）平台证据。** 普通 PR 的 CI test job 只在 Ubuntu 上运行；macOS 证据来自手动
+  触发的 `workflow_dispatch`（输入 `runner = macos-latest`）并在验收记录里注明运行链接；
+  Windows 不在 CI 中，证据来自本机运行并注明。未运行的平台写 `NOT_RUN`，不得写成 PASS。
 - **A12（§6）** “不新增 crate”仅被 A3 的 Windows 例外打破。
