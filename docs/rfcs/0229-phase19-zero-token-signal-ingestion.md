@@ -167,7 +167,8 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
 ### 3.3 条件请求与超时
 
 - 每个源持久化 `ETag` 与 `Last-Modified`；请求携带 `If-None-Match` / `If-Modified-Since`，
-  `304` 即 `Unchanged`。
+  只有**确实带条件头发出的**请求收到 `304` 才算 `Unchanged`；没带条件头的请求收到
+  `304` 违反 HTTP 语义，按 `Malformed` 处理，不推进游标。
 - 校验器与其**规范化原始 URL** 一起持久化。启动时配置里的 URL 与持久化的不一致
   （运维改了地址但沿用同一个 `source_id`），就丢弃旧校验器与响应体摘要，对新地址发
   一次无条件请求；否则旧上游的 `ETag` 会被发给新上游，新上游可能错误地回 `304`。
@@ -308,6 +309,7 @@ Phase 4 以来的做法一致。
 | 相同 mtime 不同内容 | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
 | Feed 地址变更 | `changed_feed_url_drops_saved_validators` |
+| 未带条件头的 304 | `unconditional_304_is_malformed` |
 | ETag 更新 | `changed_etag_yields_entries` |
 | 超时 | `slow_feed_times_out_without_retry` |
 | 响应过大 | `oversized_body_is_rejected`（含无 `Content-Length` 的流式用例） |

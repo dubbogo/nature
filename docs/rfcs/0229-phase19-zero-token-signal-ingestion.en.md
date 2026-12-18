@@ -190,7 +190,9 @@ guarantees that "which content changed" is identified without duplicates.
 ### 3.3 Conditional requests and timeouts
 
 - Each source persists `ETag` and `Last-Modified`; requests carry `If-None-Match` /
-  `If-Modified-Since`, and a `304` is `Unchanged`.
+  `If-Modified-Since`. A `304` counts as `Unchanged` only for a request that **actually carried
+  the conditional headers**; a `304` to a request without them violates HTTP semantics and is
+  handled as `Malformed` without advancing the cursor.
 - Validators are persisted together with the **canonical original URL** they belong to. If the
   configured URL differs from the persisted one at startup (an operator changed the address but
   kept the `source_id`), the old validators and body digest are dropped and one unconditional
@@ -347,6 +349,7 @@ controllable clock, never waiting on production intervals:
 | Same mtime, different content | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
 | Feed URL change | `changed_feed_url_drops_saved_validators` |
+| 304 without conditional headers | `unconditional_304_is_malformed` |
 | ETag update | `changed_etag_yields_entries` |
 | Timeout | `slow_feed_times_out_without_retry` |
 | Oversized response | `oversized_body_is_rejected` (including the streaming case without `Content-Length`) |
