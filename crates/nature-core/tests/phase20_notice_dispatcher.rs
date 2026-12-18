@@ -12,8 +12,8 @@ use nature_core::adapters::storage::sqlite::notices::SqliteNoticeRepository;
 use nature_core::adapters::storage::sqlite::signals::SqliteSignalRepository;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::contracts::notices::{
-    GateDecision, GateInput, NoticeDeliveryPort, NoticeError, NoticeEvidenceType, NoticeRepository,
-    NoticeReview, NoticeReviewOutcome, TopicState, Urgency,
+    GateDecision, GateInput, GateWrite, NoticeDeliveryPort, NoticeError, NoticeEvidenceType,
+    NoticeRepository, NoticeReview, NoticeReviewOutcome, TopicState, Urgency,
 };
 use nature_core::contracts::signals::{
     BlockingSignalSourcePort, ExternalSignal, SignalSourceError, SignalSourceId, SignalSourceKind,
@@ -37,6 +37,14 @@ fn config() -> QuietGateConfig {
             utc_offset_minutes: 0,
         },
         ..QuietGateConfig::default()
+    }
+}
+
+fn fresh_topic() -> TopicState {
+    TopicState {
+        salience: 0,
+        ignore_count: 0,
+        last_notice_at_millis: None,
     }
 }
 
@@ -66,7 +74,6 @@ async fn process(gate: &NoticeGate, source: &str, signals: &[ExternalSignal], no
         Urgency::Normal,
         signals,
         now,
-        &CancellationToken::new(),
     )
     .await
     .expect("process signals")
@@ -177,7 +184,6 @@ async fn urgent_bypasses_quota_and_quiet_hours() {
         Urgency::Normal,
         &signals,
         0,
-        &CancellationToken::new(),
     )
     .await
     .expect("normal signal");
@@ -188,7 +194,6 @@ async fn urgent_bypasses_quota_and_quiet_hours() {
         Urgency::Urgent,
         &urgent,
         0,
-        &CancellationToken::new(),
     )
     .await
     .expect("urgent signal");
@@ -290,21 +295,23 @@ async fn executing_becomes_unknown_on_restart_unknown_is_not_replayed_and_manual
         };
         let key = dedupe_key("docs", "topic/file", &[9; 32]);
         repository
-            .apply_gate_decision(
-                &input,
-                &GateDecision::Notice,
-                &key,
-                12 * HOUR,
-                &TopicState {
+            .apply_gate_decision(GateWrite {
+                input: &input,
+                decision: &GateDecision::Notice,
+                dedupe_key: &key,
+                now_millis: 12 * HOUR,
+                topic_before: fresh_topic(),
+                topic_after: TopicState {
                     salience: 0,
                     ignore_count: 0,
                     last_notice_at_millis: Some(12 * HOUR),
                 },
-            )
+                quota: None,
+            })
             .await
             .expect("queue");
         operation_id = repository
-            .claim_due_notice(12 * HOUR)
+            .claim_due_notice(12 * HOUR, None)
             .await
             .expect("claim")
             .expect("operation")
@@ -375,17 +382,19 @@ async fn cancellation_records_unknown_without_leaving_executing() {
         observed_at_millis: 12 * HOUR,
     };
     repository
-        .apply_gate_decision(
-            &input,
-            &GateDecision::Notice,
-            "cancel",
-            12 * HOUR,
-            &TopicState {
+        .apply_gate_decision(GateWrite {
+            input: &input,
+            decision: &GateDecision::Notice,
+            dedupe_key: "cancel",
+            now_millis: 12 * HOUR,
+            topic_before: fresh_topic(),
+            topic_after: TopicState {
                 salience: 0,
                 ignore_count: 0,
                 last_notice_at_millis: Some(12 * HOUR),
             },
-        )
+            quota: None,
+        })
         .await
         .expect("queue");
     let probe = Arc::new(Probe {
@@ -412,6 +421,160 @@ async fn cancellation_records_unknown_without_leaving_executing() {
     .await
     .expect("count");
     assert_eq!(executing, 0);
+}
+
+#[tokio::test]
+async fn gate_retries_signals_committed_by_a_failed_or_interrupted_pass() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    // The watcher committed the signal and advanced its cursor; the gate pass never ran.
+    let committed = signal("docs", "topic/file", 5);
+    sqlx::query(
+        "INSERT INTO external_signals (source_id, key, content_digest, headline, observed_at_millis) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(committed.source_id.as_str())
+    .bind(&committed.key)
+    .bind(&committed.content_digest[..])
+    .bind(&committed.headline)
+    .bind(committed.observed_at_millis)
+    .execute(&pool)
+    .await
+    .expect("committed signal");
+    let metrics = Arc::new(NoticeMetrics::default());
+    let gate = NoticeGate::new(repository.clone(), config(), false, metrics).expect("gate");
+    let pending = repository
+        .pending_signals(&SignalSourceId::new("docs").expect("source id"))
+        .await
+        .expect("pending");
+    assert_eq!(pending, vec![committed.clone()]);
+    // The next poll reports nothing new, but the gate still catches the stranded row.
+    assert_eq!(process(&gate, "docs", &[], 12 * HOUR).await, 1);
+    let decisions = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM notice_decisions")
+        .fetch_one(&pool)
+        .await
+        .expect("decisions");
+    assert_eq!(decisions, 1);
+    assert!(
+        repository
+            .pending_signals(&SignalSourceId::new("docs").expect("source id"))
+            .await
+            .expect("pending after retry")
+            .is_empty()
+    );
+}
+
+async fn run_two_concurrent_gates(
+    gate: Arc<NoticeGate>,
+    first: &ExternalSignal,
+    second: &ExternalSignal,
+) -> (u64, u64) {
+    let source = SignalSourceId::new("docs").expect("source id");
+    let first = std::slice::from_ref(first);
+    let second = std::slice::from_ref(second);
+    let (left, right) = tokio::join!(
+        gate.process(
+            &source,
+            SignalSourceKind::Directory,
+            Urgency::Normal,
+            first,
+            12 * HOUR,
+        ),
+        gate.process(
+            &source,
+            SignalSourceKind::Directory,
+            Urgency::Normal,
+            second,
+            12 * HOUR,
+        ),
+    );
+    (left.expect("first gate"), right.expect("second gate"))
+}
+
+#[tokio::test]
+async fn concurrent_gates_accumulate_one_topic_without_losing_salience() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let mut quiet = config();
+    quiet.threshold = 200;
+    let gate = Arc::new(
+        NoticeGate::new(repository, quiet, true, Arc::new(NoticeMetrics::default())).expect("gate"),
+    );
+    let persisted = run_two_concurrent_gates(
+        gate,
+        &signal("docs", "topic/a", 1),
+        &signal("docs", "topic/b", 2),
+    )
+    .await;
+    assert_eq!(persisted, (1, 1));
+    let salience = sqlx::query_scalar::<_, i64>(
+        "SELECT salience FROM notice_topics WHERE topic_id = 'docs/topic'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("salience");
+    assert_eq!(salience, 70, "both increments must survive the race");
+}
+
+#[tokio::test]
+async fn dispatcher_never_exceeds_the_last_daily_quota_slot() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let mut quiet = config();
+    quiet.daily_quota = 1;
+    let quiet_hours = quiet.quiet_hours;
+    let gate = Arc::new(
+        NoticeGate::new(
+            repository.clone(),
+            quiet,
+            true,
+            Arc::new(NoticeMetrics::default()),
+        )
+        .expect("gate"),
+    );
+    let persisted = run_two_concurrent_gates(
+        gate,
+        &signal("docs", "one/file", 1),
+        &signal("docs", "two/file", 2),
+    )
+    .await;
+    assert_eq!(persisted, (1, 1));
+    let probe = Arc::new(Probe::default());
+    let dispatcher = Arc::new(
+        NoticeDispatcher::new(
+            repository,
+            probe.clone(),
+            Arc::new(NoticeMetrics::default()),
+            Duration::from_millis(10),
+        )
+        .with_daily_quota(1, quiet_hours),
+    );
+    let shutdown = CancellationToken::new();
+    assert!(
+        dispatcher
+            .dispatch_once(12 * HOUR, &shutdown)
+            .await
+            .expect("first claim")
+    );
+    // The second intent loses the quota race inside the claim transaction and is deferred.
+    assert!(
+        !dispatcher
+            .dispatch_once(12 * HOUR, &shutdown)
+            .await
+            .expect("second claim")
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    let deferred = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT state, reason, deliver_after_millis FROM notice_intents \
+         WHERE state <> 'queued'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("deferred intent");
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].0, "deferred");
+    assert_eq!(deferred[0].1, "daily_quota");
+    assert!(deferred[0].2 > 12 * HOUR);
 }
 
 struct RepeatedSource {

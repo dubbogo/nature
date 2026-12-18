@@ -9,6 +9,8 @@
 use async_trait::async_trait;
 
 use crate::contracts::errors::StorageError;
+use crate::contracts::signals::ExternalSignal;
+use crate::contracts::signals::SignalSourceId;
 
 /// Urgency configured on a signal source; it is never inferred from content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +195,13 @@ pub trait NoticeRepository: Send + Sync {
     /// event per changed operation.
     async fn reconcile_executing(&self, now_millis: i64) -> Result<u64, StorageError>;
 
+    /// Signals already committed by the watcher that still have no gate outcome, so a failed or
+    /// interrupted gate pass is retried instead of being skipped by the advanced cursor.
+    async fn pending_signals(
+        &self,
+        source_id: &SignalSourceId,
+    ) -> Result<Vec<ExternalSignal>, StorageError>;
+
     /// Loads accumulated topic state and whether this exact signal was already processed.
     async fn load_topic_and_duplicate(
         &self,
@@ -209,23 +218,26 @@ pub trait NoticeRepository: Send + Sync {
 
     /// Persists one new gate outcome atomically, including the accumulated topic state.
     ///
-    /// Returns `false` when another writer persisted the same signal first.
+    /// Enforcement point: the topic snapshot, the daily-quota count and every write are read and
+    /// compared inside one `BEGIN IMMEDIATE` transaction. A stale snapshot returns
+    /// [`GateApplyOutcome::Conflict`] without writing; an exhausted quota replaces `Notice` with
+    /// `quota_fallback` inside the same transaction.
     async fn apply_gate_decision(
         &self,
-        input: &GateInput,
-        decision: &GateDecision,
-        dedupe_key: &str,
-        now_millis: i64,
-        topic_after: &TopicState,
-    ) -> Result<bool, StorageError>;
+        write: GateWrite<'_>,
+    ) -> Result<GateApplyOutcome, StorageError>;
 
     /// Claims one due queued intent for delivery.
     ///
     /// Returns `None` when no eligible work exists. The returned operation is already
     /// `Executing`; no delivery call may occur unless this method returns an operation.
+    /// Enforcement point: a normal intent is deferred with `quota_fallback` inside the same
+    /// transaction when the in-transaction dispatched count already reached `limit`, so a
+    /// dispatcher can never send more normal notices than the daily quota.
     async fn claim_due_notice(
         &self,
         now_millis: i64,
+        quota: Option<QuotaGuard<'_>>,
     ) -> Result<Option<NoticeOperation>, StorageError>;
 
     /// Records the verified transport result after `NoticeDeliveryPort` returned.
@@ -249,6 +261,47 @@ pub trait NoticeRepository: Send + Sync {
 
     /// Number of persisted `Unknown` operations.
     async fn unknown_count(&self) -> Result<u64, StorageError>;
+}
+
+/// One conditional quiet-gate write over a caller-read topic snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateWrite<'a> {
+    /// Signal identity offered to the gate.
+    pub input: &'a GateInput,
+    /// Decision computed from `topic_before`.
+    pub decision: &'a GateDecision,
+    /// Canonical RFC 0246 signal identity.
+    pub dedupe_key: &'a str,
+    /// Injected decision timestamp.
+    pub now_millis: i64,
+    /// Topic snapshot the decision was computed from.
+    pub topic_before: TopicState,
+    /// Topic state to persist; compared against `topic_before` inside the transaction.
+    pub topic_after: TopicState,
+    /// Daily-quota guard evaluated inside the same transaction.
+    pub quota: Option<QuotaGuard<'a>>,
+}
+
+/// Daily-quota guard evaluated inside the gate's write transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaGuard<'a> {
+    /// Maximum normal deliveries in one local day.
+    pub limit: u64,
+    /// Fixed UTC offset in minutes used for the local-day window.
+    pub utc_offset_minutes: i32,
+    /// Deferred decision to persist when the in-transaction count already reached the limit.
+    pub quota_fallback: &'a GateDecision,
+}
+
+/// Result of one conditional gate write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateApplyOutcome {
+    /// The decision or its quota fallback was persisted exactly once.
+    Applied(GateDecision),
+    /// Another writer already persisted the same signal.
+    Duplicate,
+    /// The topic snapshot or quota basis was stale; nothing was written.
+    Conflict,
 }
 
 /// One crash-safe in-flight notice delivery.

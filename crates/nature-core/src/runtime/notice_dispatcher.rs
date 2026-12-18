@@ -13,14 +13,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::notices::{
-    GateDecision, GateInput, InboxReason, NoticeDeliveryPort, NoticeError, NoticeRepository,
-    Urgency,
+    DeferReason, GateApplyOutcome, GateDecision, GateInput, GateWrite, InboxReason,
+    NoticeDeliveryPort, NoticeError, NoticeRepository, QuotaGuard, Urgency,
 };
 use crate::contracts::signals::{ExternalSignal, SignalSourceId, SignalSourceKind};
 use crate::runtime::quiet_gate::{
-    QuietGateConfig, accumulate, dedupe_key, directory_topic_path, evaluate, state_after_notice,
-    topic_id,
+    QuietGateConfig, QuietHours, accumulate, dedupe_key, directory_topic_path, evaluate,
+    next_local_day_start_after, state_after_notice, topic_id,
 };
+
+/// Upper bound for re-evaluating a signal whose topic snapshot lost a concurrent write race.
+const MAX_GATE_ATTEMPTS: usize = 8;
 
 /// Sanitized counters for quiet-gate decisions and uncertain delivery operations.
 #[derive(Debug, Default)]
@@ -112,13 +115,19 @@ impl NoticeGate {
         urgency: Urgency,
         signals: &[ExternalSignal],
         now_millis: i64,
-        shutdown: &CancellationToken,
     ) -> Result<u64, StorageError> {
         let mut persisted = 0;
-        for signal in signals {
-            if shutdown.is_cancelled() {
-                break;
-            }
+        // A previous poll may have committed signals and advanced the cursor before its gate
+        // pass failed or the process stopped. Retry those durable rows first; a duplicate in the
+        // current batch is rejected by the storage-level identity check below.
+        let mut batch = self.repository.pending_signals(source_id).await?;
+        batch.extend(
+            signals
+                .iter()
+                .filter(|signal| signal.source_id == *source_id)
+                .cloned(),
+        );
+        for signal in &batch {
             let topic_path = match kind {
                 SignalSourceKind::Directory => directory_topic_path(&signal.key),
                 SignalSourceKind::Feed => "",
@@ -134,73 +143,113 @@ impl NoticeGate {
                 urgency,
                 observed_at_millis: now_millis,
             };
-            let dedupe_key = dedupe_key(source_id.as_str(), &signal.key, &signal.content_digest);
-            let (state, duplicate) = self
-                .repository
-                .load_topic_and_duplicate(&input, &dedupe_key)
-                .await?;
-            if duplicate {
-                self.metrics.record(&GateDecision::Duplicate);
-                continue;
-            }
             let delta = match urgency {
                 Urgency::Normal => self.config.normal_delta,
                 Urgency::Urgent => self.config.urgent_delta,
             };
-            let (accumulated, decision) = match accumulate(&state, delta, &self.config) {
-                Ok(accumulated) => {
-                    let local_dispatched_count = self
-                        .repository
-                        .count_local_dispatched(
-                            now_millis,
-                            self.config.quiet_hours.utc_offset_minutes,
-                        )
-                        .await?;
-                    let decision = evaluate(
-                        &accumulated,
-                        false,
-                        urgency,
-                        now_millis,
-                        local_dispatched_count,
-                        self.channel_configured,
-                        &self.config,
-                    );
-                    (accumulated, decision)
-                }
-                Err(NoticeError::TooLarge) => (
-                    state,
-                    GateDecision::Inbox {
-                        reason: InboxReason::TooLarge,
-                    },
+            let quota_fallback = GateDecision::Deferred {
+                reason: DeferReason::DailyQuota,
+                deliver_after_millis: next_local_day_start_after(
+                    now_millis,
+                    self.config.quiet_hours.utc_offset_minutes,
+                    self.config.quiet_hours,
                 ),
-                Err(NoticeError::InvalidValue { .. }) => {
-                    return Err(StorageError::PreconditionFailed {
-                        reason: "quiet gate configuration changed after validation".to_string(),
+            };
+            let quota = (urgency == Urgency::Normal).then_some(QuotaGuard {
+                limit: self.config.daily_quota,
+                utc_offset_minutes: self.config.quiet_hours.utc_offset_minutes,
+                quota_fallback: &quota_fallback,
+            });
+            let dedupe_key = dedupe_key(source_id.as_str(), &signal.key, &signal.content_digest);
+            let mut outcome = None;
+            for _ in 0..MAX_GATE_ATTEMPTS {
+                let (state, duplicate) = self
+                    .repository
+                    .load_topic_and_duplicate(&input, &dedupe_key)
+                    .await?;
+                if duplicate {
+                    outcome = Some(GateApplyOutcome::Duplicate);
+                    break;
+                }
+                let topic_before = state.clone();
+                let (accumulated, decision) = match accumulate(&state, delta, &self.config) {
+                    Ok(accumulated) => {
+                        let local_dispatched_count = self
+                            .repository
+                            .count_local_dispatched(
+                                now_millis,
+                                self.config.quiet_hours.utc_offset_minutes,
+                            )
+                            .await?;
+                        let decision = evaluate(
+                            &accumulated,
+                            false,
+                            urgency,
+                            now_millis,
+                            local_dispatched_count,
+                            self.channel_configured,
+                            &self.config,
+                        );
+                        (accumulated, decision)
+                    }
+                    Err(NoticeError::TooLarge) => (
+                        state,
+                        GateDecision::Inbox {
+                            reason: InboxReason::TooLarge,
+                        },
+                    ),
+                    Err(NoticeError::InvalidValue { .. }) => {
+                        return Err(StorageError::PreconditionFailed {
+                            reason: "quiet gate configuration changed after validation".to_string(),
+                        });
+                    }
+                };
+                let consumes_salience = matches!(
+                    decision,
+                    GateDecision::Deferred { .. }
+                        | GateDecision::Notice
+                        | GateDecision::Inbox {
+                            reason: InboxReason::NoChannel
+                        }
+                );
+                let topic_after = if consumes_salience {
+                    state_after_notice(&accumulated, now_millis)
+                } else {
+                    accumulated
+                };
+                match self
+                    .repository
+                    .apply_gate_decision(GateWrite {
+                        input: &input,
+                        decision: &decision,
+                        dedupe_key: &dedupe_key,
+                        now_millis,
+                        topic_before: topic_before.clone(),
+                        topic_after,
+                        quota,
+                    })
+                    .await?
+                {
+                    GateApplyOutcome::Conflict => continue,
+                    other => {
+                        outcome = Some(other);
+                        break;
+                    }
+                }
+            }
+            match outcome {
+                Some(GateApplyOutcome::Applied(decision)) => {
+                    self.metrics.record(&decision);
+                    persisted += 1;
+                }
+                Some(GateApplyOutcome::Duplicate) => {
+                    self.metrics.record(&GateDecision::Duplicate);
+                }
+                Some(GateApplyOutcome::Conflict) | None => {
+                    return Err(StorageError::Conflict {
+                        resource: format!("quiet gate topic {}", input.topic_id),
                     });
                 }
-            };
-            let consumes_salience = matches!(
-                decision,
-                GateDecision::Deferred { .. }
-                    | GateDecision::Notice
-                    | GateDecision::Inbox {
-                        reason: InboxReason::NoChannel
-                    }
-            );
-            let topic_after = if consumes_salience {
-                state_after_notice(&accumulated, now_millis)
-            } else {
-                accumulated
-            };
-            if self
-                .repository
-                .apply_gate_decision(&input, &decision, &dedupe_key, now_millis, &topic_after)
-                .await?
-            {
-                self.metrics.record(&decision);
-                persisted += 1;
-            } else {
-                self.metrics.record(&GateDecision::Duplicate);
             }
         }
         Ok(persisted)
@@ -213,6 +262,7 @@ pub struct NoticeDispatcher {
     delivery: Arc<dyn NoticeDeliveryPort>,
     metrics: Arc<NoticeMetrics>,
     poll_interval: Duration,
+    daily_quota: Option<(u64, QuietHours)>,
 }
 
 impl std::fmt::Debug for NoticeDispatcher {
@@ -237,7 +287,14 @@ impl NoticeDispatcher {
             delivery,
             metrics,
             poll_interval,
+            daily_quota: None,
         }
+    }
+
+    /// Enforces the normal-notice daily quota at claim time with the configured local day.
+    pub fn with_daily_quota(mut self, limit: u64, quiet_hours: QuietHours) -> Self {
+        self.daily_quota = Some((limit, quiet_hours));
+        self
     }
 
     /// Reconciles in-flight work before any new delivery claim.
@@ -256,7 +313,25 @@ impl NoticeDispatcher {
         if shutdown.is_cancelled() {
             return Ok(false);
         }
-        let Some(operation) = self.repository.claim_due_notice(now_millis).await? else {
+        let quota_fallback = self
+            .daily_quota
+            .map(|(_, quiet_hours)| GateDecision::Deferred {
+                reason: DeferReason::DailyQuota,
+                deliver_after_millis: next_local_day_start_after(
+                    now_millis,
+                    quiet_hours.utc_offset_minutes,
+                    quiet_hours,
+                ),
+            });
+        let quota = match (self.daily_quota, quota_fallback.as_ref()) {
+            (Some((limit, quiet_hours)), Some(fallback)) => Some(QuotaGuard {
+                limit,
+                utc_offset_minutes: quiet_hours.utc_offset_minutes,
+                quota_fallback: fallback,
+            }),
+            _ => None,
+        };
+        let Some(operation) = self.repository.claim_due_notice(now_millis, quota).await? else {
             return Ok(false);
         };
         let delivery = self.delivery.deliver(&operation.intent_id);

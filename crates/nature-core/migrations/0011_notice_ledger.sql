@@ -29,6 +29,7 @@ CREATE TABLE notice_decisions (
     decision_id          TEXT PRIMARY KEY,
     intent_id            TEXT UNIQUE REFERENCES notice_intents (intent_id),
     topic_id             TEXT NOT NULL REFERENCES notice_topics (topic_id),
+    source_id            TEXT NOT NULL,
     signal_key           TEXT NOT NULL,
     content_digest       BLOB NOT NULL CHECK (length(content_digest) = 32),
     urgency              TEXT NOT NULL CHECK (urgency IN ('normal', 'urgent')),
@@ -37,6 +38,9 @@ CREATE TABLE notice_decisions (
     deliver_after_millis INTEGER,
     decided_at_millis    INTEGER NOT NULL
 );
+
+CREATE UNIQUE INDEX idx_notice_decisions_signal
+    ON notice_decisions (source_id, signal_key, content_digest);
 
 CREATE TABLE notice_operations (
     operation_id         TEXT PRIMARY KEY,

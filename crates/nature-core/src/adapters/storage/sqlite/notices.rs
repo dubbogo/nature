@@ -11,8 +11,10 @@ use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::notices::{
-    GateDecision, GateInput, NoticeOperation, NoticeRepository, NoticeReview, TopicState, Urgency,
+    GateApplyOutcome, GateDecision, GateInput, GateWrite, NoticeOperation, NoticeRepository,
+    NoticeReview, QuotaGuard, TopicState, Urgency,
 };
+use crate::contracts::signals::{ExternalSignal, SignalSourceId};
 use crate::kernel::json_digest::canonical_sha256;
 
 use super::{begin_immediate, busy_as_conflict};
@@ -135,15 +137,51 @@ impl NoticeRepository for SqliteNoticeRepository {
         Ok(executing.len() as u64)
     }
 
+    async fn pending_signals(
+        &self,
+        source_id: &SignalSourceId,
+    ) -> Result<Vec<ExternalSignal>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, Vec<u8>, String, i64)>(
+            "SELECT s.key, s.content_digest, s.headline, s.observed_at_millis \
+             FROM external_signals s \
+             WHERE s.source_id = ? AND NOT EXISTS ( \
+                 SELECT 1 FROM notice_decisions d \
+                 WHERE d.source_id = s.source_id AND d.signal_key = s.key \
+                   AND d.content_digest = s.content_digest) \
+             ORDER BY s.observed_at_millis, s.key",
+        )
+        .bind(source_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+        rows.into_iter()
+            .map(|(key, content_digest, headline, observed_at_millis)| {
+                let content_digest: [u8; 32] = content_digest
+                    .try_into()
+                    .map_err(|_| corrupted("signal content digest is invalid"))?;
+                Ok(ExternalSignal {
+                    source_id: source_id.clone(),
+                    key,
+                    content_digest,
+                    headline,
+                    observed_at_millis,
+                })
+            })
+            .collect()
+    }
+
     async fn load_topic_and_duplicate(
         &self,
         input: &GateInput,
-        dedupe_key: &str,
+        _dedupe_key: &str,
     ) -> Result<(TopicState, bool), StorageError> {
         let duplicate = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM notice_decisions WHERE decision_id = ?",
+            "SELECT COUNT(*) FROM notice_decisions \
+             WHERE source_id = ? AND signal_key = ? AND content_digest = ?",
         )
-        .bind(format!("notice-decision-{dedupe_key}"))
+        .bind(&input.source_id)
+        .bind(&input.signal_key)
+        .bind(&input.content_digest[..])
         .fetch_one(&self.pool)
         .await
         .map_err(busy_as_conflict)?
@@ -156,20 +194,7 @@ impl NoticeRepository for SqliteNoticeRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(busy_as_conflict)?;
-        let state = match topic {
-            Some((salience, ignore_count, last_notice_at_millis)) => TopicState {
-                salience: u32::try_from(salience)
-                    .map_err(|_| corrupted("notice topic salience is invalid"))?,
-                ignore_count: u32::try_from(ignore_count)
-                    .map_err(|_| corrupted("notice topic ignore count is invalid"))?,
-                last_notice_at_millis,
-            },
-            None => TopicState {
-                salience: 0,
-                ignore_count: 0,
-                last_notice_at_millis: None,
-            },
-        };
+        let state = topic_state(topic)?;
         Ok((state, duplicate))
     }
 
@@ -178,43 +203,31 @@ impl NoticeRepository for SqliteNoticeRepository {
         now_millis: i64,
         utc_offset_minutes: i32,
     ) -> Result<u64, StorageError> {
-        let millis_per_day = 24 * 60 * 60 * 1000;
-        let offset_millis = i64::from(utc_offset_minutes) * 60 * 1000;
-        let local_day = (now_millis + offset_millis).div_euclid(millis_per_day);
-        let day_start = local_day * millis_per_day - offset_millis;
-        let day_end = (local_day + 1) * millis_per_day - offset_millis;
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM notice_operations o \
-             JOIN notice_intents i ON i.intent_id = o.intent_id \
-             WHERE i.urgency = 'normal' AND o.dispatched_at_millis IS NOT NULL \
-             AND o.dispatched_at_millis >= ? AND o.dispatched_at_millis < ?",
-        )
-        .bind(day_start)
-        .bind(day_end)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(busy_as_conflict)?;
-        u64::try_from(count).map_err(|_| corrupted("notice dispatch count is invalid"))
+        count_local_dispatched_in(&self.pool, now_millis, utc_offset_minutes).await
     }
 
     async fn apply_gate_decision(
         &self,
-        input: &GateInput,
-        decision: &GateDecision,
-        dedupe_key: &str,
-        now_millis: i64,
-        topic_after: &TopicState,
-    ) -> Result<bool, StorageError> {
+        write: GateWrite<'_>,
+    ) -> Result<GateApplyOutcome, StorageError> {
+        let GateWrite {
+            input,
+            decision,
+            dedupe_key,
+            now_millis,
+            topic_before,
+            ref topic_after,
+            quota,
+        } = write;
         if matches!(decision, GateDecision::Duplicate) {
-            return Ok(false);
+            return Ok(GateApplyOutcome::Duplicate);
         }
-        let (state, reason, deliver_after) = decision_fields(decision);
         let mut tx = begin_immediate(&self.pool).await?;
         let existing = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM notice_decisions \
-             WHERE topic_id = ? AND signal_key = ? AND content_digest = ?",
+             WHERE source_id = ? AND signal_key = ? AND content_digest = ?",
         )
-        .bind(&input.topic_id)
+        .bind(&input.source_id)
         .bind(&input.signal_key)
         .bind(&input.content_digest[..])
         .fetch_one(&mut *tx)
@@ -222,8 +235,42 @@ impl NoticeRepository for SqliteNoticeRepository {
         .map_err(busy_as_conflict)?;
         if existing != 0 {
             tx.rollback().await.map_err(busy_as_conflict)?;
-            return Ok(false);
+            return Ok(GateApplyOutcome::Duplicate);
         }
+        // Enforcement point: the caller's topic snapshot is compared inside the write
+        // transaction, so two gates cannot both accumulate from the same salience or both take
+        // the last quota slot. A stale snapshot writes nothing and is re-evaluated by the caller.
+        let current = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
+            "SELECT salience, ignore_count, last_notice_at_millis \
+             FROM notice_topics WHERE topic_id = ?",
+        )
+        .bind(&input.topic_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let current_state = topic_state(current)?;
+        if current_state != topic_before {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Ok(GateApplyOutcome::Conflict);
+        }
+        let (decision, state, reason, deliver_after) = match quota {
+            Some(guard) if matches!(decision, GateDecision::Notice) => {
+                let dispatched =
+                    count_local_dispatched_in(&mut *tx, now_millis, guard.utc_offset_minutes)
+                        .await?;
+                if dispatched >= guard.limit {
+                    let (state, reason, deliver_after) = decision_fields(guard.quota_fallback);
+                    (guard.quota_fallback, state, reason, deliver_after)
+                } else {
+                    let (state, reason, deliver_after) = decision_fields(decision);
+                    (decision, state, reason, deliver_after)
+                }
+            }
+            _ => {
+                let (state, reason, deliver_after) = decision_fields(decision);
+                (decision, state, reason, deliver_after)
+            }
+        };
         sqlx::query(
             "INSERT INTO notice_topics \
              (topic_id, source_id, urgency, salience, ignore_count, last_notice_at_millis, \
@@ -248,12 +295,13 @@ impl NoticeRepository for SqliteNoticeRepository {
         let decision_id = format!("notice-decision-{dedupe_key}");
         let insert_decision = sqlx::query(
             "INSERT INTO notice_decisions \
-             (decision_id, topic_id, signal_key, content_digest, urgency, decision, reason, \
+             (decision_id, topic_id, source_id, signal_key, content_digest, urgency, decision, reason, \
               deliver_after_millis, decided_at_millis) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&decision_id)
         .bind(&input.topic_id)
+        .bind(&input.source_id)
         .bind(&input.signal_key)
         .bind(&input.content_digest[..])
         .bind(urgency_text(input.urgency))
@@ -321,16 +369,17 @@ impl NoticeRepository for SqliteNoticeRepository {
         .await
         .map_err(busy_as_conflict)?;
         tx.commit().await.map_err(busy_as_conflict)?;
-        Ok(true)
+        Ok(GateApplyOutcome::Applied(decision.clone()))
     }
 
     async fn claim_due_notice(
         &self,
         now_millis: i64,
+        quota: Option<QuotaGuard<'_>>,
     ) -> Result<Option<NoticeOperation>, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        let eligible = sqlx::query_as::<_, (String, i64)>(
-            "SELECT i.intent_id, COALESCE(MAX(o.attempt), 0) + 1 \
+        let eligible = sqlx::query_as::<_, (String, i64, String)>(
+            "SELECT i.intent_id, COALESCE(MAX(o.attempt), 0) + 1, i.urgency \
              FROM notice_intents i LEFT JOIN notice_operations o ON o.intent_id = i.intent_id \
              WHERE i.state IN ('queued', 'deferred') \
              AND COALESCE(i.deliver_after_millis, 0) <= ? \
@@ -347,10 +396,60 @@ impl NoticeRepository for SqliteNoticeRepository {
         .fetch_optional(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;
-        let Some((intent_id, attempt)) = eligible else {
+        let Some((intent_id, attempt, intent_urgency)) = eligible else {
             tx.commit().await.map_err(busy_as_conflict)?;
             return Ok(None);
         };
+        if let Some(guard) = quota.filter(|_| intent_urgency == "normal") {
+            let dispatched =
+                count_local_dispatched_in(&mut *tx, now_millis, guard.utc_offset_minutes).await?;
+            if dispatched >= guard.limit {
+                let GateDecision::Deferred {
+                    deliver_after_millis,
+                    ..
+                } = guard.quota_fallback
+                else {
+                    return Err(precondition(
+                        "notice quota fallback must be a deferred decision".to_string(),
+                    ));
+                };
+                let deferred = sqlx::query(
+                    "UPDATE notice_intents SET state = 'deferred', reason = 'daily_quota', \
+                     deliver_after_millis = ?, updated_at_millis = ? \
+                     WHERE intent_id = ? AND state IN ('queued', 'deferred')",
+                )
+                .bind(*deliver_after_millis)
+                .bind(now_millis)
+                .bind(&intent_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?
+                .rows_affected();
+                if deferred != 1 {
+                    return Err(precondition(format!(
+                        "notice intent {intent_id} changed during quota deferral"
+                    )));
+                }
+                let event_id = Self::event_id("notice-quota", &intent_id);
+                let payload =
+                    serde_json::json!({ "intent_id": intent_id, "reason": "daily_quota" })
+                        .to_string();
+                sqlx::query(
+                    "INSERT INTO notice_events \
+                     (event_id, intent_id, operation_id, event_kind, payload, created_at_millis) \
+                     VALUES (?, ?, NULL, 'delivery_deferred_by_quota', ?, ?)",
+                )
+                .bind(&event_id)
+                .bind(&intent_id)
+                .bind(&payload)
+                .bind(now_millis)
+                .execute(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?;
+                tx.commit().await.map_err(busy_as_conflict)?;
+                return Ok(None);
+            }
+        }
         let operation_id = Self::operation_id("notice-op", &intent_id, attempt);
         let idempotency_key = canonical_sha256(&serde_json::json!({
             "attempt": attempt,
@@ -613,12 +712,61 @@ impl NoticeRepository for SqliteNoticeRepository {
     }
 }
 
+fn topic_state(row: Option<(i64, i64, Option<i64>)>) -> Result<TopicState, StorageError> {
+    let Some((salience, ignore_count, last_notice_at_millis)) = row else {
+        return Ok(TopicState {
+            salience: 0,
+            ignore_count: 0,
+            last_notice_at_millis: None,
+        });
+    };
+    Ok(TopicState {
+        salience: u32::try_from(salience)
+            .map_err(|_| corrupted("notice topic salience is invalid"))?,
+        ignore_count: u32::try_from(ignore_count)
+            .map_err(|_| corrupted("notice topic ignore count is invalid"))?,
+        last_notice_at_millis,
+    })
+}
+
+async fn count_local_dispatched_in(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    now_millis: i64,
+    utc_offset_minutes: i32,
+) -> Result<u64, StorageError> {
+    let millis_per_day = 24 * 60 * 60 * 1000;
+    let offset_millis = i64::from(utc_offset_minutes) * 60 * 1000;
+    let local_day = (now_millis + offset_millis).div_euclid(millis_per_day);
+    let day_start = local_day * millis_per_day - offset_millis;
+    let day_end = (local_day + 1) * millis_per_day - offset_millis;
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM notice_operations o \
+         JOIN notice_intents i ON i.intent_id = o.intent_id \
+         WHERE i.urgency = 'normal' AND o.dispatched_at_millis IS NOT NULL \
+         AND o.dispatched_at_millis >= ? AND o.dispatched_at_millis < ?",
+    )
+    .bind(day_start)
+    .bind(day_end)
+    .fetch_one(executor)
+    .await
+    .map_err(busy_as_conflict)?;
+    u64::try_from(count).map_err(|_| corrupted("notice dispatch count is invalid"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{migration_delta_after_second_run, open};
     use super::*;
     use crate::contracts::notices::{NoticeEvidenceType, NoticeReviewOutcome};
     use tempfile::TempDir;
+
+    fn fresh_topic() -> TopicState {
+        TopicState {
+            salience: 0,
+            ignore_count: 0,
+            last_notice_at_millis: None,
+        }
+    }
 
     async fn pool() -> (TempDir, SqlitePool) {
         let temp = TempDir::new().expect("create temporary directory");
@@ -647,40 +795,35 @@ mod tests {
     async fn gate_decision_is_persisted_exactly_once() {
         let (_temp, pool) = pool().await;
         let repository = SqliteNoticeRepository::new(pool);
+        let no_channel = GateDecision::Inbox {
+            reason: crate::contracts::notices::InboxReason::NoChannel,
+        };
         let first = repository
-            .apply_gate_decision(
-                &input(),
-                &GateDecision::Inbox {
-                    reason: crate::contracts::notices::InboxReason::NoChannel,
-                },
-                "digest",
-                100,
-                &TopicState {
-                    salience: 0,
-                    ignore_count: 0,
-                    last_notice_at_millis: None,
-                },
-            )
+            .apply_gate_decision(GateWrite {
+                input: &input(),
+                decision: &no_channel,
+                dedupe_key: "digest",
+                now_millis: 100,
+                topic_before: fresh_topic(),
+                topic_after: fresh_topic(),
+                quota: None,
+            })
             .await
             .expect("apply first decision");
-        assert!(first);
+        assert_eq!(first, GateApplyOutcome::Applied(no_channel.clone()));
         let second = repository
-            .apply_gate_decision(
-                &input(),
-                &GateDecision::Inbox {
-                    reason: crate::contracts::notices::InboxReason::NoChannel,
-                },
-                "digest",
-                101,
-                &TopicState {
-                    salience: 0,
-                    ignore_count: 0,
-                    last_notice_at_millis: None,
-                },
-            )
+            .apply_gate_decision(GateWrite {
+                input: &input(),
+                decision: &no_channel,
+                dedupe_key: "digest",
+                now_millis: 101,
+                topic_before: fresh_topic(),
+                topic_after: fresh_topic(),
+                quota: None,
+            })
             .await
             .expect("apply duplicate decision");
-        assert!(!second);
+        assert_eq!(second, GateApplyOutcome::Duplicate);
         let decisions = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM notice_decisions")
             .fetch_one(&repository.pool)
             .await
@@ -693,27 +836,29 @@ mod tests {
         let (_temp, pool) = pool().await;
         let repository = SqliteNoticeRepository::new(pool);
         repository
-            .apply_gate_decision(
-                &input(),
-                &GateDecision::Notice,
-                "digest",
-                100,
-                &TopicState {
+            .apply_gate_decision(GateWrite {
+                input: &input(),
+                decision: &GateDecision::Notice,
+                dedupe_key: "digest",
+                now_millis: 100,
+                topic_before: fresh_topic(),
+                topic_after: TopicState {
                     salience: 0,
                     ignore_count: 0,
                     last_notice_at_millis: Some(100),
                 },
-            )
+                quota: None,
+            })
             .await
             .expect("queue notice");
         let operation = repository
-            .claim_due_notice(101)
+            .claim_due_notice(101, None)
             .await
             .expect("claim notice")
             .expect("queued notice");
         assert!(
             repository
-                .claim_due_notice(102)
+                .claim_due_notice(102, None)
                 .await
                 .expect("second claim")
                 .is_none()
@@ -736,7 +881,7 @@ mod tests {
             .await
             .expect("submit review");
         let replay = repository
-            .claim_due_notice(105)
+            .claim_due_notice(105, None)
             .await
             .expect("claim after confirmed failure");
         assert!(replay.is_some());

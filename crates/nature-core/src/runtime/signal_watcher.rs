@@ -408,18 +408,17 @@ impl SignalWatcher {
             result = self.repository.commit_poll(source.source_id(), entries, &commit) => result?,
         };
         if let Some(notice_gate) = &self.notice_gate {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return Ok(None),
-                result = notice_gate.process(
+            // The signal batch is already durable. Finish its bounded quiet-gate pass even when
+            // shutdown starts, otherwise the advanced cursor could strand unaudited signals.
+            notice_gate
+                .process(
                     source.source_id(),
                     source.kind,
                     source.urgency,
                     entries,
                     commit.last_polled_at_millis,
-                    &shutdown,
-                ) => result?,
-            };
+                )
+                .await?;
         }
         let counters = source.counters();
         tracing::info!(
