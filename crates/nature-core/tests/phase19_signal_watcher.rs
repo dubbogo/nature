@@ -450,9 +450,13 @@ async fn cancellation_during_commit_discards_the_uncommitted_batch() {
     );
     let shutdown = CancellationToken::new();
     let runner = tokio::spawn(watcher.run(shutdown.clone()));
-    while repository.started.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while repository.started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("repository commit did not start");
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(1), runner)
         .await
