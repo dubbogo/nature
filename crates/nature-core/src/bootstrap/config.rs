@@ -542,12 +542,6 @@ fn defer_entry_error(error: &mut Option<(String, String)>, field: &str, reason: 
     }
 }
 
-fn signal_sources_from_file(
-    path: Option<&OsStr>,
-) -> Result<Vec<SignalSourceSettings>, ConfigError> {
-    signal_config_from_file(path).map(|(sources, _)| sources)
-}
-
 fn signal_config_from_file(
     path: Option<&OsStr>,
 ) -> Result<(Vec<SignalSourceSettings>, QuietGateConfig), ConfigError> {
@@ -1282,12 +1276,13 @@ mod tests {
             "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'",
         )
         .expect("write signal source file");
-        let sources = signal_sources_from_file(Some(path.as_os_str())).expect("load sources");
+        let (sources, _) = signal_config_from_file(Some(path.as_os_str())).expect("load sources");
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].id(), &SignalSourceId::new("docs").expect("id"));
         assert!(
-            signal_sources_from_file(None)
+            signal_config_from_file(None)
                 .expect("unset file")
+                .0
                 .is_empty()
         );
     }
@@ -1296,13 +1291,13 @@ mod tests {
     fn signal_source_file_failures_do_not_leak_the_path() {
         let directory = tempfile::TempDir::new().expect("tempdir");
         let secret = directory.path().join("private-signal-sources.toml");
-        let missing = signal_sources_from_file(Some(secret.as_os_str()))
+        let missing = signal_config_from_file(Some(secret.as_os_str()))
             .expect_err("missing file")
             .to_string();
         assert!(!missing.contains("private-signal-sources"), "{missing}");
 
         std::fs::write(&secret, [0xff, 0xfe]).expect("write non-UTF-8 file");
-        let invalid = signal_sources_from_file(Some(secret.as_os_str()))
+        let invalid = signal_config_from_file(Some(secret.as_os_str()))
             .expect_err("non-UTF-8 file")
             .to_string();
         assert!(invalid.contains("UTF-8"), "{invalid}");
