@@ -159,8 +159,21 @@ fn is_aws_key_byte(byte: u8) -> bool {
     byte.is_ascii_uppercase() || byte.is_ascii_digit()
 }
 
+/// Any byte that is part of a whitespace/separator delimited value.
+fn is_value_byte(byte: u8) -> bool {
+    !byte.is_ascii_whitespace() && !matches!(byte, b'&' | b',' | b';' | b'"' | b'?')
+}
+
 fn is_sk_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// True when `start` is at the beginning of the text or after a character that is not a letter,
+/// digit, `_` or `-`, so `task-<uuid>` is not mistaken for an `sk-` key.
+fn starts_at_word(text: &str, start: usize) -> bool {
+    text[..start].chars().next_back().is_none_or(|character| {
+        !character.is_alphanumeric() && character != '_' && character != '-'
+    })
 }
 
 /// Replaces credential shapes with [`CREDENTIAL_MARKER`].
@@ -205,7 +218,13 @@ fn strip_credentials(text: &str) -> String {
                 .take_while(|character| character.is_ascii_whitespace())
                 .map(char::len_utf8)
                 .sum::<usize>();
-        if value_start > after_scheme && !text[value_start..].starts_with(is_separator) {
+        // A credential is `Bearer` at a word start followed by a token of at least 8 key
+        // characters; prose such as "the bearer of bad news" is left alone.
+        let is_credential = starts_at_word(text, start)
+            && value_start > after_scheme
+            && key_body_end(text, value_start, 8, false, is_value_byte)
+                .is_some_and(|end| end == value_end(text, value_start));
+        if is_credential {
             let end = value_end(text, value_start);
             ranges.push((start, end));
             search_from = end;
@@ -224,7 +243,9 @@ fn strip_credentials(text: &str) -> String {
         while let Some(position) = text[search_from..].find(prefix) {
             let start = search_from + position;
             let body_start = start + prefix.len();
-            match key_body_end(text, body_start, len, exact, is_key) {
+            match key_body_end(text, body_start, len, exact, is_key)
+                .filter(|_| starts_at_word(text, start))
+            {
                 Some(end) => {
                     ranges.push((start, end));
                     search_from = end;
@@ -306,7 +327,7 @@ mod tests {
     #[test]
     fn strips_assignments_headers_bearer_keys_and_pem() {
         assert_eq!(
-            strip_credentials("token=abc123 Bearer xyz.pqr AKIAIOSFODNN7EXAMPLE"),
+            strip_credentials("token=abc123 Bearer xyz.pqr-1234 AKIAIOSFODNN7EXAMPLE"),
             "[credential] [credential] [credential]"
         );
         assert_eq!(
@@ -320,7 +341,7 @@ mod tests {
             "[credential] [credential] [credential] [credential]"
         );
         assert_eq!(
-            strip_credentials("bearer\tabc sk-abcdefghij0123456789 tail"),
+            strip_credentials("bearer	abcdefghijklmnopqrst sk-abcdefghij0123456789 tail"),
             "[credential] [credential] tail"
         );
         assert_eq!(
@@ -339,7 +360,13 @@ mod tests {
             strip_credentials("tokenizer=1 sk-short task bearer"),
             "tokenizer=1 sk-short task bearer"
         );
-        assert_eq!(strip_credentials("bearer sk-short"), "[credential]");
+        // No left word boundary and no long token: prose stays intact.
+        assert_eq!(
+            strip_credentials(
+                "task-01a28390-932f-7402-a647-abe49629cd3f the bearer of bad news forbearer x"
+            ),
+            "task-01a28390-932f-7402-a647-abe49629cd3f the bearer of bad news forbearer x"
+        );
         assert_eq!(
             strip_credentials("AKIAIOSFODNN7EXAMPLEX"),
             "AKIAIOSFODNN7EXAMPLEX"

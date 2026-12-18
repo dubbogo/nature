@@ -229,12 +229,12 @@ fn logs_never_contain_headline() {
         while let Some(start) = rest.find("tracing::") {
             let invocation = &rest[start..];
             let end = invocation.find(");").expect("macro invocation ends");
-            let invocation = &invocation[..end];
             assert!(
-                !invocation.contains("headline"),
-                "log statement must not carry the headline: {invocation}"
+                !invocation[..end].contains("headline"),
+                "log statement must not carry the headline: {}",
+                &invocation[..end]
             );
-            rest = &invocation[end..];
+            rest = &invocation[end + 2..];
         }
     }
 }
