@@ -168,7 +168,7 @@ fn check_target(url: &Url) -> Result<(), TargetDefect> {
 }
 
 /// One HTTPS request the adapter hands to the transport.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FeedRequest {
     /// Absolute, already validated URL.
     pub url: Url,
@@ -176,6 +176,16 @@ pub struct FeedRequest {
     pub etag: Option<String>,
     /// `Last-Modified` to send as `If-Modified-Since`.
     pub last_modified: Option<String>,
+}
+
+impl std::fmt::Debug for FeedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL and the validators may be sensitive; only their presence is printable.
+        f.debug_struct("FeedRequest")
+            .field("has_etag", &self.etag.is_some())
+            .field("has_last_modified", &self.last_modified.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Body chunks of a response; dropping the stream aborts the read.
@@ -859,6 +869,11 @@ mod tests {
             );
         }
         assert!(FeedSourceConfig::new("releases", "https://93.184.216.34/feed.json", None).is_ok());
+        // `Url` drops an empty userinfo at parse time, so nothing is ever sent for it.
+        let empty_userinfo =
+            FeedSourceConfig::new("releases", "https://@feeds.example.com/feed.json", None)
+                .unwrap();
+        assert_eq!(empty_userinfo.feed_url(), FEED_URL);
         for (bad, reason) in [
             (
                 "https://user:pw@feeds.example.com/feed.json",
@@ -904,6 +919,14 @@ mod tests {
         assert_eq!(config.max_body_bytes(), 2);
         let debug = format!("{config:?}");
         assert!(debug.contains("releases") && !debug.contains("feeds.example.com"));
+        let request = FeedRequest {
+            url: config.feed_url.clone(),
+            etag: Some("\"secret-etag\"".to_string()),
+            last_modified: None,
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("has_etag: true") && !debug.contains("secret"));
+        assert!(!debug.contains("feeds.example.com"));
     }
 
     #[tokio::test]
