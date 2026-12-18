@@ -172,7 +172,10 @@ impl Composition {
 
 /// Builds the runtime from configuration.
 pub fn build(config: &Config) -> Composition {
-    let registry = build_registry(config);
+    build_with_registry(config, build_registry(config))
+}
+
+fn build_with_registry(config: &Config, registry: EngineRegistry) -> Composition {
     let routing = config.routing().clone();
     let fallback = config.fallback().clone();
     let engine_ids = registry.ids().into_iter().map(str::to_string).collect();
@@ -213,7 +216,20 @@ pub async fn build_persistent(
     ),
     crate::contracts::errors::StorageError,
 > {
-    let mut composition = build(config);
+    build_persistent_with_registry(config, build_registry(config)).await
+}
+
+async fn build_persistent_with_registry(
+    config: &Config,
+    registry: EngineRegistry,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    let mut composition = build_with_registry(config, registry);
     let signal_sources = build_signal_sources(config)?;
     let signal_timing = WatcherTiming::new(config.signal_poll_interval()).map_err(|error| {
         crate::contracts::errors::StorageError::PreconditionFailed {
@@ -539,5 +555,172 @@ impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueStat
 
     fn capacity(&self) -> [u64; 3] {
         [4, 2, 1]
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::contracts::errors::{AgentError, ToolError};
+    use crate::contracts::events::AgentEvent;
+    use crate::contracts::models::EffortTier;
+    use crate::contracts::ports::{
+        AgentSession, SessionOptions, ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    };
+    use crate::contracts::signals::{SignalRepository, SignalSourceId};
+
+    struct ProbeTool {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for ProbeTool {
+        async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: request.arguments_json.clone(),
+            })
+        }
+    }
+
+    struct ProbeEngine {
+        calls: Arc<AtomicUsize>,
+        tool: Arc<ProbeTool>,
+    }
+
+    #[async_trait]
+    impl AgentEnginePort for ProbeEngine {
+        fn id(&self) -> &str {
+            "llm:signal-probe"
+        }
+
+        async fn create_session(
+            &self,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn AgentSession>, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ProbeSession {
+                calls: self.calls.clone(),
+                tool: self.tool.clone(),
+            }))
+        }
+
+        async fn health_check(&self) -> Result<(), AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ProbeSession {
+        calls: Arc<AtomicUsize>,
+        tool: Arc<ProbeTool>,
+    }
+
+    #[async_trait]
+    impl AgentSession for ProbeSession {
+        fn session_id(&self) -> &str {
+            "signal-probe-session"
+        }
+
+        async fn prompt(
+            &self,
+            input: String,
+            event_tx: mpsc::Sender<AgentEvent>,
+        ) -> Result<String, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.tool
+                .execute(&ToolCallRequest {
+                    call_id: "probe".to_string(),
+                    normalized_name: "probe.call".to_string(),
+                    arguments_json: "{}".to_string(),
+                })
+                .await
+                .map_err(|error| AgentError::Protocol {
+                    reason: error.to_string(),
+                })?;
+            let _ = event_tx.send(AgentEvent::Completed).await;
+            Ok(input)
+        }
+
+        async fn set_effort(&self, _tier: EffortTier) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn cancel(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_poll_never_calls_an_engine_or_tool() {
+        let data_directory = tempfile::TempDir::new().expect("tempdir");
+        let root = tempfile::TempDir::new().expect("root");
+        std::fs::write(root.path().join("entry.txt"), "external change").expect("write input");
+        let toml = format!(
+            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='{}'",
+            root.path().display()
+        );
+        let config = Config::new(data_directory.path())
+            .with_signal_sources_toml(&toml)
+            .expect("configuration");
+        let engine_calls = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(ProbeTool {
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = EngineRegistry::new();
+        registry
+            .register(Arc::new(ProbeEngine {
+                calls: engine_calls.clone(),
+                tool: tool.clone(),
+            }))
+            .expect("probe engine");
+        let (mut composition, _publisher) = build_persistent_with_registry(&config, registry)
+            .await
+            .expect("persistent composition");
+        let service = composition
+            .service()
+            .expect("service")
+            .with_shutdown_timeout(Duration::from_secs(2))
+            .expect("shutdown timeout");
+        let shutdown = CancellationToken::new();
+        let server =
+            tokio::spawn(service.serve("127.0.0.1:0".parse().expect("bind"), shutdown.clone()));
+        let pool = crate::adapters::storage::sqlite::open(&config.database_path())
+            .await
+            .expect("open database");
+        let repository = SqliteSignalRepository::new(pool);
+        let source_id = SignalSourceId::new("docs").expect("source id");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = repository
+                    .load_state(&source_id)
+                    .await
+                    .expect("load signal state");
+                if state.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("signal was not persisted");
+        assert_eq!(engine_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("bounded service shutdown")
+            .expect("server task")
+            .expect("service shutdown");
     }
 }
