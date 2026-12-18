@@ -280,6 +280,7 @@ Session 存活、失败 Turn 历史回滚；`reasoning_effort` 能力协商。
 当前状态：Phase 18 验收已通过；契约由 RFC 0229 及其修订固定（Issue #219，PR #229、#230）。
 实现按堆叠顺序推进：#231（契约 + 存储 + 门禁升到 Phase 19）→ #232（目录 Adapter）与
 #233（Feed Adapter）并行 → #234（SignalWatcher + 装配）。验收证据记录在各 Issue 关闭评论。
+进度：#231 已合并（PR #235）。
 
 - 先提交中英双语 RFC，固定目录/Feed 信号模型、SSRF 边界、游标与 0-Token 证明方式。
 - RFC 0229 的决定：信号键为 source + 条目标识 + 内容摘要；目录每次轮询重算摘要、不跟随

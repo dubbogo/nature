@@ -11,5 +11,6 @@ pub mod http;
 pub mod mcp;
 pub mod memory;
 pub mod sandbox;
+pub mod signals;
 pub mod storage;
 pub mod worktree;

@@ -1799,7 +1799,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host Audit HTTP Transport | 现有 Axum | Phase 17（仅暴露 Phase 16 审计投影；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Runtime Closure | 现有 Tokio / Axum / SQLite | Phase 18（优先复用现有依赖；补齐 Outbox、审批恢复、SSE、监控与 trusted-host 路由的生产装配） |
-| 0-Token Signal Ingestion | 现有 Tokio / Reqwest / SQLite | Phase 19（目录与 Feed 信号源；如现有 HTTP Client 能满足则不新增依赖） |
+| 0-Token Signal Ingestion | 现有 Tokio / Reqwest / SQLite | Phase 19（目录与 Feed 信号源；不新增 crate，`Cargo.lock` 不变；仅显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs`（Unix 目录源，Windows 例外见 RFC 0229 A3）） |
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / restricted process / approval contracts | Phase 21（L1/L2/L3；默认不允许 L3 自动合并，不新增隐式代码修改权） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
