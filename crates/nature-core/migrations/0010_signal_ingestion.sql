@@ -15,9 +15,8 @@ CREATE TABLE external_signals (
 
 -- One row per source. `kind`, `root` and `feed_url` let startup detect a reconfigured source and
 -- reset its polling state (RFC 0229 A6); the CHECK keeps every kind-specific column consistent,
--- so a row can always be represented by a valid `SignalCommit`. The one exception is the feed
--- body digest: a row written while a reconfiguration is applied has none until the next
--- unconditional poll, exactly like a source that has never committed.
+-- so a row can always be represented by a valid `SignalCommit`. A reconfigured source has no
+-- row at all until its first poll commits (RFC 0229 A6), so no transitional state exists.
 CREATE TABLE signal_source_state (
     source_id            TEXT PRIMARY KEY,
     kind                 TEXT    NOT NULL CHECK (kind IN ('directory', 'feed')),
@@ -33,7 +32,7 @@ CREATE TABLE signal_source_state (
         (kind = 'directory' AND root IS NOT NULL AND feed_url IS NULL
             AND etag IS NULL AND last_modified IS NULL AND body_digest IS NULL)
         OR (kind = 'feed' AND root IS NULL AND feed_url IS NOT NULL
-            AND resume_after IS NULL)
+            AND resume_after IS NULL AND body_digest IS NOT NULL)
     )
 );
 

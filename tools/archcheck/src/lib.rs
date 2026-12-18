@@ -771,8 +771,9 @@ const PHASE_SCOPES: &[PhaseScope] = &[
     },
     PhaseScope {
         phase: 19,
-        // Phase 19 (0-Token signal ingestion, RFC 0229) adds no crate: it only turns two already
-        // active features into explicit declarations (`tokio/net`, `rustix/fs` on Unix).
+        // Phase 19 (0-Token signal ingestion, RFC 0229) adds no crate. Its adapters only enable
+        // features of crates already listed here (`tokio/net`, `rustix/fs` on Unix); features are
+        // not part of this allowlist, which judges crate names.
         deps: &[
             "tokio",
             "tokio-util",

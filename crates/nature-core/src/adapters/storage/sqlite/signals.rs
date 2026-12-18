@@ -394,6 +394,15 @@ mod tests {
                 Some("https://example.com/feed.json"),
                 feed_body.clone(),
             ),
+            (
+                "feed without a body digest",
+                "feed",
+                None,
+                None,
+                None,
+                Some("https://example.com/feed.json"),
+                None,
+            ),
         ] {
             let result = sqlx::query(insert)
                 .bind("mixed")
