@@ -94,23 +94,29 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
   确认它是目录且不是符号链接 / 重解析点，然后把该句柄作为整个生命周期的遍历锚点；
   启动失败即 `InvalidConfig`。祖先不做限制，因为部分系统的临时目录本身就位于符号
   链接之下。启动后不再按路径重新打开 `root`，所以不存在“检查与打开之间被替换”的窗口。
-- **按句柄、不按路径打开**：每个条目都相对父目录句柄以“不跟随”语义打开
-  （Unix：`openat` + `O_NOFOLLOW`；Windows：`FILE_FLAG_OPEN_REPARSE_POINT`），然后在
-  **已打开的句柄**上确认类型：不是目录且不是普通文件（符号链接、junction / 其他
-  重解析点、FIFO、socket、设备）即计为 `skipped_symlink` 或 `skipped_special` 并关闭。
-  校验与读取针对同一个已打开对象，所以“检查之后、读取之前被换成符号链接”的竞态
-  不可利用；被替换成指向根外的符号链接会在 `openat` 处以 `ELOOP` 失败。
-- 只处理**普通文件**。FIFO、socket、设备文件在任何读取之前被拒绝，因此读取不会无限期
-  阻塞，§4 的退出上界才成立。
+- **先判类型，再按句柄打开**：每个条目先相对父目录句柄取“不跟随”的元数据
+  （Unix：`fstatat(AT_SYMLINK_NOFOLLOW)`；Windows：不解析重解析点的属性查询）。
+  只有元数据表明是普通文件才会被打开，而且同样相对父目录句柄以“不跟随”语义打开
+  （Unix：`openat` + `O_NOFOLLOW`；Windows：`FILE_FLAG_OPEN_REPARSE_POINT`），随后在
+  **已打开的句柄**上再次确认它是普通文件，不是则关闭并计为 `skipped_special`。
+  符号链接、junction / 其他重解析点、FIFO、socket、设备文件**从不被打开**：打开 FIFO
+  本身就可能阻塞，所以不能靠“打开后再看类型”来排除它们。
+  被替换成指向根外的符号链接会在 `openat` 处以 `ELOOP` 失败；元数据与读取之间的
+  类型替换由句柄上的二次确认兜住，所以“检查之后、读取之前被替换”的竞态不可利用。
+- 只处理**普通文件**。因为特殊文件从不被打开、普通文件的读取有大小上限，读取不会
+  无限期阻塞，§4 的退出上界才成立。
 - 预算：每次轮询最多 10,000 个文件、单文件最多 1 MiB、合计最多 64 MiB；三个上限均可
   配置。超限文件计为 `skipped_too_large`，不产生信号。预算耗尽时本次轮询返回
   `Changed { budget_exhausted: true, .. }`：已处理文件的信号与文件状态照常提交，
   `cursor.resume_after` 记录最后一个已处理的相对路径，下次轮询从排序在其后的第一个
   条目继续，不会每次都从清单头部重新消耗预算。
+  续扫只处理其后的条目并随后清空 `resume_after`；**再下一次轮询一定是从头开始的完整扫描**。
 - 游标：`value` 为当前文件清单（排序后的相对路径）的 SHA-256；SQLite 另存每个文件的
   `(rel_path, mtime_millis, len, digest)` 状态。每次轮询对清单内的文件**都重新计算
   摘要**，不依赖 mtime + 长度判断变化，所以“mtime 相同、内容不同”必然被识别。
-  续扫期间 `value` 取上一轮提交的清单摘要，整轮扫描完成后才更新。
+  `value` 只用于清理：完整扫描完成后，`signal_source_files` 里不在清单中的行被删除。
+  变化检测从不依赖 `value` 跳过哈希，所以续扫点之前在两次轮询之间发生的修改或新建
+  不会被漏掉，只是推迟到下一次完整扫描才被发现，上界是一个轮询周期。
 - 条目键为相对路径（`/` 分隔、UTF-8）。首次轮询没有游标，当前所有非空文件各产生一条
   信号作为基线。文件被删除不产生任何事实；同名重建时摘要相同则被去重，不同则产生
   一条新信号。内容为空的文件不产生信号。
@@ -210,6 +216,7 @@ CREATE TABLE signal_source_state (
   cursor_value TEXT NOT NULL,
   etag         TEXT,
   last_modified TEXT,
+  resume_after TEXT,
   body_digest  BLOB,
   last_polled_at_millis INTEGER NOT NULL
 );
@@ -223,7 +230,8 @@ CREATE TABLE signal_source_files (
 
 Port `SignalRepository::commit_poll(source_id, signals, cursor_state)` 在一个
 `BEGIN IMMEDIATE` 事务内插入信号（`ON CONFLICT DO NOTHING`）并替换源状态与文件状态，
-返回新插入条数。信号与游标同事务提交：重启后要么都生效，要么都不生效，不会重复生成
+返回新插入条数。`resume_after` 随游标在同一事务里写入与清空，所以重启后续扫位置不丢。
+信号与游标同事务提交：重启后要么都生效，要么都不生效，不会重复生成
 已确认信号，也不会丢失已写入的信号。查询全部为运行期查询，`.sqlx/` 保持为空，与
 Phase 4 以来的做法一致。
 
@@ -273,6 +281,7 @@ Phase 4 以来的做法一致。
 | 特殊文件 | `fifo_entry_is_skipped_without_blocking`（`cfg(unix)`） |
 | 超限文件 | `oversized_file_is_skipped_without_signal` |
 | 预算续扫 | `budget_exhaustion_resumes_after_last_processed_file` |
+| 续扫点之前的修改 | `change_before_continuation_point_is_detected_on_next_full_pass` |
 | 删除 / 重建 | `recreated_same_content_is_deduplicated`；`recreated_new_content_is_new_signal` |
 | 相同 mtime 不同内容 | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |

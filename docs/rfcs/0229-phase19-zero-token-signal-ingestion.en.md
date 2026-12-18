@@ -103,26 +103,35 @@ guarantees that "which content changed" is identified without duplicates.
   `InvalidConfig`. Ancestors are not restricted because temporary directories on some systems live
   below a symlink. `root` is never re-opened by path after startup, so there is no window in which
   it can be replaced between the check and the open.
-- **Open by handle, never by path**: every entry is opened relative to its parent directory handle
-  with no-follow semantics (Unix: `openat` + `O_NOFOLLOW`; Windows: `FILE_FLAG_OPEN_REPARSE_POINT`),
-  and the type is then confirmed **on the opened handle**: anything that is neither a directory nor
-  a regular file (symlink, junction or other reparse point, FIFO, socket, device) is counted as
-  `skipped_symlink` or `skipped_special` and closed. Validation and reading target the same opened
-  object, so a "swapped for a symlink after the check" race is not exploitable; an entry replaced
-  by a symlink pointing outside the root fails at `openat` with `ELOOP`.
-- Only **regular files** are processed. FIFOs, sockets and device files are rejected before any
-  read, so a read can never block indefinitely and the exit bound in §4 holds.
+- **Check the type first, then open by handle**: for every entry the adapter first takes no-follow
+  metadata relative to the parent directory handle (Unix: `fstatat(AT_SYMLINK_NOFOLLOW)`;
+  Windows: an attribute query that does not resolve reparse points). Only an entry whose metadata
+  says "regular file" is opened, again relative to the parent directory handle with no-follow
+  semantics (Unix: `openat` + `O_NOFOLLOW`; Windows: `FILE_FLAG_OPEN_REPARSE_POINT`), and the
+  opened handle is then confirmed **again** to be a regular file; otherwise it is closed and
+  counted as `skipped_special`. Symlinks, junctions / other reparse points, FIFOs, sockets and
+  device files are **never opened**: opening a FIFO can block by itself, so they cannot be ruled
+  out by "open, then look at the type". An entry replaced by a symlink pointing outside the root
+  fails at `openat` with `ELOOP`; a type swap between the metadata check and the read is caught
+  by the second check on the handle, so a "swapped after the check" race is not exploitable.
+- Only **regular files** are processed. Because special files are never opened and regular-file
+  reads are size-capped, a read can never block indefinitely and the exit bound in §4 holds.
 - Budget: at most 10,000 files, 1 MiB per file and 64 MiB in total per poll; all three limits are
   configurable. A file above the per-file limit is counted as `skipped_too_large` and yields no
   signal. When the budget is exhausted the poll returns `Changed { budget_exhausted: true, .. }`:
   the signals and file state of the processed files are committed, `cursor.resume_after` records
   the last processed relative path, and the next poll continues at the first entry sorted after
   it, instead of spending the budget on the head of the manifest every time.
+  The continuation processes only the entries after that point and then clears `resume_after`;
+  **the poll after the continuation is always a full scan from the beginning**.
 - Cursor: `value` is the SHA-256 of the current file manifest (sorted relative paths); SQLite
   additionally stores `(rel_path, mtime_millis, len, digest)` per file. Every poll recomputes
   the digest of every file in the manifest instead of trusting mtime + length, so "same mtime,
-  different content" is always detected. While a continuation is pending, `value` keeps the
-  manifest digest of the last committed full scan and is updated only when a full scan completes.
+  different content" is always detected. `value` is used for cleanup only: after a full scan
+  completes, rows of `signal_source_files` that are no longer in the manifest are deleted.
+  Change detection never uses `value` to skip hashing, so an edit or a new file before the
+  continuation point between two polls is not lost; it is only delayed until the next full scan,
+  bounded by one poll interval.
 - The entry key is the relative path (`/`-separated, UTF-8). The first poll has no cursor, so
   every current non-empty file yields one signal as the baseline. Deleting a file produces no
   fact; when a file is recreated under the same name, an identical digest is deduplicated and a
@@ -234,6 +243,7 @@ CREATE TABLE signal_source_state (
   cursor_value TEXT NOT NULL,
   etag         TEXT,
   last_modified TEXT,
+  resume_after TEXT,
   body_digest  BLOB,
   last_polled_at_millis INTEGER NOT NULL
 );
@@ -247,7 +257,9 @@ CREATE TABLE signal_source_files (
 
 The port `SignalRepository::commit_poll(source_id, signals, cursor_state)` inserts the signals
 (`ON CONFLICT DO NOTHING`) and replaces the source and file state inside one `BEGIN IMMEDIATE`
-transaction, returning the number of newly inserted rows. Signals and cursor commit together:
+transaction, returning the number of newly inserted rows. `resume_after` is written and cleared
+with the cursor in the same transaction, so the continuation point survives a restart. Signals
+and cursor commit together:
 after a restart either both are in effect or neither, so an acknowledged signal is never generated
 twice and a written signal is never lost. All queries are run-time queries, `.sqlx/` stays empty,
 as it has since Phase 4.
@@ -302,6 +314,7 @@ controllable clock, never waiting on production intervals:
 | Special files | `fifo_entry_is_skipped_without_blocking` (`cfg(unix)`) |
 | Oversized file | `oversized_file_is_skipped_without_signal` |
 | Budget continuation | `budget_exhaustion_resumes_after_last_processed_file` |
+| Change before the continuation point | `change_before_continuation_point_is_detected_on_next_full_pass` |
 | Delete / recreate | `recreated_same_content_is_deduplicated`; `recreated_new_content_is_new_signal` |
 | Same mtime, different content | `same_mtime_different_content_is_detected` |
 | Feed 304 | `not_modified_is_unchanged` |
