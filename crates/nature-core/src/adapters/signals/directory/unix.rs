@@ -1,0 +1,472 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unix directory source (Linux and macOS, RFC 0229 A2).
+
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use sha2::{Digest, Sha256};
+
+use async_trait::async_trait;
+
+use super::{DirectoryLimits, ScanCounters};
+use crate::contracts::signals::{
+    ExternalSignal, SignalFileState, SignalSourceError, SignalSourceId, SignalSourcePort,
+    SourceCursor, SourcePoll,
+};
+use crate::kernel::signal_headline::sanitise_headline;
+
+/// A directory signal source; construction opens and validates the root.
+#[derive(Debug)]
+pub struct DirectorySource {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    source_id: SignalSourceId,
+    root: String,
+    limits: DirectoryLimits,
+    anchor: OwnedFd,
+    counters: Mutex<ScanCounters>,
+}
+
+impl DirectorySource {
+    /// The canonical root text persisted in `signal_source_state.root` (A6).
+    pub fn root(&self) -> &str {
+        &self.inner.root
+    }
+
+    /// The configured limits.
+    pub fn limits(&self) -> &DirectoryLimits {
+        &self.inner.limits
+    }
+
+    /// Counters of the most recent scan.
+    pub fn counters(&self) -> ScanCounters {
+        *self.inner.counters.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl SignalSourcePort for DirectorySource {
+    /// Convenience wrapper over [`Self::scan`]; the watcher uses `scan` directly so it owns
+    /// the blocking task's `JoinHandle` (RFC 0229 §4).
+    async fn poll(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
+        let source = self.clone();
+        let cursor = cursor.cloned();
+        tokio::task::spawn_blocking(move || source.scan(cursor.as_ref()))
+            .await
+            .map_err(|_| SignalSourceError::Cancelled)?
+    }
+}
+
+/// Configuration of one directory source.
+pub struct DirectorySourceConfig {
+    source_id: SignalSourceId,
+    root: PathBuf,
+    limits: DirectoryLimits,
+}
+
+impl std::fmt::Debug for DirectorySourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The root may be sensitive; only the validated identifier is printable.
+        f.debug_struct("DirectorySourceConfig")
+            .field("id", &self.source_id)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+fn invalid(field: &'static str, reason: &str) -> SignalSourceError {
+    SignalSourceError::InvalidConfig {
+        field,
+        reason: reason.to_string(),
+    }
+}
+
+impl DirectorySourceConfig {
+    /// Validates the configuration and opens the root (RFC 0229 §2, A6).
+    ///
+    /// `root` must be absolute. Its ancestors are resolved (`std::fs::canonicalize`), the final
+    /// component is kept and rejected when it is a symlink, and the result is opened once with
+    /// `O_NOFOLLOW | O_DIRECTORY`; the handle anchors every later read. Failures name `root`
+    /// or a limit field, never the path.
+    pub fn new(
+        source_id: &str,
+        root: &str,
+        limits: DirectoryLimits,
+    ) -> Result<Self, SignalSourceError> {
+        let source_id = SignalSourceId::new(source_id)?;
+        limits.validate()?;
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err(invalid("root", "must be an absolute path"));
+        }
+        // Ancestors are resolved; the final component is kept for the no-follow open.
+        let canonical = match (root.parent(), root.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                let parent = std::fs::canonicalize(parent)
+                    .map_err(|_| invalid("root", "ancestors cannot be resolved"))?;
+                parent.join(name)
+            }
+            _ => root.clone(),
+        };
+        let metadata = std::fs::symlink_metadata(&canonical)
+            .map_err(|_| invalid("root", "cannot be inspected"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(invalid("root", "final component must not be a symlink"));
+        }
+        if canonical.to_str().is_none() {
+            return Err(invalid("root", "must be valid UTF-8"));
+        }
+        Ok(Self {
+            source_id,
+            root: canonical,
+            limits,
+        })
+    }
+
+    /// Opens the root handle and builds the source.
+    pub fn build(self) -> Result<DirectorySource, SignalSourceError> {
+        let anchor = rustix::fs::open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| invalid("root", "cannot be opened without following symlinks"))?;
+        let root = self.root.to_str().unwrap_or_default().to_string();
+        Ok(DirectorySource {
+            inner: Arc::new(Inner {
+                source_id: self.source_id,
+                root,
+                limits: self.limits,
+                anchor,
+                counters: Mutex::new(ScanCounters::default()),
+            }),
+        })
+    }
+}
+
+impl Clone for DirectorySource {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// One regular-file candidate collected during enumeration.
+struct Candidate {
+    rel_path: String,
+    parent: String,
+    name: CString,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_millis: i64,
+}
+
+impl DirectorySource {
+    /// Blocking scan entry point; the caller owns the blocking task (RFC 0229 §4).
+    ///
+    /// Returns `Changed { budget_exhausted: true, .. }` with `resume_after` set to the last
+    /// processed relative path when a read budget runs out; the next poll continues after that
+    /// point, and the poll after a finished continuation is a full scan again. Enumeration
+    /// beyond `max_dir_entries_per_poll` or `max_depth` is `TooLarge` and commits nothing.
+    pub fn scan(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
+        let resume_after = cursor.and_then(|cursor| cursor.resume_after.clone());
+        let mut counters = ScanCounters::default();
+        let mut candidates = Vec::new();
+        self.enumerate(&mut candidates, &mut counters)?;
+        // Byte order of the relative path, without locale, case folding or normalisation (A2).
+        candidates.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
+
+        let mut signals = Vec::new();
+        let mut files = Vec::new();
+        let mut manifest = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut budget_exhausted = false;
+        let mut last_processed: Option<String> = None;
+        let mut parents = ParentCache::default();
+
+        for (index, candidate) in candidates.iter().enumerate() {
+            if resume_after
+                .as_deref()
+                .is_some_and(|point| candidate.rel_path.as_str() <= point)
+            {
+                continue;
+            }
+            if counters.files_read >= self.inner.limits.max_files_per_poll
+                || total_bytes >= self.inner.limits.max_total_bytes
+            {
+                budget_exhausted = true;
+                break;
+            }
+            match self.read_candidate(candidate, &mut parents, &mut counters)? {
+                Some((digest, bytes)) => {
+                    total_bytes += bytes;
+                    counters.files_read += 1;
+                    manifest.push(candidate.rel_path.as_str());
+                    files.push(SignalFileState {
+                        rel_path: candidate.rel_path.clone(),
+                        mtime_millis: candidate.mtime_millis,
+                        len: candidate.len as i64,
+                        digest,
+                    });
+                    if candidate.len > 0 {
+                        signals.push(ExternalSignal {
+                            source_id: self.inner.source_id.clone(),
+                            key: candidate.rel_path.clone(),
+                            content_digest: digest,
+                            headline: sanitise_headline(
+                                candidate.name.to_str().unwrap_or_default(),
+                            ),
+                            observed_at_millis: epoch_millis(),
+                        });
+                    }
+                    last_processed = Some(candidate.rel_path.clone());
+                }
+                None => {
+                    // Skipped entries do not consume the read budget and never move the
+                    // continuation point: the leg must stay placeable by the repository.
+                }
+            }
+            if index + 1 == candidates.len() {
+                break;
+            }
+        }
+        *self.inner.counters.lock().unwrap() = counters;
+
+        let manifest_digest = Sha256::digest(manifest.join("\n").as_bytes());
+        let cursor = SourceCursor {
+            value: manifest_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            resume_after: if budget_exhausted {
+                last_processed
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        if signals.is_empty() && !budget_exhausted {
+            return Ok(SourcePoll::Unchanged { cursor, files });
+        }
+        Ok(SourcePoll::Changed {
+            cursor,
+            entries: signals,
+            budget_exhausted,
+            files,
+        })
+    }
+
+    /// Walks the whole tree from the anchor with handle-relative, no-follow opens.
+    fn enumerate(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        counters: &mut ScanCounters,
+    ) -> Result<(), SignalSourceError> {
+        let mut pending: VecDeque<(String, OwnedFd, usize)> = VecDeque::new();
+        let root = duplicate(&self.inner.anchor).map_err(|_| SignalSourceError::Transport {
+            reason: "root handle cannot be duplicated".to_string(),
+        })?;
+        pending.push_back((String::new(), root, 0));
+        let mut entries_seen = 0usize;
+
+        while let Some((prefix, directory, depth)) = pending.pop_front() {
+            let mut listing =
+                Dir::read_from(&directory).map_err(|_| SignalSourceError::Transport {
+                    reason: "directory listing failed".to_string(),
+                })?;
+            for entry in listing.by_ref() {
+                let entry = entry.map_err(|_| SignalSourceError::Transport {
+                    reason: "directory listing failed".to_string(),
+                })?;
+                entries_seen += 1;
+                if entries_seen > self.inner.limits.max_dir_entries_per_poll {
+                    return Err(SignalSourceError::TooLarge {
+                        reason: "directory entries exceed max_dir_entries_per_poll".to_string(),
+                    });
+                }
+                let name = entry.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                let Some(name_text) = name.to_str().ok() else {
+                    counters.skipped_non_utf8_name += 1;
+                    continue;
+                };
+                let rel_path = if prefix.is_empty() {
+                    name_text.to_string()
+                } else {
+                    format!("{prefix}/{name_text}")
+                };
+                let stat = match rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(_) => {
+                        counters.skipped_special += 1;
+                        continue;
+                    }
+                };
+                match FileType::from_raw_mode(stat.st_mode) {
+                    FileType::RegularFile => candidates.push(Candidate {
+                        rel_path,
+                        parent: prefix.clone(),
+                        name: name.to_owned(),
+                        dev: stat.st_dev,
+                        ino: stat.st_ino,
+                        len: stat.st_size.max(0) as u64,
+                        mtime_millis: stat_millis(&stat),
+                    }),
+                    FileType::Directory => {
+                        if depth + 1 > self.inner.limits.max_depth {
+                            return Err(SignalSourceError::TooLarge {
+                                reason: "directory depth exceeds max_depth".to_string(),
+                            });
+                        }
+                        match open_child(&directory, name, OFlags::DIRECTORY) {
+                            Ok(child) => pending.push_back((rel_path, child, depth + 1)),
+                            Err(_) => counters.skipped_special += 1,
+                        }
+                    }
+                    // Symlinks, sockets, FIFOs and devices are never opened.
+                    _ => counters.skipped_special += 1,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens one candidate relative to its parent handle and reads it when the identity holds.
+    fn read_candidate(
+        &self,
+        candidate: &Candidate,
+        parents: &mut ParentCache,
+        counters: &mut ScanCounters,
+    ) -> Result<Option<([u8; 32], u64)>, SignalSourceError> {
+        if candidate.len > self.inner.limits.max_file_bytes {
+            counters.skipped_too_large += 1;
+            return Ok(None);
+        }
+        let parent = match parents.open(&self.inner.anchor, &candidate.parent) {
+            Ok(parent) => parent,
+            Err(_) => {
+                counters.skipped_special += 1;
+                return Ok(None);
+            }
+        };
+        let file = match open_child(&parent, &candidate.name, OFlags::NONBLOCK) {
+            Ok(file) => file,
+            Err(_) => {
+                counters.skipped_special += 1;
+                return Ok(None);
+            }
+        };
+        let stat = match rustix::fs::fstat(&file) {
+            Ok(stat) => stat,
+            Err(_) => {
+                counters.skipped_special += 1;
+                return Ok(None);
+            }
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_dev != candidate.dev
+            || stat.st_ino != candidate.ino
+        {
+            counters.skipped_special += 1;
+            return Ok(None);
+        }
+        let cap = self.inner.limits.max_file_bytes;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            match rustix::io::read(&file, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    total += count as u64;
+                    if total > cap {
+                        // The file grew after the metadata check; it is not hashed in part.
+                        counters.skipped_too_large += 1;
+                        return Ok(None);
+                    }
+                    hasher.update(&buffer[..count]);
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => {
+                    counters.skipped_special += 1;
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((hasher.finalize().into(), total)))
+    }
+}
+
+/// Re-opens the parent chain from the anchor, caching the most recent chain.
+#[derive(Default)]
+struct ParentCache {
+    prefix: Option<String>,
+    chain: Vec<OwnedFd>,
+}
+
+impl ParentCache {
+    fn open(&mut self, anchor: &OwnedFd, parent: &str) -> std::io::Result<OwnedFd> {
+        if self.prefix.as_deref() != Some(parent) {
+            let mut chain = Vec::new();
+            let mut current = duplicate(anchor)?;
+            if !parent.is_empty() {
+                for component in parent.split('/') {
+                    let name = CString::new(component)
+                        .map_err(|_| std::io::Error::other("invalid component"))?;
+                    current = open_child(&current, &name, OFlags::DIRECTORY)?;
+                    chain.push(duplicate(&current)?);
+                }
+            } else {
+                chain.push(duplicate(&current)?);
+            }
+            self.prefix = Some(parent.to_string());
+            self.chain = chain;
+        }
+        duplicate(
+            self.chain
+                .last()
+                .ok_or_else(|| std::io::Error::other("empty chain"))?,
+        )
+    }
+}
+
+fn duplicate(fd: &OwnedFd) -> std::io::Result<OwnedFd> {
+    Ok(rustix::io::dup(fd)?)
+}
+
+fn open_child(directory: impl AsFd, name: &CStr, extra: OFlags) -> std::io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | extra,
+        Mode::empty(),
+    )?)
+}
+
+fn stat_millis(stat: &Stat) -> i64 {
+    stat.st_mtime.saturating_mul(1000) + (stat.st_mtime_nsec as i64) / 1_000_000
+}
+
+fn epoch_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests;

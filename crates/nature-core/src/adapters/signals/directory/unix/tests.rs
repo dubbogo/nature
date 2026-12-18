@@ -1,0 +1,414 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use super::*;
+
+fn write(root: &Path, rel: &str, content: &[u8]) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn source(root: &Path) -> DirectorySource {
+    DirectorySourceConfig::new("inbox", root.to_str().unwrap(), DirectoryLimits::default())
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+fn changed(
+    outcome: SourcePoll,
+) -> (
+    Vec<ExternalSignal>,
+    SourceCursor,
+    bool,
+    Vec<SignalFileState>,
+) {
+    match outcome {
+        SourcePoll::Changed {
+            cursor,
+            entries,
+            budget_exhausted,
+            files,
+        } => (entries, cursor, budget_exhausted, files),
+        other => panic!("expected changed, got {other:?}"),
+    }
+}
+
+#[test]
+fn baseline_yields_one_signal_per_non_empty_regular_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    write(&root, "empty.txt", b"");
+    write(&root, "sub/b.txt", b"bb");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hostname", root.join("escape")).unwrap();
+
+    let source = source(&root);
+    let (signals, cursor, budget_exhausted, files) = changed(source.scan(None).unwrap());
+    assert_eq!(signals.len(), 2);
+    assert_eq!(signals[0].key, "a.txt");
+    assert_eq!(signals[1].key, "sub/b.txt");
+    assert_eq!(signals[0].headline, "a.txt");
+    assert_eq!(
+        files.len(),
+        3,
+        "the empty file has a state row but no signal"
+    );
+    assert_eq!(cursor.resume_after, None);
+    assert!(!budget_exhausted);
+    let counters = source.counters();
+    assert_eq!(counters.files_read, 3);
+    assert_eq!(counters.skipped_special, 1, "the symlink is never opened");
+    assert!(source.root().ends_with("root"));
+}
+
+#[test]
+fn same_mtime_and_length_with_different_content_is_a_new_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"aaaa");
+    let source = source(&root);
+    let first = changed(source.scan(None).unwrap()).0;
+    let metadata = fs::metadata(root.join("a.txt")).unwrap();
+    let times = fs::FileTimes::new().set_modified(metadata.modified().unwrap());
+    write(&root, "a.txt", b"bbbb");
+    fs::File::options()
+        .write(true)
+        .open(root.join("a.txt"))
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    let second = changed(source.scan(None).unwrap()).0;
+    assert_ne!(first[0].content_digest, second[0].content_digest);
+    assert_eq!(first[0].key, second[0].key);
+    assert!(first[0].observed_at_millis <= second[0].observed_at_millis);
+}
+
+#[test]
+fn recreated_file_with_identical_content_has_the_same_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"same");
+    let source = source(&root);
+    let first = changed(source.scan(None).unwrap()).0;
+    fs::remove_file(root.join("a.txt")).unwrap();
+    assert!(matches!(
+        source.scan(None).unwrap(),
+        SourcePoll::Unchanged { .. }
+    ));
+    write(&root, "a.txt", b"same");
+    let recreated = changed(source.scan(None).unwrap()).0;
+    assert_eq!(first[0].key, recreated[0].key);
+    assert_eq!(first[0].content_digest, recreated[0].content_digest);
+    write(&root, "a.txt", b"different");
+    let edited = changed(source.scan(None).unwrap()).0;
+    assert_ne!(first[0].content_digest, edited[0].content_digest);
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_swapped_for_symlink_after_check_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    std::os::unix::fs::symlink("/etc/hostname", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("a.txt", root.join("inside")).unwrap();
+    let source = source(&root);
+    let (signals, _, _, _) = changed(source.scan(None).unwrap());
+    assert_eq!(signals.len(), 1);
+    assert_eq!(source.counters().skipped_special, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_entry_is_skipped_without_blocking() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    let fifo = root.join("pipe");
+    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let mode = Mode::from_bits_truncate(0o600);
+    rustix::fs::mknodat(rustix::fs::CWD, &path, FileType::Fifo, mode, 0).unwrap();
+    let source = source(&root);
+    let (signals, _, _, _) = changed(source.scan(None).unwrap());
+    assert_eq!(signals.len(), 1);
+    assert_eq!(source.counters().skipped_special, 1);
+}
+
+#[test]
+fn oversized_file_is_skipped_without_signal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "big.bin", vec![b'x'; 128].as_slice());
+    write(&root, "small.txt", b"ok");
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_file_bytes: 64,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let (signals, _, _, files) = changed(source.scan(None).unwrap());
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].key, "small.txt");
+    assert_eq!(files.len(), 1);
+    assert_eq!(source.counters().skipped_too_large, 1);
+}
+
+#[test]
+fn enumeration_limits_are_too_large_without_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a/b/c.txt", b"x");
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_depth: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    assert_eq!(
+        source.scan(None).unwrap_err(),
+        SignalSourceError::TooLarge {
+            reason: "directory depth exceeds max_depth".to_string()
+        }
+    );
+
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_dir_entries_per_poll: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    assert_eq!(
+        source.scan(None).unwrap_err(),
+        SignalSourceError::TooLarge {
+            reason: "directory entries exceed max_dir_entries_per_poll".to_string()
+        }
+    );
+}
+
+#[test]
+fn budget_exhaustion_resumes_after_last_processed_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        write(&root, name, name.as_bytes());
+    }
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_files_per_poll: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+
+    let (first, cursor, exhausted, files) = changed(source.scan(None).unwrap());
+    assert!(exhausted);
+    assert_eq!(first.len(), 2);
+    assert_eq!(files.len(), 2);
+    assert_eq!(cursor.resume_after.as_deref(), Some("b.txt"));
+
+    let (second, cursor, exhausted, files) = changed(source.scan(Some(&cursor)).unwrap());
+    assert!(!exhausted, "the continuation finishes the tree");
+    assert_eq!(
+        second
+            .iter()
+            .map(|signal| signal.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c.txt", "d.txt"]
+    );
+    assert_eq!(files.len(), 2);
+    assert_eq!(cursor.resume_after, None);
+
+    // After a finished continuation the next poll is a full scan again.
+    let (third, _, exhausted, files) = changed(source.scan(Some(&cursor)).unwrap());
+    assert!(
+        exhausted,
+        "the full scan spends its budget from the head again"
+    );
+    assert_eq!(third.len(), 2);
+    assert_eq!(files.len(), 2);
+    assert_eq!(third[0].key, "a.txt");
+}
+
+#[test]
+fn change_before_the_continuation_point_is_detected_on_next_full_pass() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(&root, name, name.as_bytes());
+    }
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_files_per_poll: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let (_, cursor, exhausted, _) = changed(source.scan(None).unwrap());
+    assert!(exhausted);
+    write(&root, "a.txt", b"edited");
+    let (second, cursor, exhausted, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert_eq!(second[0].key, "b.txt");
+    assert!(exhausted);
+    let (third, cursor, _, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert_eq!(third[0].key, "c.txt");
+    assert_eq!(cursor.resume_after, None);
+    let (fourth, _, _, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert_eq!(fourth[0].key, "a.txt");
+    assert_eq!(
+        fourth[0].content_digest,
+        <[u8; 32]>::from(Sha256::digest(b"edited"))
+    );
+}
+
+#[test]
+fn non_utf8_name_is_skipped_and_counted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    use std::os::unix::ffi::OsStringExt;
+    let bad = std::ffi::OsString::from_vec(vec![0x66, 0x6F, 0x80]);
+    fs::write(root.join(bad), b"x").unwrap();
+    let source = source(&root);
+    let (signals, _, _, _) = changed(source.scan(None).unwrap());
+    assert_eq!(signals.len(), 1);
+    assert_eq!(source.counters().skipped_non_utf8_name, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn root_through_symlink_is_rejected_and_ancestor_symlinks_are_allowed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    assert_eq!(
+        DirectorySourceConfig::new("inbox", link.to_str().unwrap(), DirectoryLimits::default())
+            .unwrap_err(),
+        invalid("root", "final component must not be a symlink")
+    );
+    // A symlink in the ancestors is resolved, the final component stays.
+    let nested = link.join("sub");
+    write(&nested, "b.txt", b"b");
+    let config = DirectorySourceConfig::new(
+        "inbox",
+        nested.to_str().unwrap(),
+        DirectoryLimits::default(),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    assert!(config.root().contains("root/sub"));
+}
+
+#[test]
+fn invalid_configuration_is_rejected_before_any_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    assert!(DirectorySourceConfig::new("inbox", "relative", DirectoryLimits::default()).is_err());
+    assert!(
+        DirectorySourceConfig::new("BAD", root.to_str().unwrap(), DirectoryLimits::default())
+            .is_err()
+    );
+    assert!(
+        DirectorySourceConfig::new(
+            "inbox",
+            root.to_str().unwrap(),
+            DirectoryLimits {
+                max_depth: 65,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        DirectorySourceConfig::new(
+            "inbox",
+            root.to_str().unwrap(),
+            DirectoryLimits {
+                max_files_per_poll: 0,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    let missing = root.join("missing");
+    assert!(
+        DirectorySourceConfig::new(
+            "inbox",
+            missing.to_str().unwrap(),
+            DirectoryLimits::default()
+        )
+        .is_err()
+    );
+    let file = root.join("a.txt");
+    assert!(
+        DirectorySourceConfig::new("inbox", file.to_str().unwrap(), DirectoryLimits::default())
+            .and_then(|config| config.build())
+            .is_err()
+    );
+    let debug = format!(
+        "{:?}",
+        DirectorySourceConfig::new("inbox", root.to_str().unwrap(), DirectoryLimits::default())
+            .unwrap()
+    );
+    assert!(debug.contains("inbox") && !debug.contains("root/a.txt"));
+}
+
+#[tokio::test]
+async fn poll_wraps_the_blocking_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    let source = source(&root);
+    let outcome = source.poll(None).await.unwrap();
+    assert!(matches!(outcome, SourcePoll::Changed { .. }));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn case_only_rename_is_a_new_signal_if_key_differs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"same");
+    let source = source(&root);
+    let first = changed(source.scan(None).unwrap()).0;
+    fs::rename(root.join("a.txt"), root.join("A.txt")).unwrap();
+    let second = changed(source.scan(None).unwrap()).0;
+    assert_eq!(second[0].key, "A.txt");
+    assert_ne!(first[0].key, second[0].key);
+    assert_eq!(first[0].content_digest, second[0].content_digest);
+}
