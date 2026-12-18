@@ -480,8 +480,7 @@ impl DirectorySource {
                     reason: "directory entries exceed max_dir_entries_per_poll".to_string(),
                 });
             }
-            let Some(name_text) = name.to_str().ok() else {
-                counters.skipped_non_utf8_name += 1;
+            let Some(name_text) = entry_name(name, counters) else {
                 continue;
             };
             let rel_path = if prefix.is_empty() {
@@ -748,8 +747,15 @@ fn verify_identity(
     Ok(())
 }
 
+fn entry_name<'name>(name: &'name CStr, counters: &mut ScanCounters) -> Option<&'name str> {
+    name.to_str()
+        .inspect_err(|_| counters.skipped_non_utf8_name += 1)
+        .ok()
+}
+
 fn stat_millis(stat: &Stat) -> i64 {
-    stat.st_mtime.saturating_mul(1000) + (stat.st_mtime_nsec as i64) / 1_000_000
+    let millis = i128::from(stat.st_mtime) * 1000 + i128::from(stat.st_mtime_nsec) / 1_000_000;
+    millis.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn epoch_millis() -> i64 {

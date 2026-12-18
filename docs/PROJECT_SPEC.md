@@ -1798,7 +1798,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host Audit HTTP Transport | 现有 Axum | Phase 17（仅暴露 Phase 16 审计投影；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Runtime Closure | 现有 Tokio / Axum / SQLite | Phase 18（优先复用现有依赖；补齐 Outbox、审批恢复、SSE、监控与 trusted-host 路由的生产装配） |
-| 0-Token Signal Ingestion | 现有 Tokio / Reqwest / SQLite | Phase 19（目录与 Feed 信号源；不新增 crate，`Cargo.lock` 不变；仅显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs`（Unix 目录源，Windows 例外见 RFC 0229 A3）） |
+| 0-Token Signal Ingestion | 现有 Tokio / Reqwest / SQLite；`cap-primitives 4.0.3`（仅 Windows） | Phase 19（目录与 Feed 信号源；显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs`（Unix 目录源）；按 RFC 0229 A3 唯一新增 Windows 直接依赖 `cap-primitives = "=4.0.3"`，用于句柄相对打开、重解析点拒绝与文件身份读取，`Cargo.lock` 仅随之更新） |
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / restricted process / approval contracts | Phase 21（L1/L2/L3；默认不允许 L3 自动合并，不新增隐式代码修改权） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
@@ -2209,7 +2209,9 @@ Phase 18 不新增主动信号、通知通道、自进化或进程自动回滚�
 交付：
 
 - `SignalSourcePort`、`SignalWatcher` 与强类型 `ExternalSignal`。
-- 目录信号源：受控根目录、稳定游标、文件数与单文件大小上限、符号链接逃逸拒绝。
+- 目录信号源：受控根目录、稳定游标、文件数与单文件大小上限、符号链接逃逸拒绝；Windows
+  使用句柄相对打开、显式重解析点拒绝与卷序列号 + 文件索引身份比对；固定依赖的目录列表
+  实现不支持 UNC，因此 UNC 与 verbatim UNC 根在启动时以 `InvalidConfig` 拒绝。
 - Feed 信号源：条件请求、ETag/Last-Modified、8 秒默认超时、响应大小上限、重定向与 SSRF 防护。
 - 轮询周期默认 5 分钟、最小 10 秒；同一 watcher 禁止重入，取消后定时器不得阻塞退出。
 - SQLite signal cursor 与严格去重；重启后不重复生成已确认信号。
@@ -2563,6 +2565,9 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 
 - 轮询默认值、10 秒最小值、慢请求防重入、取消和重启恢复测试。
 - 目录逃逸、符号链接、超限文件、删除/重建与相同 mtime 不同内容测试。
+- Windows 句柄相对打开、stat 后重解析点替换、stat 后文件替换、身份一致接受与身份变化拒绝、
+  枚举后父目录重解析点替换、外部普通文件目标身份拒绝、junction 跳过与 UNC 根拒绝测试；
+  证据必须来自真实 Windows 运行。
 - Feed 304、ETag 更新、超时、响应过大、重定向、内网/元数据地址和非法协议拒绝测试。
 - 同一 source/cursor 重复输入只产生一条持久化信号。
 - watcher 路径注入拒绝 Engine/Tool 调用的探针，证明 0-Token 边界。

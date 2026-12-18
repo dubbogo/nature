@@ -160,6 +160,18 @@ struct PhaseScope {
     dev_deps: &'static [&'static str],
 }
 
+/// Target restrictions layered on top of a phase's crate-name allowlist.
+struct PhaseTargetScope {
+    phase: u32,
+    windows_only_deps: &'static [&'static str],
+}
+
+/// Dependencies whose phase authorization is narrower than their crate name.
+const PHASE_TARGET_SCOPES: &[PhaseTargetScope] = &[PhaseTargetScope {
+    phase: 19,
+    windows_only_deps: &["cap-primitives"],
+}];
+
 /// The delivery plan's dependency allowlists, one row per phase (spec §16).
 ///
 /// Adding a dependency means adding it to the phase that introduces it **and** bumping
@@ -771,9 +783,9 @@ const PHASE_SCOPES: &[PhaseScope] = &[
     },
     PhaseScope {
         phase: 19,
-        // Phase 19 (0-Token signal ingestion, RFC 0229) adds no crate. Its adapters only enable
-        // features of crates already listed here (`tokio/net`, `rustix/fs` on Unix); features are
-        // not part of this allowlist, which judges crate names.
+        // Phase 19 (0-Token signal ingestion, RFC 0229) enables `tokio/net` and `rustix/fs` on
+        // Unix. A3 adds exactly one Windows-only crate for audited handle-relative opens and
+        // file identity; features are not part of this allowlist, which judges crate names.
         deps: &[
             "tokio",
             "tokio-util",
@@ -795,6 +807,7 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "futures-util",
             "tokio-stream",
             "cargo-nextest",
+            "cap-primitives",
         ],
         dev_deps: &[
             "serde_json",
@@ -2258,9 +2271,9 @@ impl DepKind {
 
 /// One dependency declaration, with the table it came from.
 ///
-/// `target` holds the `[target.<spec>]` key when the table is target-conditional. A crate declared
-/// both unconditionally and per-target yields one entry, so a name outside the allowlist is
-/// reported once per kind rather than once per table.
+/// `target` holds the `[target.<spec>]` key when the table is target-conditional. Declarations of
+/// the same crate in different tables remain distinct because a target restriction must reject
+/// every broader or differently scoped occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeclaredDep {
     name: String,
@@ -2351,8 +2364,15 @@ fn manifest_dependencies(path: &Path, rel_path: &str) -> Result<Vec<DeclaredDep>
 
     // Stable order independent of manifest layout: the corpus compares output byte for byte, and
     // TOML tables do not promise iteration order.
-    found.sort_by(|left, right| left.name.cmp(&right.name).then(left.kind.cmp(&right.kind)));
-    found.dedup_by(|left, right| left.name == right.name && left.kind == right.kind);
+    found.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then(left.kind.cmp(&right.kind))
+            .then(left.target.cmp(&right.target))
+    });
+    found.dedup_by(|left, right| {
+        left.name == right.name && left.kind == right.kind && left.target == right.target
+    });
     Ok(found)
 }
 
@@ -2379,6 +2399,13 @@ fn collect_dependencies(
 /// Returns the allowlist for `phase`, or `None` when the delivery plan has no such phase.
 fn phase_scope(phase: u32) -> Option<&'static PhaseScope> {
     PHASE_SCOPES.iter().find(|scope| scope.phase == phase)
+}
+
+fn phase_target_scope(phase: u32) -> Option<&'static PhaseTargetScope> {
+    PHASE_TARGET_SCOPES
+        .iter()
+        .filter(|scope| scope.phase <= phase)
+        .max_by_key(|scope| scope.phase)
 }
 
 /// Reads the phase the repository declares, defaulting to [`DEFAULT_PHASE`].
@@ -2439,7 +2466,25 @@ fn check_phase_dependencies(
     scope: &PhaseScope,
     deps: &[DeclaredDep],
 ) {
+    let target_scope = phase_target_scope(scope.phase);
     for dep in deps {
+        let target = match &dep.target {
+            Some(spec) => format!(" (target `{spec}`)"),
+            None => String::new(),
+        };
+        if target_scope
+            .is_some_and(|scope| scope.windows_only_deps.iter().any(|name| *name == dep.name))
+            && (dep.kind != DepKind::Normal || dep.target.as_deref() != Some("cfg(windows)"))
+        {
+            report.fail(format!(
+                "{rel_path}: {label} `{name}`{target} must be declared only in \
+                 [target.'cfg(windows)'.dependencies] for Phase {phase} (§16)",
+                label = dep.kind.label(),
+                name = dep.name,
+                phase = scope.phase,
+            ));
+            continue;
+        }
         let allowed = match dep.kind {
             DepKind::Normal | DepKind::Build => scope.deps,
             DepKind::Dev => scope.dev_deps,
@@ -2447,10 +2492,6 @@ fn check_phase_dependencies(
         if allowed.iter().any(|name| *name == dep.name) {
             continue;
         }
-        let target = match &dep.target {
-            Some(spec) => format!(" (target `{spec}`)"),
-            None => String::new(),
-        };
         report.fail(format!(
             "{rel_path}: {label} `{name}`{target} is outside the Phase {phase} allowlist (§16)",
             label = dep.kind.label(),

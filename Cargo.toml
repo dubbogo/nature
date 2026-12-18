@@ -41,6 +41,10 @@ agent-client-protocol = { version = "5.9", default-features = false }
 # the crate forbids; `rustix` exposes the same calls safely. Unix only: Windows has no groups.
 rustix = { version = "1", default-features = false, features = ["process"] }
 
+# Phase 19 Windows directory source (RFC 0229 A3): audited handle-relative opens,
+# no-follow reparse handling and volume/file identity without caller-side unsafe.
+cap-primitives = "=4.0.3"
+
 # Model-provider HTTP client (RFC 0012 §5.1). `rustls-tls` keeps the build free of OpenSSL system
 # dependencies; `json` and `stream` are what the SSE turn loop needs.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
