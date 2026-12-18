@@ -411,8 +411,11 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
 - **A6（§5）源配置变更。** `signal_source_state` 增加 `kind` 与 `root` 两列。“规范根”的
   定义：只解析祖先路径分量（词法归一化 + 解析祖先上的符号链接），**保留最终分量**交给
   §2 的不跟随打开检查；最终分量是符号链接 / 重解析点时在持久化根身份之前就以
-  `InvalidConfig` 拒绝。持久化与比较使用该次成功打开得到的路径原文（各平台原生形式），
-  不做大小写折叠或 Unicode 归一化。启动时配置的类型、规范根或 Feed URL 与持久化值不一致，
+  `InvalidConfig` 拒绝。持久化与比较的字符串就是这一计算得到的绝对路径文本（祖先已解析、
+  已词法归一化、最终分量保留），不从目录句柄反查路径，不做大小写折叠或 Unicode 归一化；
+  每次启动都按同一规则重新计算，不另存设备号 / inode。两列的类型与约束：
+  `kind TEXT NOT NULL CHECK (kind IN ('directory', 'feed'))`、`root TEXT`（目录源必填、
+  Feed 源为 NULL；Feed URL 仍存于既有的 `feed_url` 列）。启动时配置的类型、规范根或 Feed URL 与持久化值不一致，
   就清空游标、校验器、响应体摘要、`resume_after` 与该源的文件行，按全新源做基线扫描。
   这只重置轮询状态：`external_signals` 里已有的行保留，`source_id` 不变，因此主键
   `(source_id, key, content_digest)` 已存在的信号仍然去重、不会再次落盘；要让同样的内容
@@ -421,9 +424,12 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   每源限额；`id` 必须匹配 `[a-z0-9_-]{1,64}` 且唯一。启动失败的错误包含 `id` 与字段名，
   不包含字段值（路径与 URL 可能敏感）。
 - **A8（§7）清洗。** `headline` 按固定顺序处理，以便测试可确定：先移除完整的 ECMA-48
-  终端控制序列（CSI、OSC、DCS、SOS、PM、APC，终止符为 BEL 或 ST），再移除其余所有
-  General Category 为 `Cc`、`Zl`、`Zp` 的字符，最后按 UTF-8 边界（不拆分码点）截断到
-  512 字节。日志只出现已校验的 `id`、类型化计数与错误分类。
+  终端控制序列，各序列按各自的终止规则识别——CSI 以 `0x40–0x7E` 的最终字节终止；OSC 以
+  BEL 或 ST 终止；DCS、SOS、PM、APC 只以 ST 终止；引入符同时接受 7 位形式
+  （`ESC [`、`ESC ]`…）与 8 位 C1 形式（解码后的 `U+0080–U+009F`）；到字符串末尾仍未
+  终止的序列连同其引入符一并移除。然后移除其余所有 General Category 为 `Cc`、`Zl`、
+  `Zp` 的字符，最后按 UTF-8 边界（不拆分码点）截断到 512 字节。日志只出现已校验的
+  `id`、耗时、类型化计数与错误分类，与 §7 一致。
 - **A9（§3.4）摘要算法。** Feed 条目摘要使用仓库现有的 Canonical JSON（`kernel/json_digest`）
   对完整条目对象计算，不直接对任意序列化结果哈希。
 - **A10（§8）新增测试。** `unchanged_response_persists_new_validators`、
@@ -437,7 +443,8 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   `windows_file_replaced_between_stat_and_open_is_rejected`、
   `windows_unchanged_volume_serial_and_file_index_is_accepted`、
   `windows_changed_volume_serial_or_file_index_is_rejected`
-  （均 `cfg(target_os = "windows")`）。
+  （均 `cfg(target_os = "windows")`）。落地前，§8 表中既有的 Windows 目录遍历用例
+  （含 `junction_entry_is_skipped`）记为 `NOT_RUN`；落地并通过对应用例后才计入验收。
 - **A11（§8）平台证据。** 普通 PR 的 CI test job 只在 Ubuntu 上运行；macOS 证据来自手动
   触发的 `workflow_dispatch`（输入 `runner = macos-latest`）并在验收记录里注明运行链接；
   Windows 不在 CI 中，证据来自本机运行并注明。未运行的平台写 `NOT_RUN`，不得写成 PASS。

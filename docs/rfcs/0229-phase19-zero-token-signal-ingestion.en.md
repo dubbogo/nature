@@ -478,9 +478,14 @@ implementation PRs.
   "canonical root" is defined as: resolve the ancestor path components only (lexical normalisation
   plus resolution of symlinks on ancestors) and **keep the final component** for the no-follow open
   check of §2; when the final component is a symlink or reparse point it is rejected with
-  `InvalidConfig` before the root identity is persisted. The persisted and compared value is the
-  path text obtained from that successful open (platform-native form), without case folding or
-  Unicode normalisation. When the configured kind, canonical root or feed URL differs from the
+  `InvalidConfig` before the root identity is persisted. The persisted and compared string is
+  exactly the absolute path text produced by that computation (ancestors resolved, lexically
+  normalised, final component kept); no path is recovered from the directory handle, and there is
+  no case folding or Unicode normalisation. It is recomputed with the same rule on every start,
+  and no device / inode is stored. Column types and constraints: `kind TEXT NOT NULL CHECK (kind
+  IN ('directory', 'feed'))` and `root TEXT` (required for directory sources, NULL for feed
+  sources; the feed URL stays in the existing `feed_url` column). When the configured kind,
+  canonical root or feed URL differs from the
   persisted value at startup, the cursor, validators, body digest, `resume_after` and the file rows
   of that source are cleared and the source starts a fresh baseline scan. This resets polling state
   only: existing rows in `external_signals` are kept, `source_id` is unchanged, so a signal whose
@@ -491,10 +496,14 @@ implementation PRs.
   unique. A startup error names the `id` and the field, never the field value (paths and URLs may
   be sensitive).
 - **A8 (§7) Sanitisation.** `headline` is processed in a fixed order so that tests are
-  deterministic: first complete ECMA-48 terminal control sequences (CSI, OSC, DCS, SOS, PM, APC,
-  terminated by BEL or ST) are removed, then every remaining character in General Category `Cc`,
-  `Zl` or `Zp`, and finally the result is truncated to 512 bytes on a UTF-8 boundary (no code point
-  is split). Logs contain only the validated `id`, typed counters and the error class.
+  deterministic: first complete ECMA-48 terminal control sequences are removed, each recognised by
+  its own termination rule: CSI ends with a final byte in `0x40–0x7E`; OSC ends with BEL or ST;
+  DCS, SOS, PM and APC end with ST only; introducers are accepted both in 7-bit form (`ESC [`,
+  `ESC ]`, …) and in 8-bit C1 form (the decoded `U+0080–U+009F`); a sequence still unterminated at
+  the end of the string is removed together with its introducer. Then every remaining character in
+  General Category `Cc`, `Zl` or `Zp` is removed, and finally the result is truncated to 512 bytes
+  on a UTF-8 boundary (no code point is split). Logs contain only the validated `id`, duration,
+  typed counters and the error class, consistent with §7.
 - **A9 (§3.4) Digest algorithm.** The feed entry digest uses the repository's existing Canonical
   JSON (`kernel/json_digest`) over the complete entry object; no arbitrary serialisation is hashed.
 - **A10 (§8) Added tests.** `unchanged_response_persists_new_validators`,
@@ -509,7 +518,9 @@ implementation PRs.
   `windows_file_replaced_between_stat_and_open_is_rejected`,
   `windows_unchanged_volume_serial_and_file_index_is_accepted` and
   `windows_changed_volume_serial_or_file_index_is_rejected`
-  (all `cfg(target_os = "windows")`).
+  (all `cfg(target_os = "windows")`). Before the abstraction lands, the existing Windows
+  directory traversal cases of the §8 table (including `junction_entry_is_skipped`) are `NOT_RUN`;
+  they count towards acceptance only once it has landed and those cases pass.
 - **A11 (§8) Platform evidence.** The CI test job of an ordinary pull request runs on Ubuntu only;
   macOS evidence comes from a manually triggered `workflow_dispatch` (input
   `runner = macos-latest`) and the acceptance record links that run; Windows is not in CI, so its
