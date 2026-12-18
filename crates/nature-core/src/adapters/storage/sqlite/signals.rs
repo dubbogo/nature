@@ -172,6 +172,19 @@ impl SignalRepository for SqliteSignalRepository {
         }
         let mut inserted = 0_u64;
         let mut tx = begin_immediate(&self.pool).await?;
+        // Enforcement point (RFC 0229 A6): a reconfigured source (kind, root or feed URL changed
+        // under the same id) starts over, so its old file rows are cleared in the same transaction.
+        // Existing signals are kept and still deduplicated.
+        let previous = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT kind, root, feed_url FROM signal_source_state WHERE source_id = ?",
+        )
+        .bind(source_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        let reconfigured = previous.is_some_and(|(kind, root, feed_url)| {
+            kind != commit.kind.as_str() || root != commit.root || feed_url != commit.feed_url
+        });
 
         for signal in signals {
             let result = sqlx::query(
@@ -217,9 +230,9 @@ impl SignalRepository for SqliteSignalRepository {
         .map_err(write_error)?;
 
         // Enforcement point (RFC 0229 section 2): rows missing from the new table are removed only
-        // after a completed full scan. A partial scan (budget exhausted, `resume_after` set)
-        // carries only the files it processed, so the untouched rows must survive.
-        if commit.cursor.resume_after.is_none() {
+        // after a scan that started from the root (or after a reconfiguration). A continuation
+        // scan carries only the files it processed, so the untouched rows must survive.
+        if commit.full_scan || reconfigured {
             sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
                 .bind(source_id.as_str())
                 .execute(&mut *tx)
@@ -296,6 +309,7 @@ mod tests {
             body_digest: Some([9; 32]),
             last_polled_at_millis: NOW,
             files: Vec::new(),
+            full_scan: true,
         }
     }
 
@@ -318,6 +332,7 @@ mod tests {
             body_digest: None,
             last_polled_at_millis: NOW,
             files: Vec::new(),
+            full_scan: true,
         }
     }
 
@@ -667,6 +682,7 @@ mod tests {
 
         let mut partial = directory_commit();
         partial.cursor.resume_after = Some("b.md".to_string());
+        partial.full_scan = false;
         partial.files = vec![file("a.md"), file("b.md")];
         repository
             .commit_poll(&source, &[], &partial)
@@ -679,12 +695,36 @@ mod tests {
                 .expect("count untouched rows");
         assert_eq!(rows, 1, "a partial scan must not erase untouched file rows");
 
+        // The continuation finishes (no resume point) but did not start from the root, so the
+        // prefix committed by the partial scan must survive.
+        let mut continuation = directory_commit();
+        continuation.full_scan = false;
+        continuation.cursor.resume_after = Some("b.md".to_string());
+        repository
+            .commit_poll(&source, &[], &continuation)
+            .await
+            .expect("second leg of the continuation");
+        continuation.cursor.resume_after = None;
+        repository
+            .commit_poll(&source, &[], &continuation)
+            .await
+            .expect("second leg of the continuation");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'a.md'")
+                .fetch_one(&pool)
+                .await
+                .expect("count prefix rows");
+        assert_eq!(
+            rows, 1,
+            "a finished continuation keeps the committed prefix"
+        );
+
         let mut full_again = directory_commit();
         full_again.files = vec![file("b.md"), file("c.md")];
         repository
             .commit_poll(&source, &[], &full_again)
             .await
-            .expect("full scan after the continuation");
+            .expect("full scan on the poll after the continuation");
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'a.md'")
                 .fetch_one(&pool)
@@ -693,6 +733,55 @@ mod tests {
         assert_eq!(
             rows, 0,
             "a full scan removes rows missing from the new table"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconfigured_source_clears_its_file_rows_but_keeps_signals() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let pool = repository.pool.clone();
+        let mut original = directory_commit();
+        original.files = vec![SignalFileState {
+            rel_path: "old.md".to_string(),
+            mtime_millis: 1,
+            len: 1,
+            digest: [1; 32],
+        }];
+        repository
+            .commit_poll(&source, &[signal("a", 1)], &original)
+            .await
+            .expect("commit original root");
+
+        let mut moved = directory_commit();
+        moved.root = Some("/tmp/other".to_string());
+        moved.full_scan = false;
+        moved.cursor.resume_after = Some("z.md".to_string());
+        repository
+            .commit_poll(&source, &[signal("a", 1)], &moved)
+            .await
+            .expect("baseline scan of the new root exhausts its budget");
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(loaded.root.as_deref(), Some("/tmp/other"));
+        assert_eq!(loaded.cursor.resume_after.as_deref(), Some("z.md"));
+        let stale: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'old.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count old rows");
+        assert_eq!(stale, 0, "file rows of the previous root are cleared");
+        let signals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_signals")
+            .fetch_one(&pool)
+            .await
+            .expect("count signals");
+        assert_eq!(
+            signals, 1,
+            "signals of the old configuration are kept and deduplicated"
         );
     }
 }

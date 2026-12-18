@@ -172,8 +172,9 @@ pub struct SignalFileState {
 
 /// Everything one poll writes to `signal_source_state` and `signal_source_files`.
 ///
-/// For a directory source the file table is replaced only when `cursor.resume_after` is `None`
-/// (a completed full scan); a partial scan upserts the files it processed and leaves the rest.
+/// For a directory source the file table is replaced only after a scan that started from the
+/// beginning ([`Self::full_scan`]); a continuation scan upserts the files it processed and leaves
+/// the rest, even when it finishes and clears `resume_after`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalCommit {
     /// Configured source kind; a mismatch with the stored kind resets the source (A6).
@@ -190,6 +191,9 @@ pub struct SignalCommit {
     pub last_polled_at_millis: i64,
     /// Complete file table of a directory source after this poll; empty for feed sources.
     pub files: Vec<SignalFileState>,
+    /// Directory sources: `true` only when this scan started from the root (a full scan).
+    /// Feed sources: always `true` (every poll is complete).
+    pub full_scan: bool,
 }
 
 impl SignalCommit {
@@ -212,6 +216,9 @@ impl SignalCommit {
         }
         if self.cursor.resume_after.is_some() && !root_expected {
             return Err(invalid("resume_after"));
+        }
+        if !self.full_scan && !root_expected {
+            return Err(invalid("full_scan"));
         }
         if !self.cursor.validators.is_empty() && !feed_expected {
             return Err(invalid("validators"));
@@ -362,12 +369,17 @@ mod tests {
             body_digest: Some([7; 32]),
             last_polled_at_millis: 1,
             files: Vec::new(),
+            full_scan: true,
         };
         assert_eq!(commit.validate(), Ok(()));
 
         let digest = commit.body_digest.take();
         assert_eq!(commit.validate().unwrap_err(), invalid("body_digest"));
         commit.body_digest = digest;
+
+        commit.full_scan = false;
+        assert_eq!(commit.validate().unwrap_err(), invalid("full_scan"));
+        commit.full_scan = true;
 
         commit.root = Some("/tmp".to_string());
         assert_eq!(commit.validate().unwrap_err(), invalid("root"));
