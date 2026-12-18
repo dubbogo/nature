@@ -97,14 +97,16 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
 - **先判类型，再按句柄打开**：每个条目先相对父目录句柄取“不跟随”的元数据
   （Unix：`fstatat(AT_SYMLINK_NOFOLLOW)`；Windows：不解析重解析点的属性查询）。
   只有元数据表明是普通文件才会被打开，而且同样相对父目录句柄以“不跟随”语义打开
-  （Unix：`openat` + `O_NOFOLLOW`；Windows：`FILE_FLAG_OPEN_REPARSE_POINT`），随后在
-  **已打开的句柄**上再次确认它是普通文件，不是则关闭并计为 `skipped_special`。
-  符号链接、junction / 其他重解析点、FIFO、socket、设备文件**从不被打开**：打开 FIFO
-  本身就可能阻塞，所以不能靠“打开后再看类型”来排除它们。
-  被替换成指向根外的符号链接会在 `openat` 处以 `ELOOP` 失败；元数据与读取之间的
-  类型替换由句柄上的二次确认兜住，所以“检查之后、读取之前被替换”的竞态不可利用。
-- 只处理**普通文件**。因为特殊文件从不被打开、普通文件的读取有大小上限，读取不会
-  无限期阻塞，§4 的退出上界才成立。
+  （Unix：`openat` + `O_NOFOLLOW | O_NONBLOCK`；Windows：`FILE_FLAG_OPEN_REPARSE_POINT`），
+  随后在**已打开的句柄**上确认两件事：它仍是普通文件，且它的文件身份
+  （Unix：设备号 + inode；Windows：卷序列号 + 文件索引）与第一次元数据一致；
+  任一不满足即关闭并计为 `skipped_special`。`O_NONBLOCK` 对普通文件没有影响，但保证
+  即使条目在两次检查之间被换成 FIFO，`openat` 也不会阻塞。Windows 的目录命名空间里
+  没有 FIFO，指向管道或设备的重解析点在属性查询阶段即被拒绝。
+  被替换成指向根外的符号链接会在 `openat` 处以 `ELOOP` 失败；被换成另一个普通文件
+  会因文件身份不一致被拒绝，所以“检查之后、读取之前被替换”的竞态不可利用。
+- 只处理**普通文件**。因为特殊文件从不被打开、普通文件的读取有大小上限，打开与读取
+  不会因文件类型而卡住，工作量有界；时间上界的边界见 §4。
 - 预算：每次轮询最多 10,000 个文件、单文件最多 1 MiB、合计最多 64 MiB；三个上限均可
   配置。超限文件计为 `skipped_too_large`，不产生信号。预算耗尽时本次轮询返回
   `Changed { budget_exhausted: true, .. }`：已处理文件的信号与文件状态照常提交，
@@ -112,11 +114,13 @@ Phase 20 的 RFC 决定；本阶段只保证“哪条内容变了”可被去重
   条目继续，不会每次都从清单头部重新消耗预算。
   续扫只处理其后的条目并随后清空 `resume_after`；**再下一次轮询一定是从头开始的完整扫描**。
 - 游标：`value` 为当前文件清单（排序后的相对路径）的 SHA-256；SQLite 另存每个文件的
-  `(rel_path, mtime_millis, len, digest)` 状态。每次轮询对清单内的文件**都重新计算
-  摘要**，不依赖 mtime + 长度判断变化，所以“mtime 相同、内容不同”必然被识别。
+  `(rel_path, mtime_millis, len, digest)` 状态。预算约束的是**每次轮询实际读取并哈希的
+  文件**；一次完整扫描会对其间读到的每个文件**重新计算摘要**，不依赖 mtime + 长度
+  判断变化，所以“mtime 相同、内容不同”必然被识别。
   `value` 只用于清理：完整扫描完成后，`signal_source_files` 里不在清单中的行被删除。
   变化检测从不依赖 `value` 跳过哈希，所以续扫点之前在两次轮询之间发生的修改或新建
-  不会被漏掉，只是推迟到下一次完整扫描才被发现，上界是一个轮询周期。
+  不会被漏掉，只是推迟到下一次完整扫描读到该文件时才被发现，上界是一轮完整扫描
+  （可能跨多个轮询）。
 - 条目键为相对路径（`/` 分隔、UTF-8）。首次轮询没有游标，当前所有非空文件各产生一条
   信号作为基线。文件被删除不产生任何事实；同名重建时摘要相同则被去重，不同则产生
   一条新信号。内容为空的文件不产生信号。
@@ -193,8 +197,11 @@ HTTP 请求随 future 一起丢弃。目录的读取与哈希是同步文件 IO�
 按文件执行，不在 Runtime 工作线程上阻塞。watcher 持有每个阻塞任务的 `JoinHandle`：
 取消后不再调度新的文件，并**等待**正在执行的这一个任务结束，而不是丢弃句柄让它脱离
 （Tokio 不会因为 `JoinHandle` 被丢弃而中止阻塞任务）。因为只允许普通文件且单文件
-≤ 1 MiB，这一次等待有界，所以退出上界是一次有界读取。未提交的批次随轮询一起丢弃。
-取消后定时器不再唤醒任何任务。
+≤ 1 MiB，这一次等待的**工作量**有界。这里不承诺时间上界：目录若位于网络或 FUSE 等
+可能长时间挂起的文件系统上，一次同步读取可能卡住，`spawn_blocking` 不会被取消令牌
+中止。因此 watcher 任务受 `ServiceLifecycle` 既有关闭期限约束：超期后服务按 Phase 18
+的强制停止语义返回 `ShutdownTimeout`，不会无限期等待；残留的阻塞线程最多再读 1 MiB
+后自行结束，不写任何状态。未提交的批次随轮询一起丢弃。取消后定时器不再唤醒任何任务。
 
 ## 5. 持久化、游标与去重
 
@@ -274,7 +281,7 @@ Phase 4 以来的做法一致。
 | 轮询默认值、10 秒最小值 | `defaults_are_five_minutes`；`nine_seconds_is_rejected` |
 | 慢请求防重入 | `slow_source_is_not_polled_concurrently`（源内计数器，断言最大并发为 1） |
 | 取消 | `cancel_during_poll_discards_the_batch`；`cancel_while_idle_exits_promptly` |
-| 重启恢复 | `restart_resumes_from_committed_cursor`（重建 watcher，断言无重复行） |
+| 重启恢复 | `restart_resumes_from_committed_cursor`（重建 watcher，断言既无重复行也无缺失行） |
 | 目录逃逸 | `escape_via_symlink_outside_root_is_rejected`；`root_through_symlink_is_rejected` |
 | 符号链接 | `symlinked_entry_is_skipped`；`entry_swapped_for_symlink_after_check_is_rejected`（Unix，`cfg(unix)`） |
 | Windows 重解析点 | `junction_entry_is_skipped`（`cfg(windows)`） |
@@ -312,6 +319,10 @@ Phase 4 以来的做法一致。
 - 启用 `rustix` 的 `fs` feature 让 Unix 侧多出一组文件系统调用，只被目录 Adapter 使用。
 - 内容改回曾经出现过的摘要（A → B → A）不会产生新信号：唯一键把“回到旧内容”也视为
   已确认信号。Phase 19 接受这一点，换取严格去重。
+- 不防御硬链接：对被观察目录有写权限、且能读取根外某个文件的人，可以在目录内放一个
+  指向它的硬链接。该文件此时本来就是“目录里的一个文件”，本 RFC 的边界是符号链接与
+  重解析点，不是对目录写权限的防御。
+- 退出保证是工作量有界而非时间有界，依赖服务关闭期限兜底；建议只观察本地文件系统。
 
 # Rationale and alternatives
 

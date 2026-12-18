@@ -107,31 +107,36 @@ guarantees that "which content changed" is identified without duplicates.
   metadata relative to the parent directory handle (Unix: `fstatat(AT_SYMLINK_NOFOLLOW)`;
   Windows: an attribute query that does not resolve reparse points). Only an entry whose metadata
   says "regular file" is opened, again relative to the parent directory handle with no-follow
-  semantics (Unix: `openat` + `O_NOFOLLOW`; Windows: `FILE_FLAG_OPEN_REPARSE_POINT`), and the
-  opened handle is then confirmed **again** to be a regular file; otherwise it is closed and
-  counted as `skipped_special`. Symlinks, junctions / other reparse points, FIFOs, sockets and
-  device files are **never opened**: opening a FIFO can block by itself, so they cannot be ruled
-  out by "open, then look at the type". An entry replaced by a symlink pointing outside the root
-  fails at `openat` with `ELOOP`; a type swap between the metadata check and the read is caught
-  by the second check on the handle, so a "swapped after the check" race is not exploitable.
+  semantics (Unix: `openat` + `O_NOFOLLOW | O_NONBLOCK`; Windows:
+  `FILE_FLAG_OPEN_REPARSE_POINT`), and two things are then confirmed **on the opened handle**:
+  it is still a regular file, and its file identity (Unix: device + inode; Windows: volume
+  serial number + file index) equals the one from the first metadata check. Otherwise it is
+  closed and counted as `skipped_special`. `O_NONBLOCK` has no effect on regular files but
+  guarantees that `openat` cannot block even if the entry was swapped for a FIFO between the two
+  checks. Windows has no FIFOs in the directory namespace, and reparse points to pipes or
+  devices are rejected at the attribute query. An entry replaced by a symlink pointing outside
+  the root fails at `openat` with `ELOOP`; an entry replaced by a different regular file is
+  rejected by the identity mismatch, so a "swapped after the check" race is not exploitable.
 - Only **regular files** are processed. Because special files are never opened and regular-file
-  reads are size-capped, a read can never block indefinitely and the exit bound in §4 holds.
+  reads are size-capped, opening and reading cannot get stuck on a file type and the work is
+  bounded; the time bound is qualified in §4.
 - Budget: at most 10,000 files, 1 MiB per file and 64 MiB in total per poll; all three limits are
   configurable. A file above the per-file limit is counted as `skipped_too_large` and yields no
-  signal. When the budget is exhausted the poll returns `Changed { budget_exhausted: true, .. }`:
+  signal. The budget bounds **the files actually read and hashed per poll**. When it is
+  exhausted the poll returns `Changed { budget_exhausted: true, .. }`:
   the signals and file state of the processed files are committed, `cursor.resume_after` records
   the last processed relative path, and the next poll continues at the first entry sorted after
   it, instead of spending the budget on the head of the manifest every time.
   The continuation processes only the entries after that point and then clears `resume_after`;
   **the poll after the continuation is always a full scan from the beginning**.
 - Cursor: `value` is the SHA-256 of the current file manifest (sorted relative paths); SQLite
-  additionally stores `(rel_path, mtime_millis, len, digest)` per file. Every poll recomputes
-  the digest of every file in the manifest instead of trusting mtime + length, so "same mtime,
+  additionally stores `(rel_path, mtime_millis, len, digest)` per file. One full scan recomputes
+  the digest of every file it reads instead of trusting mtime + length, so "same mtime,
   different content" is always detected. `value` is used for cleanup only: after a full scan
   completes, rows of `signal_source_files` that are no longer in the manifest are deleted.
   Change detection never uses `value` to skip hashing, so an edit or a new file before the
-  continuation point between two polls is not lost; it is only delayed until the next full scan,
-  bounded by one poll interval.
+  continuation point between two polls is not lost; it is only delayed until the next full scan
+  reaches that file, bounded by one full scan (which may span several polls).
 - The entry key is the relative path (`/`-separated, UTF-8). The first poll has no cursor, so
   every current non-empty file yields one signal as the baseline. Deleting a file produces no
   fact; when a file is recreated under the same name, an identical digest is deduplicated and a
@@ -219,9 +224,13 @@ are synchronous file IO; they run per file inside `spawn_blocking` and never blo
 worker thread. The watcher owns the `JoinHandle` of each blocking task: after cancellation it
 schedules no further file and **awaits** the one task that is running, instead of dropping the
 handle and letting it detach (Tokio does not abort a blocking task because its `JoinHandle` was
-dropped). Because only regular files are allowed and a file is ≤ 1 MiB, that wait is bounded, so
-the exit bound is one bounded read. The uncommitted batch is discarded with the poll. After
-cancellation no timer wakes any task again.
+dropped). Because only regular files are allowed and a file is ≤ 1 MiB, that wait is bounded in
+**work**, not in time: on a network or FUSE file system a synchronous read may hang, and
+`spawn_blocking` is not aborted by the cancellation token. The watcher task is therefore subject
+to the existing `ServiceLifecycle` shutdown deadline: past it the service applies the Phase 18
+forced-stop semantics and returns `ShutdownTimeout` instead of waiting forever; the leftover
+blocking thread finishes after reading at most 1 MiB more and writes no state. The uncommitted
+batch is discarded with the poll. After cancellation no timer wakes any task again.
 
 ## 5. Persistence, cursor and deduplication
 
@@ -307,7 +316,7 @@ controllable clock, never waiting on production intervals:
 | Poll defaults, 10-second minimum | `defaults_are_five_minutes`; `nine_seconds_is_rejected` |
 | Slow request does not re-enter | `slow_source_is_not_polled_concurrently` (counter inside the source, max concurrency asserted as 1) |
 | Cancellation | `cancel_during_poll_discards_the_batch`; `cancel_while_idle_exits_promptly` |
-| Restart recovery | `restart_resumes_from_committed_cursor` (rebuild the watcher, assert no duplicate rows) |
+| Restart recovery | `restart_resumes_from_committed_cursor` (rebuild the watcher, assert neither duplicate nor missing rows) |
 | Directory escape | `escape_via_symlink_outside_root_is_rejected`; `root_through_symlink_is_rejected` |
 | Symlinks | `symlinked_entry_is_skipped`; `entry_swapped_for_symlink_after_check_is_rejected` (Unix, `cfg(unix)`) |
 | Windows reparse points | `junction_entry_is_skipped` (`cfg(windows)`) |
@@ -351,6 +360,12 @@ The 0-Token proof has two parts:
 - Content that returns to a previously seen digest (A → B → A) yields no new signal: the unique
   key treats "back to old content" as an already acknowledged signal. Phase 19 accepts this in
   exchange for strict deduplication.
+- Hard links are not defended against: someone with write access to the watched directory who
+  can read a file outside it can place a hard link to that file inside the directory. The file is
+  then a file in the directory; this RFC's boundary is symlinks and reparse points, not a defence
+  against write access to the directory.
+- The exit guarantee is bounded in work, not in time, and relies on the service shutdown deadline
+  as the backstop; local file systems are recommended.
 
 # Rationale and alternatives
 
