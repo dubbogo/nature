@@ -403,6 +403,10 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   `FILE_ATTRIBUTE_REPARSE_POINT`，并在打开失败后重新做一次 no-follow 句柄相对检查，以区分
   条目替换与真实 I/O 失败。调用方没有 `unsafe`；版本精确锁定是因为两个扩展入口在依赖中
   标为 `doc(hidden)`，升级必须重新执行本节 Spike 与 A10 用例。
+  固定版本的 `read_base_dir` 会从目录句柄反查路径并移除 `\\?\` 前缀；对 UNC 句柄该转换会
+  得到无效的 `UNC\...` 路径，因此实现明确拒绝 UNC 与 verbatim UNC 根（启动即
+  `InvalidConfig`），不把该依赖限制隐藏成运行期 `Transport`。升级依赖时必须重新验证该
+  边界，不能在未修复列表实现前宣称支持 UNC。
   三项能力已由真实 Windows 测试演示：句柄相对打开、替换后的重解析点拒绝、卷序列号 + 文件
   索引的身份接受与拒绝。macOS 运行证据仍按 A11 单独记录，不因 Windows 实现而改变。
   这构成对“不新增 crate”的唯一例外：允许新增**一个仅 Windows 生效**的直接依赖，
@@ -461,6 +465,9 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   `windows_file_replaced_between_stat_and_open_is_rejected`、
   `windows_unchanged_volume_serial_and_file_index_is_accepted`、
   `windows_changed_volume_serial_or_file_index_is_rejected`
+  、`windows_parent_reparse_point_substituted_after_enumeration_is_skipped`、
+  `opened_external_regular_target_is_rejected_by_identity`、
+  `unc_roots_are_rejected_before_open`
   （均 `cfg(target_os = "windows")`），并通过 §8 表中既有的 Windows 目录遍历用例
   （含 `junction_entry_is_skipped`）。原先的
   `windows_directory_source_is_invalid_config_until_supported` 过渡断言不再代表 Windows

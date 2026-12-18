@@ -2210,7 +2210,8 @@ Phase 18 不新增主动信号、通知通道、自进化或进程自动回滚�
 
 - `SignalSourcePort`、`SignalWatcher` 与强类型 `ExternalSignal`。
 - 目录信号源：受控根目录、稳定游标、文件数与单文件大小上限、符号链接逃逸拒绝；Windows
-  使用句柄相对打开、显式重解析点拒绝与卷序列号 + 文件索引身份比对。
+  使用句柄相对打开、显式重解析点拒绝与卷序列号 + 文件索引身份比对；固定依赖的目录列表
+  实现不支持 UNC，因此 UNC 与 verbatim UNC 根在启动时以 `InvalidConfig` 拒绝。
 - Feed 信号源：条件请求、ETag/Last-Modified、8 秒默认超时、响应大小上限、重定向与 SSRF 防护。
 - 轮询周期默认 5 分钟、最小 10 秒；同一 watcher 禁止重入，取消后定时器不得阻塞退出。
 - SQLite signal cursor 与严格去重；重启后不重复生成已确认信号。
@@ -2565,7 +2566,8 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 - 轮询默认值、10 秒最小值、慢请求防重入、取消和重启恢复测试。
 - 目录逃逸、符号链接、超限文件、删除/重建与相同 mtime 不同内容测试。
 - Windows 句柄相对打开、stat 后重解析点替换、stat 后文件替换、身份一致接受与身份变化拒绝、
-  junction 跳过测试；证据必须来自真实 Windows 运行。
+  枚举后父目录重解析点替换、外部普通文件目标身份拒绝、junction 跳过与 UNC 根拒绝测试；
+  证据必须来自真实 Windows 运行。
 - Feed 304、ETag 更新、超时、响应过大、重定向、内网/元数据地址和非法协议拒绝测试。
 - 同一 source/cursor 重复输入只产生一条持久化信号。
 - watcher 路径注入拒绝 Engine/Tool 调用的探针，证明 0-Token 边界。

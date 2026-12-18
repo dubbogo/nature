@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["crates/nature-core"]
+
+[workspace.metadata.nature]
+phase = 19

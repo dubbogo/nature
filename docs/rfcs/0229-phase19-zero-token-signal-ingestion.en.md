@@ -466,7 +466,13 @@ implementation PRs.
   handle-relative no-follow inspection after an open failure, distinguishing an entry replacement
   from a real I/O failure. Callers contain no `unsafe`; the version is pinned exactly because the
   two extension entry points are `doc(hidden)` in the dependency, so an upgrade must repeat this
-  section's spike and the A10 cases. Real Windows tests demonstrate all three capabilities:
+  section's spike and the A10 cases.
+  The pinned `read_base_dir` recovers a path from the directory handle and removes the `\\?\`
+  prefix; for a UNC handle that conversion produces an invalid `UNC\...` path, so the
+  implementation explicitly rejects UNC and verbatim UNC roots with `InvalidConfig` at startup
+  instead of hiding the dependency limitation behind a runtime `Transport`. A dependency upgrade
+  must re-verify this boundary and must not claim UNC support until the listing implementation is
+  fixed. Real Windows tests demonstrate all three capabilities:
   handle-relative opening, rejection of a substituted reparse point, and acceptance or rejection
   of volume serial number plus file index identity. macOS runtime evidence remains separate under
   A11 and is unchanged by the Windows implementation. This is the only exception
@@ -541,7 +547,10 @@ implementation PRs.
   `windows_reparse_point_substituted_after_stat_is_rejected`,
   `windows_file_replaced_between_stat_and_open_is_rejected`,
   `windows_unchanged_volume_serial_and_file_index_is_accepted` and
-  `windows_changed_volume_serial_or_file_index_is_rejected`
+  `windows_changed_volume_serial_or_file_index_is_rejected`,
+  `windows_parent_reparse_point_substituted_after_enumeration_is_skipped`,
+  `opened_external_regular_target_is_rejected_by_identity` and
+  `unc_roots_are_rejected_before_open`
   (all `cfg(target_os = "windows")`), plus the existing Windows directory traversal cases of the
   §8 table (including `junction_entry_is_skipped`). The former
   `windows_directory_source_is_invalid_config_until_supported` transitional assertion no longer

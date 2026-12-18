@@ -55,7 +55,9 @@
   不得提前实现 Phase 20～22。
 - 当前门禁范围到 Phase 19：根 `Cargo.toml` 的 `phase = 19`、`PHASE_SCOPES` 的 Phase 19 行
   （在 Phase 18 累计清单上增加 RFC 0229 A3 唯一允许的 Windows-only `cap-primitives`）、
-  `v51_phase19_allowlist` / `v52_phase19_denied` 语料与规格 §15.2/§16 已对齐；后续阶段同理。
+  `PHASE_TARGET_SCOPES` 的 Windows-only 约束、`v51_phase19_allowlist` /
+  `v52_phase19_denied` / `v53_phase19_windows_only_denied` / `v54_phase19_cap_std_denied`
+  语料与规格 §15.2/§16 已对齐；后续阶段同理。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 - 前一阶段验收未通过，不得进入下一阶段；验收证据以对应 Issue 的关闭评论为准。

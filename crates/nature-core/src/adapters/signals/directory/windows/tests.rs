@@ -132,6 +132,58 @@ fn windows_reparse_point_substituted_after_stat_is_rejected() {
 }
 
 #[test]
+fn windows_parent_reparse_point_substituted_after_enumeration_is_skipped() {
+    let temp = tempfile::tempdir().unwrap();
+    let external = temp.path().join("external");
+    write(&external, "secret.txt", b"secret");
+    let root = temp.path().join("root");
+    write(&root, "sub/a.txt", b"original");
+    let source = source(&root);
+    let (candidates, directories, mut counters) = enumerated(&source);
+    fs::rename(root.join("sub"), root.join("original")).unwrap();
+    create_junction(&root.join("sub"), &external);
+
+    let outcome = source.read_candidate(
+        &candidates[0],
+        &directories,
+        &mut ParentCache::default(),
+        &mut counters,
+        64,
+    );
+    assert!(matches!(outcome, ReadOutcome::Skipped { bytes: 0 }));
+    assert_eq!(counters.skipped_special, 1);
+    fs::remove_dir(root.join("sub")).unwrap();
+}
+
+#[test]
+fn opened_external_regular_target_is_rejected_by_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let external = temp.path().join("external");
+    write(&external, "secret.txt", b"secret");
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"original");
+    let source = source(&root);
+    let (candidates, _, _) = enumerated(&source);
+
+    let external_parent = open_ambient_dir(&external, ambient_authority()).unwrap();
+    let file = open_file(&external_parent, Path::new("secret.txt")).unwrap();
+    let metadata = Metadata::from_file(&file).unwrap();
+
+    assert!(metadata.is_file());
+    assert!(!opened_file_matches(&metadata, candidates[0].identity));
+}
+
+#[test]
+fn unc_roots_are_rejected_before_open() {
+    for root in [r"\\server\share\inbox", r"\\?\UNC\server\share\inbox"] {
+        assert_eq!(
+            DirectorySourceConfig::new("inbox", root, DirectoryLimits::default()).unwrap_err(),
+            invalid("root", "UNC roots are not supported")
+        );
+    }
+}
+
+#[test]
 fn windows_file_replaced_between_stat_and_open_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -169,6 +169,13 @@ impl DirectorySourceConfig {
         let root = PathBuf::from(root);
         if !root.is_absolute() {
             return Err(invalid("root", "must be an absolute path"));
+        }
+        if matches!(
+            root.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+        ) {
+            return Err(invalid("root", "UNC roots are not supported"));
         }
         let root = lexical_normalize(&root);
         let (canonical, anchor) = match (root.parent(), root.file_name()) {
@@ -616,10 +623,7 @@ impl DirectorySource {
             Ok(metadata) => metadata,
             Err(_) => return ReadOutcome::Failed,
         };
-        if is_reparse_point(&metadata)
-            || !metadata.is_file()
-            || identity(&metadata) != Some(candidate.identity)
-        {
+        if !opened_file_matches(&metadata, candidate.identity) {
             counters.skipped_special += 1;
             return ReadOutcome::Skipped { bytes: 0 };
         }
@@ -649,10 +653,7 @@ impl DirectorySource {
             Err(_) => return ReadOutcome::Failed,
         };
         let final_len = final_metadata.len();
-        if is_reparse_point(&final_metadata)
-            || !final_metadata.is_file()
-            || identity(&final_metadata) != Some(candidate.identity)
-        {
+        if !opened_file_matches(&final_metadata, candidate.identity) {
             counters.skipped_special += 1;
             return ReadOutcome::Skipped { bytes: total };
         }
@@ -698,7 +699,6 @@ impl ParentCache {
             if !parent.is_empty() {
                 let mut prefix = String::new();
                 for component in parent.split('/') {
-                    current = open_dir_nofollow(&current, Path::new(component))?;
                     if !prefix.is_empty() {
                         prefix.push('/');
                     }
@@ -706,8 +706,7 @@ impl ParentCache {
                     let expected = directories
                         .get(&prefix)
                         .ok_or_else(|| std::io::Error::other("unknown parent directory"))?;
-                    let metadata = Metadata::from_file(&current)?;
-                    verify_directory(&metadata, *expected)?;
+                    current = open_verified_directory(&current, Path::new(component), *expected)?;
                     chain.push(current.try_clone()?);
                 }
             } else {
@@ -773,6 +772,10 @@ fn identity(metadata: &Metadata) -> Option<FileIdentity> {
         volume_serial_number,
         file_index,
     })
+}
+
+fn opened_file_matches(metadata: &Metadata, expected: FileIdentity) -> bool {
+    !is_reparse_point(metadata) && metadata.is_file() && identity(metadata) == Some(expected)
 }
 
 fn current_entry_matches(
