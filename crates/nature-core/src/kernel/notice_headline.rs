@@ -79,19 +79,25 @@ const CUT_CREDENTIAL_KEYS: [&str; 6] = [
 
 fn redact_cut_credential(text: String) -> String {
     let start = text.rfind(is_separator).map_or(0, |index| index + 1);
-    let token = &text[start..];
+    // Punctuation glued to the token (`[sk-…`) does not make it a different key; it is kept.
+    let token = text[start..].trim_start_matches(['(', '[', '`', '<', '\'']);
+    let prefix_len = text[start..].len() - token.len();
     let lowered = token.to_ascii_lowercase();
     let keyed = CUT_CREDENTIAL_PREFIXES
         .iter()
         .any(|prefix| lowered.starts_with(prefix))
         || CUT_CREDENTIAL_KEYS.iter().any(|key| lowered.contains(key));
-    // `scheme://user:` is a user-info password whose `@` anchor was cut away.
+    // `scheme://user:` is a user-info password whose `@` anchor was cut away. A host with a
+    // port (`example.com:8443`, `[::1]:8080`) is not user-info and keeps its text.
     let user_info = token.contains("://")
-        && token
-            .split_once("://")
-            .is_some_and(|(_, authority)| authority.contains(':') && !authority.contains('@'));
+        && token.split_once("://").is_some_and(|(_, authority)| {
+            !authority.contains('@')
+                && authority.split(':').next().is_some_and(|user| {
+                    !user.is_empty() && !user.contains('.') && !user.starts_with('[')
+                })
+        });
     if keyed || user_info {
-        let mut output = text[..start].to_string();
+        let mut output = text[..start + prefix_len].to_string();
         output.push_str(CREDENTIAL_MARKER);
         return output;
     }
@@ -492,6 +498,19 @@ mod tests {
             at_limit("https://bob:hunter2"),
             at_limit_expected("https://bob:hunter2", CREDENTIAL_MARKER),
             "a user-info password whose @ was cut away is replaced"
+        );
+        assert_eq!(
+            at_limit("https://example.com:8443"),
+            at_limit_expected("https://example.com:8443", "https://example.com:8443"),
+            "a host with a port is not user-info"
+        );
+        assert_eq!(
+            at_limit("[sk-abcdefghij"),
+            format!(
+                "{} [{CREDENTIAL_MARKER}",
+                "x".repeat(MAX_HEADLINE_BYTES - 1 - "[sk-abcdefghij".len())
+            ),
+            "punctuation glued to a cut key is kept, the key body is redacted"
         );
         assert_eq!(
             at_limit("task-01a2"),
