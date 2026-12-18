@@ -185,6 +185,19 @@ impl SignalRepository for SqliteSignalRepository {
         let reconfigured = previous.is_some_and(|(kind, root, feed_url)| {
             kind != commit.kind.as_str() || root != commit.root || feed_url != commit.feed_url
         });
+        // A6 also clears the validators, body digest and continuation point of the previous
+        // configuration: the next poll of the reconfigured source is unconditional and starts a
+        // fresh baseline, whatever the poll that detected the change carried.
+        let (etag, last_modified, body_digest, resume_after) = if reconfigured {
+            (None, None, None, None)
+        } else {
+            (
+                commit.cursor.validators.etag.clone(),
+                commit.cursor.validators.last_modified.clone(),
+                commit.body_digest,
+                commit.cursor.resume_after.clone(),
+            )
+        };
 
         for signal in signals {
             let result = sqlx::query(
@@ -219,20 +232,21 @@ impl SignalRepository for SqliteSignalRepository {
         .bind(commit.kind.as_str())
         .bind(&commit.root)
         .bind(&commit.cursor.value)
-        .bind(&commit.cursor.validators.etag)
-        .bind(&commit.cursor.validators.last_modified)
-        .bind(&commit.cursor.resume_after)
+        .bind(etag)
+        .bind(last_modified)
+        .bind(resume_after)
         .bind(&commit.feed_url)
-        .bind(commit.body_digest.map(|digest| digest_bytes(&digest)))
+        .bind(body_digest.map(|digest| digest_bytes(&digest)))
         .bind(commit.last_polled_at_millis)
         .execute(&mut *tx)
         .await
         .map_err(write_error)?;
 
         // Enforcement point (RFC 0229 section 2): rows missing from the new table are removed only
-        // after a scan that started from the root (or after a reconfiguration). A continuation
-        // scan carries only the files it processed, so the untouched rows must survive.
-        if commit.full_scan || reconfigured {
+        // after a scan that started from the root and ran to completion (or after a
+        // reconfiguration). A scan that exhausted its budget or a continuation carries only the
+        // files it processed, so the untouched rows must survive.
+        if (commit.full_scan && commit.cursor.resume_after.is_none()) || reconfigured {
             sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
                 .bind(source_id.as_str())
                 .execute(&mut *tx)
@@ -381,15 +395,6 @@ mod tests {
                 None,
                 None,
                 feed_body.clone(),
-            ),
-            (
-                "feed without a body digest",
-                "feed",
-                None,
-                None,
-                None,
-                Some("https://example.com/feed.json"),
-                None,
             ),
             (
                 "feed with a resume point",
@@ -682,7 +687,6 @@ mod tests {
 
         let mut partial = directory_commit();
         partial.cursor.resume_after = Some("b.md".to_string());
-        partial.full_scan = false;
         partial.files = vec![file("a.md"), file("b.md")];
         repository
             .commit_poll(&source, &[], &partial)
@@ -755,7 +759,6 @@ mod tests {
 
         let mut moved = directory_commit();
         moved.root = Some("/tmp/other".to_string());
-        moved.full_scan = false;
         moved.cursor.resume_after = Some("z.md".to_string());
         repository
             .commit_poll(&source, &[signal("a", 1)], &moved)
@@ -767,7 +770,10 @@ mod tests {
             .expect("load state")
             .expect("state exists");
         assert_eq!(loaded.root.as_deref(), Some("/tmp/other"));
-        assert_eq!(loaded.cursor.resume_after.as_deref(), Some("z.md"));
+        assert_eq!(
+            loaded.cursor.resume_after, None,
+            "the continuation point resets"
+        );
         let stale: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM signal_source_files WHERE rel_path = 'old.md'",
         )
@@ -783,5 +789,33 @@ mod tests {
             signals, 1,
             "signals of the old configuration are kept and deduplicated"
         );
+    }
+
+    #[tokio::test]
+    async fn reconfigured_feed_drops_the_previous_validators_and_body_digest() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        repository
+            .commit_poll(&source, &[signal("a", 1)], &feed_commit(Some("\"old\"")))
+            .await
+            .expect("commit original URL");
+
+        let mut moved = feed_commit(Some("\"new\""));
+        moved.feed_url = Some("https://other.example.com/feed.json".to_string());
+        repository
+            .commit_poll(&source, &[], &moved)
+            .await
+            .expect("commit new URL");
+        let loaded = repository
+            .load_state(&source)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        assert_eq!(
+            loaded.feed_url.as_deref(),
+            Some("https://other.example.com/feed.json")
+        );
+        assert!(loaded.cursor.validators.is_empty(), "validators are reset");
+        assert_eq!(loaded.body_digest, None, "the body digest is reset");
     }
 }
