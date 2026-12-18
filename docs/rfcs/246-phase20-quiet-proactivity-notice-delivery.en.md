@@ -58,7 +58,7 @@ pub struct TopicId(String);        // "{source_id}/{topic_path}"
 pub enum Urgency { Normal, Urgent }
 
 pub struct TopicState {
-    pub salience: u32,             // saturates at salience_cap (default 1_000_000)
+    pub salience: u32,             // must stay <= salience_cap (default 1_000_000); exceeding it fails accumulation
     pub ignore_count: u32,
     pub last_notice_at_millis: Option<i64>,
 }
@@ -137,9 +137,11 @@ utc_offset = "+08:00"
   `threshold >= 1`, `cooldown_secs >= 1`, `daily_quota >= 1` (zero or negative rejected),
   `ignore_penalty >= 1`, `quiet_hours` time format, `utc_offset` range and format,
   `salience_cap >= urgent_delta`. Any failure prevents the SignalWatcher from starting.
-- The daily quota count is the number of `notice_operations` rows with `urgency = normal` whose
-  `dispatched_at` falls on the current local day, computed by a SQLite query, so it is consistent
-  across restarts and never depends on an in-memory counter.
+- The daily quota count is the number of `notice_operations` rows joined through `intent_id` to
+  `notice_intents.urgency = normal` whose `dispatched_at_millis` falls on the current local day,
+  regardless of final status (`Succeeded` / `Failed` / `Unknown` all consume one slot). It is
+  computed by a SQLite query, so it is consistent across restarts and never depends on an in-memory
+  counter.
 
 ## 4. Persistence model
 
@@ -160,7 +162,7 @@ CREATE TABLE notice_intents (
     intent_id           TEXT PRIMARY KEY,
     topic_id            TEXT NOT NULL REFERENCES notice_topics(topic_id),
     urgency             TEXT NOT NULL CHECK (urgency IN ('normal','urgent')),
-    dedupe_key          TEXT NOT NULL UNIQUE,   -- sha256(topic_id || triggering content_digest)
+    dedupe_key          TEXT NOT NULL UNIQUE,   -- triggering signal identity: sha256(source_id || key || content_digest)
     headline            TEXT NOT NULL,          -- DLP-processed (§6)
     state               TEXT NOT NULL CHECK (state IN ('inbox','deferred','queued','closed')),
     reason              TEXT NOT NULL,          -- quiet_hours / daily_quota / no_channel

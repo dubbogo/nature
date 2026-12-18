@@ -53,7 +53,7 @@ pub struct TopicId(String);        // "{source_id}/{topic_path}"
 pub enum Urgency { Normal, Urgent }
 
 pub struct TopicState {
-    pub salience: u32,             // 饱和于 salience_cap（默认 1_000_000）
+    pub salience: u32,             // 不得超过 salience_cap（默认 1_000_000）；超过时累计失败
     pub ignore_count: u32,
     pub last_notice_at_millis: Option<i64>,
 }
@@ -125,8 +125,9 @@ utc_offset = "+08:00"
   `threshold >= 1`、`cooldown_secs >= 1`、`daily_quota >= 1`（0 或负数拒绝）、
   `ignore_penalty >= 1`、`quiet_hours` 时间格式、`utc_offset` 范围与格式、
   `salience_cap >= urgent_delta`。任何一项失败都不启动 SignalWatcher。
-- 日配额计数 = `notice_operations` 中 `urgency = normal` 且 `dispatched_at` 落在当前本地日
-  的记录数，由 SQLite 查询得出，因此重启后一致；不依赖内存计数器。
+- 日配额计数 = `notice_operations` 经 `intent_id` 关联 `notice_intents.urgency = normal`、且
+  `dispatched_at_millis` 落在当前本地日的记录数，不区分最终状态（`Succeeded` / `Failed` /
+  `Unknown` 都已占用一次配额），由 SQLite 查询得出，因此重启后一致；不依赖内存计数器。
 
 ## 4. 持久化模型
 
@@ -147,7 +148,7 @@ CREATE TABLE notice_intents (
     intent_id           TEXT PRIMARY KEY,
     topic_id            TEXT NOT NULL REFERENCES notice_topics(topic_id),
     urgency             TEXT NOT NULL CHECK (urgency IN ('normal','urgent')),
-    dedupe_key          TEXT NOT NULL UNIQUE,   -- sha256(topic_id || triggering content_digest)
+    dedupe_key          TEXT NOT NULL UNIQUE,   -- 触发信号身份：sha256(source_id || key || content_digest)
     headline            TEXT NOT NULL,          -- 已过 DLP（§6）
     state               TEXT NOT NULL CHECK (state IN ('inbox','deferred','queued','closed')),
     reason              TEXT NOT NULL,          -- quiet_hours / daily_quota / no_channel
