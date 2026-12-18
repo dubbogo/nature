@@ -185,8 +185,8 @@ struct Candidate {
 enum ReadOutcome {
     /// The file was hashed within both budgets.
     Hashed { digest: [u8; 32], bytes: u64 },
-    /// The file was skipped and counted; it consumes no read budget.
-    Skipped,
+    /// The file was skipped and counted; any bytes already read are still charged.
+    Skipped { bytes: u64 },
     /// The remaining per-poll byte budget cannot hold this file; stop the scan here so the
     /// next poll resumes after the last processed file instead of reading a partial file.
     Budget,
@@ -229,7 +229,7 @@ impl DirectorySource {
                 break;
             }
             let remaining = self.inner.limits.max_total_bytes - total_bytes;
-            let allowance = self.inner.limits.max_file_bytes.min(remaining);
+            let allowance = self.file_cap().min(remaining);
             match self.read_candidate(candidate, &mut parents, &mut counters, allowance) {
                 ReadOutcome::Hashed { digest, bytes } => {
                     total_bytes += bytes;
@@ -254,11 +254,14 @@ impl DirectorySource {
                     }
                     last_processed = Some(candidate.rel_path.clone());
                 }
-                ReadOutcome::Skipped => {
+                ReadOutcome::Skipped { bytes } => {
+                    total_bytes += bytes;
                     // Skipped entries do not consume the read budget and never move the
                     // continuation point: the leg must stay placeable by the repository.
                 }
                 ReadOutcome::Budget => {
+                    // The scan stops here; the bytes already read are not committed and the
+                    // next poll starts with a fresh budget.
                     budget_exhausted = true;
                     break;
                 }
@@ -288,6 +291,15 @@ impl DirectorySource {
             budget_exhausted,
             files,
         })
+    }
+
+    /// Largest file that can ever be hashed in one poll. A file above this is skipped instead
+    /// of being retried forever when `max_total_bytes` is below `max_file_bytes`.
+    fn file_cap(&self) -> u64 {
+        self.inner
+            .limits
+            .max_file_bytes
+            .min(self.inner.limits.max_total_bytes)
     }
 
     /// Walks the whole tree from the anchor with handle-relative, no-follow opens.
@@ -381,9 +393,10 @@ impl DirectorySource {
         counters: &mut ScanCounters,
         allowance: u64,
     ) -> ReadOutcome {
-        if candidate.len > self.inner.limits.max_file_bytes {
+        let file_cap = self.file_cap();
+        if candidate.len > file_cap {
             counters.skipped_too_large += 1;
-            return ReadOutcome::Skipped;
+            return ReadOutcome::Skipped { bytes: 0 };
         }
         if candidate.len > allowance {
             return ReadOutcome::Budget;
@@ -392,21 +405,21 @@ impl DirectorySource {
             Ok(parent) => parent,
             Err(_) => {
                 counters.skipped_special += 1;
-                return ReadOutcome::Skipped;
+                return ReadOutcome::Skipped { bytes: 0 };
             }
         };
         let file = match open_child(&parent, &candidate.name, OFlags::NONBLOCK) {
             Ok(file) => file,
             Err(_) => {
                 counters.skipped_special += 1;
-                return ReadOutcome::Skipped;
+                return ReadOutcome::Skipped { bytes: 0 };
             }
         };
         let stat = match rustix::fs::fstat(&file) {
             Ok(stat) => stat,
             Err(_) => {
                 counters.skipped_special += 1;
-                return ReadOutcome::Skipped;
+                return ReadOutcome::Skipped { bytes: 0 };
             }
         };
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
@@ -414,33 +427,40 @@ impl DirectorySource {
             || stat.st_ino != candidate.ino
         {
             counters.skipped_special += 1;
-            return ReadOutcome::Skipped;
+            return ReadOutcome::Skipped { bytes: 0 };
         }
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
-            // Read at most one byte past the allowance: that byte proves the file no longer
-            // fits, without ever consuming more than the budget allows.
-            let want = ((allowance + 1 - total) as usize).min(buffer.len());
+            // One probe byte past the allowance proves the file no longer fits; it is charged
+            // to the poll budget like any other byte. Saturating arithmetic and the clamp keep
+            // huge configured limits and 32-bit `usize` safe.
+            let probe = allowance.saturating_add(1).saturating_sub(total);
+            let want = usize::try_from(probe)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            if want == 0 {
+                break;
+            }
             match rustix::io::read(&file, &mut buffer[..want]) {
                 Ok(0) => break,
                 Ok(count) => {
                     total += count as u64;
                     if total > allowance {
                         // The file grew after the metadata check; it is not hashed in part.
-                        if allowance < self.inner.limits.max_file_bytes {
+                        if allowance < file_cap {
                             return ReadOutcome::Budget;
                         }
                         counters.skipped_too_large += 1;
-                        return ReadOutcome::Skipped;
+                        return ReadOutcome::Skipped { bytes: total };
                     }
                     hasher.update(&buffer[..count]);
                 }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => {
                     counters.skipped_special += 1;
-                    return ReadOutcome::Skipped;
+                    return ReadOutcome::Skipped { bytes: total };
                 }
             }
         }

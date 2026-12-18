@@ -459,6 +459,36 @@ fn repeated_full_scans_see_new_files() {
     assert_eq!(changed(source.scan(None).unwrap()).0.len(), 3);
 }
 
+#[test]
+fn file_larger_than_the_whole_poll_budget_is_skipped_not_retried_forever() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.bin", vec![b'x'; 768].as_slice());
+    write(&root, "b.txt", b"ok");
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_file_bytes: 1024,
+            max_total_bytes: 512,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let (first, cursor, exhausted, _) = changed(source.scan(None).unwrap());
+    assert!(!exhausted, "an unprocessable file must not stall the scan");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].key, "b.txt");
+    assert_eq!(cursor.resume_after, None);
+    assert_eq!(source.counters().skipped_too_large, 1);
+    let (second, _, exhausted, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert!(!exhausted);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].key, "b.txt");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn case_only_rename_is_a_new_signal_if_key_differs() {
