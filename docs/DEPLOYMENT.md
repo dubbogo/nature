@@ -1,6 +1,6 @@
 # nature 部署与回滚
 
-本文描述 Phase 7 的本地部署准备与 Phase 18 的主服务路由装配状态。它不是云厂商生产部署手册；
+本文描述 Phase 7 的本地部署准备与 Phase 18～20 的主服务路由装配状态。它不是云厂商生产部署手册；
 未在本机验证的目标一律记为 `NOT_RUN`，不得宣称生产可用。
 
 ## 发布工件
@@ -50,6 +50,7 @@ $env:NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 | Task API 与 Schema | `/api/tasks`、`/api/schema/tasks` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | 运行状态快照 | `GET /api/status` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
+| Phase 20 Inbox | `GET /api/inbox`、`POST /api/inbox/{intent_id}/close`、`POST /api/inbox/{intent_id}/ignore` | 是 | 是 | 是 | 本地进程 / 真实通知通道 `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
 | trusted-host 审计 | `GET /api/trusted-host/retention-orchestration/audit` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
 | trusted-host Schema | `GET /api/schema/trusted-host/retention-orchestration` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
@@ -71,6 +72,8 @@ $env:NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
   模型输出、凭据或路径。快照失败返回不带原因的 503。
   其中 Task Lane 的队列状态尚未接入生产装配，`queue` 块里的容量是配置常量、计数恒为 0，属于占位；
   Task 状态计数、资源与最近错误来自真实持久化状态。
+- **Phase 20 Inbox**：主 Router 已装配查询、关闭与忽略路由；默认没有外部通知通道，真实通道投递
+  不属于 Phase 20 验收范围。服务仍没有认证或 TLS，只能按本文的 loopback 边界运行。
 - 表中的“本地进程 `NOT_RUN`”指：路由可达性、SSE 真实回环监听与优雅停机由 Composition 级测试
   （`phase18_service_router_composition`，Linux 回环）证明，但本文没有以发行版二进制做过人工启动验证。
   该测试在回环 TCP 不可用的宿主上（例如被本机网络驱动拦截的 Windows 环境）会在 A-05 用例超时失败，

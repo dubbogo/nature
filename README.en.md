@@ -8,7 +8,7 @@ nature is not a model SDK, and not a wrapper around some coding agent. It treats
 
 ## Status
 
-**Phases 0–18 are delivered; Phase 19 is implemented.** The repository
+**Phases 0–19 are delivered; Phase 20 is implemented and accepted.** The repository
 contains the core contracts, dual engines, MCP, dual lanes, SQLite recovery, Memory / Worktree, the
 Task HTTP API, Operation Review, and trusted-host retention boundaries; Phase 18 wires the Outbox
 publisher, approval resume, ticket binding, SSE/monitoring, and the trusted-host router into the main
@@ -16,7 +16,10 @@ service. The contract/library scope and validation boundary of Phases 0–17 are
 comments of the
 corresponding issues; the repository no longer keeps phase report files. Phase 19 delivers the
 SignalWatcher, SQLite cursor, Feed Adapter, Unix/Windows directory Adapters, and service wiring.
-See the closing comment on [#239](https://github.com/dubbogo/nature/issues/239) for Linux, Windows and macOS acceptance scope and results. Phases 20–22 have not started.
+See the closing comment on [#239](https://github.com/dubbogo/nature/issues/239) for Linux, Windows and macOS acceptance scope and results.
+Phase 20 delivers the Quiet Gate, notice ledger/dispatcher, Inbox API and notice DLP; see the closing
+comment on [#249](https://github.com/dubbogo/nature/issues/249) for acceptance. Phases 21–22 have not
+started and each still requires separate approval.
 
 | Item | Location | Status |
 | --- | --- | --- |
@@ -38,6 +41,7 @@ See the closing comment on [#239](https://github.com/dubbogo/nature/issues/239) 
 | Operation review and trusted-host retention boundaries | `crates/nature-core/src/runtime/`, `crates/nature-core/src/adapters/storage/` | Phases 8–17 delivered at contract/library scope |
 | Production wiring closure | `bootstrap/composition_root.rs`, service lifecycle and end-to-end tests | Phase 18 delivered |
 | Zero-token external signal ingestion | `crates/nature-core/src/runtime/signal_watcher.rs`, `crates/nature-core/src/adapters/signals/` | Phase 19 Unix/Windows scope delivered; see #239 for platform evidence |
+| Quiet gating, notice ledger and Inbox | `crates/nature-core/src/runtime/`, `crates/nature-core/src/adapters/` | Phase 20 delivered; no external notice channel by default, see #249 for acceptance |
 
 ## Design highlights
 

@@ -59,7 +59,7 @@ pub struct TopicState {
 }
 
 pub fn effective_delta(delta: u32, ignore_count: u32, floor: u32) -> Option<u32>
-pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Option<TopicState>
+pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Result<TopicState, NoticeError>
 ```
 
 - `topic_path`：目录源取 `ExternalSignal.key` 的父目录（根目录为空串，分隔符固定 `/`）；
@@ -67,9 +67,10 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Opti
   不含文件名，保证“同一目录连续出现新文件”累积到同一主题。
 - `Urgency` 来自 `[[signal_sources]]` 新增的可选字段 `urgency`（`"normal"` | `"urgent"`，
   缺省 `"normal"`）；不由文件名、内容或模型推断。
-- 有效增量下限 `floor` 默认 5；`effective_delta` 在 `delta`、惩罚或累计溢出 `u32`/`cap`
-  时返回 `None`，调用方按 `TooLarge` 记录 Inbox 事实，**不**回绕、不静默饱和。
-- `ignore_count` 由用户在 Inbox 上执行“忽略”产生（§5），每次 `+1`，`u32` 溢出时拒绝操作。
+- 有效增量下限 `floor` 默认 5；`effective_delta` 在 `delta` 或惩罚计算溢出 `u32` 时返回
+  `None`，`accumulate` 在累计结果溢出 `u32` 或超过 `cap` 时返回 `TooLarge`。调用方记录
+  Inbox 事实，**不**回绕、不静默饱和。
+- `ignore_count` 由用户在 Inbox 上执行“忽略”产生（§7），每个 Intent 至多 `+1`，`u32` 溢出时拒绝操作。
 - 所有身份哈希（`dedupe_key`、`idempotency_key`）与 `args_hash` 同口径：统一调用既有的 `kernel::json_digest::canonical_sha256`（规格 §10 的 Canonical JSON + SHA-256 实现），禁止直接拼接字符串，避免 (`ab`, `c`) 与 (`a`, `bc`) 同哈希。
 
 ## 2. 门控顺序与决策
@@ -210,9 +211,10 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 
 ## 7. Inbox 接口与人工操作
 
-- 在主服务 Task HTTP API（Phase 13 的 Axum router）上新增只读 `GET /inbox`（分页、按 `created_at_millis` 倒序），
-  以及 `POST /inbox/{intent_id}/close` 与 `POST /inbox/{intent_id}/ignore`；
-  `ignore` 使主题 `ignore_count + 1` 并把 Intent 置 `closed`，不创建 Operation。
+- 在主服务 Task HTTP API（Phase 13 的 Axum router）上新增只读 `GET /api/inbox`（分页、按 `created_at_millis` 倒序），
+  以及 `POST /api/inbox/{intent_id}/close` 与 `POST /api/inbox/{intent_id}/ignore`；
+  `ignore` 使主题 `ignore_count` 对每个 Intent 至多 `+1` 并把 Intent 置 `closed`，不创建 Operation。
+  `close` 与 `ignore` 均可重复调用；先 `close` 后 `ignore` 仍只补记一次忽略，重复 `ignore` 不再增加计数。
 - Phase 20 不新增 Notice 核验端点；`notice_operation_reviews` 的写入复用现有核验 API 形态，
   在第一个通道 RFC 中随通道一起交付。
 
@@ -231,12 +233,12 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 | --- | --- |
 | 显著度 59/60/61 | `threshold_59_is_below_60_passes_61_passes` |
 | 忽略 0/1/多次、下限 5 | `ignore_penalty_0_1_many_min_delta_5`、`effective_delta_overflow_is_rejected` |
-| 22:59/23:00/07:59/08:00、跨午夜、显式时区 | `quiet_hours_boundaries`、`quiet_hours_cross_midnight`、`quiet_hours_fixed_offset_day_rollover`、`iana_timezone_is_invalid_config` |
-| 配额 2/3/4、紧急事件、冷却边界、重启一致 | `daily_quota_2_3_4_normal`、`urgent_bypasses_quota_and_quiet_hours`、`cooldown_boundary_24h`、`quota_survives_restart` |
+| 22:59/23:00/07:59/08:00、跨午夜、显式时区 | `quiet_hours_boundaries`、`quiet_hours_cross_midnight`、`quiet_hours_fixed_offset_day_rollover`、`rejects_malformed_values_and_startup_boundaries` |
+| 配额 2/3/4、紧急事件、冷却边界、重启一致 | `daily_quota_2_3_4_normal_and_quota_survives_restart`、`urgent_bypasses_quota_and_quiet_hours`、`cooldown_boundary_24h` |
 | 未过门控只写 Inbox/deferred | `failed_gates_never_call_delivery_port`（探针 Port 断言调用次数为 0） |
-| `Executing` 恢复为 `Unknown`、不重发、人工处置后新 attempt | `executing_becomes_unknown_on_restart`、`unknown_is_not_replayed`、`manual_resolution_allows_new_attempt` |
+| `Executing` 恢复为 `Unknown`、不重发、人工处置后新 attempt | `executing_becomes_unknown_on_restart_unknown_is_not_replayed_and_manual_resolution_allows_new_attempt` |
 | DLP | `dlp_strips_credentials_paths_and_long_lines`、`logs_never_contain_headline` |
-| 配置 fail-closed | `invalid_config_rejected_at_startup`（表驱动：时区、区间、0/负配额、溢出） |
+| 配置 fail-closed | `rejects_malformed_values_and_startup_boundaries`、`config_startup_calls_the_validator`（表驱动：时区、区间、0/负配额、溢出） |
 
 # Drawbacks
 

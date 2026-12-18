@@ -53,7 +53,7 @@ each interpreting "salience", "quiet" and "quota".
 
 ## 1. Topics and salience
 
-``rust
+```rust
 pub struct TopicId(String);        // "{source_id}/{topic_path}"
 pub enum Urgency { Normal, Urgent }
 
@@ -64,8 +64,8 @@ pub struct TopicState {
 }
 
 pub fn effective_delta(delta: u32, ignore_count: u32, floor: u32) -> Option<u32>
-pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Option<TopicState>
-``
+pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Result<TopicState, NoticeError>
+```
 
 - `topic_path`: for a directory source it is the parent directory of `ExternalSignal.key` (empty
   string for the root, `/` as separator); for a feed source it is always empty (the whole feed is
@@ -73,23 +73,24 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Opti
   in the same directory every time" accumulates on one topic.
 - `Urgency` comes from a new optional `[[signal_sources]]` field `urgency` (`"normal"` | `"urgent"`,
   default `"normal"`); it is never inferred from file names, content or a model.
-- The effective-delta floor defaults to 5; `effective_delta` returns `None` when `delta`, the
-  penalty or the accumulated value would overflow `u32`/`cap`. The caller records an Inbox fact as
-  `TooLarge` and neither wraps around nor saturates silently.
-- `ignore_count` is increased by the user's "ignore" action on the Inbox (§7); `+1` per action, and
-  the action is refused on `u32` overflow.
+- The effective-delta floor defaults to 5; `effective_delta` returns `None` when the `delta` or
+  penalty calculation overflows `u32`, and `accumulate` returns `TooLarge` when the accumulated
+  value overflows `u32` or exceeds `cap`. The caller records an Inbox fact and neither wraps around
+  nor saturates silently.
+- `ignore_count` is increased by the user's "ignore" action on the Inbox (§7), at most once per
+  Intent, and the action is refused on `u32` overflow.
 - Every identity hash (`dedupe_key`, `idempotency_key`) follows the `args_hash` rule: it is computed by the existing `kernel::json_digest::canonical_sha256` (the Canonical JSON + SHA-256 implementation of spec section 10); raw string concatenation is forbidden so that (`ab`, `c`) and (`a`, `bc`) never share a hash.
 
 ## 2. Gate order and decisions
 
-``rust
+```rust
 pub enum GateDecision {
     Duplicate,                                      // the same signal was already processed
     Inbox { reason: InboxReason },                  // cooldown / threshold / no channel
     Deferred { reason: DeferReason, deliver_after_millis: i64 }, // quiet hours / quota
     Notice,                                         // delivery allowed
 }
-``
+```
 
 | Order | Gate | Rule | On failure |
 | --- | --- | --- | --- |
@@ -110,7 +111,7 @@ pub enum GateDecision {
 
 ## 3. Local time, quiet hours and day rollover
 
-``toml
+```toml
 [quiet_gate]
 normal_delta = 35
 urgent_delta = 100
@@ -124,7 +125,7 @@ daily_quota = 3
 start = "23:00"
 end = "08:00"
 utc_offset = "+08:00"
-``
+```
 
 - Phase 20 **adds no time-zone database**. Local time = `epoch_millis + utc_offset`, where
   `utc_offset` is a fixed offset in `-14:00..=+14:00` written as `HH:MM`. IANA names (such as
@@ -148,7 +149,7 @@ utc_offset = "+08:00"
 
 All write transactions use `BEGIN IMMEDIATE` (spec §11.1).
 
-``sql
+```sql
 CREATE TABLE notice_topics (
     topic_id            TEXT PRIMARY KEY,
     source_id           TEXT NOT NULL,
@@ -187,7 +188,7 @@ CREATE TABLE notice_operations (
     result_summary      TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE status IN ('Pending','Executing');
-``
+```
 
 - `inbox`: a user-visible fact that is never delivered; `deferred`: waiting for `deliver_after`;
   `queued`: handed to the dispatcher; `closed`: closed manually by the user.
@@ -231,10 +232,12 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 
 ## 7. Inbox API and manual actions
 
-- Add a read-only `GET /inbox` (paginated, `created_at_millis` descending) on the main-service
+- Add a read-only `GET /api/inbox` (paginated, `created_at_millis` descending) on the main-service
   Task HTTP API (the Phase 13 Axum router), together with
-  `POST /inbox/{intent_id}/close` and `POST /inbox/{intent_id}/ignore`; `ignore` increments the
-  topic's `ignore_count`, closes the Intent and creates no Operation.
+  `POST /api/inbox/{intent_id}/close` and `POST /api/inbox/{intent_id}/ignore`; `ignore` increments the
+  topic's `ignore_count` at most once per Intent, closes the Intent and creates no Operation.
+  Both `close` and `ignore` are idempotent; `ignore` after `close` records the single ignore if none
+  was recorded before, while repeated `ignore` calls do not increase the count again.
 - Phase 20 adds no notice-review endpoint; writes to `notice_operation_reviews` reuse the existing
   review API shape and ship with the first channel RFC.
 
@@ -255,12 +258,12 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 | --- | --- |
 | Salience 59/60/61 | `threshold_59_is_below_60_passes_61_passes` |
 | Ignore 0/1/many, floor 5 | `ignore_penalty_0_1_many_min_delta_5`, `effective_delta_overflow_is_rejected` |
-| 22:59/23:00/07:59/08:00, cross-midnight, explicit time zone | `quiet_hours_boundaries`, `quiet_hours_cross_midnight`, `quiet_hours_fixed_offset_day_rollover`, `iana_timezone_is_invalid_config` |
-| Quota 2/3/4, urgent events, cooldown boundary, restart consistency | `daily_quota_2_3_4_normal`, `urgent_bypasses_quota_and_quiet_hours`, `cooldown_boundary_24h`, `quota_survives_restart` |
+| 22:59/23:00/07:59/08:00, cross-midnight, explicit time zone | `quiet_hours_boundaries`, `quiet_hours_cross_midnight`, `quiet_hours_fixed_offset_day_rollover`, `rejects_malformed_values_and_startup_boundaries` |
+| Quota 2/3/4, urgent events, cooldown boundary, restart consistency | `daily_quota_2_3_4_normal_and_quota_survives_restart`, `urgent_bypasses_quota_and_quiet_hours`, `cooldown_boundary_24h` |
 | Failed gates only write Inbox/deferred | `failed_gates_never_call_delivery_port` (probe Port asserts zero calls) |
-| `Executing` recovers to `Unknown`, no resend, new attempt after manual resolution | `executing_becomes_unknown_on_restart`, `unknown_is_not_replayed`, `manual_resolution_allows_new_attempt` |
+| `Executing` recovers to `Unknown`, no resend, new attempt after manual resolution | `executing_becomes_unknown_on_restart_unknown_is_not_replayed_and_manual_resolution_allows_new_attempt` |
 | DLP | `dlp_strips_credentials_paths_and_long_lines`, `logs_never_contain_headline` |
-| Fail-closed configuration | `invalid_config_rejected_at_startup` (table-driven: time zone, interval, zero/negative quota, overflow) |
+| Fail-closed configuration | `rejects_malformed_values_and_startup_boundaries`, `config_startup_calls_the_validator` (table-driven: time zone, interval, zero/negative quota, overflow) |
 
 # Drawbacks
 
