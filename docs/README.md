@@ -39,6 +39,32 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/dubbogo/
 各阶段的验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中，
 本目录不再保留阶段报告文件。
 
+### Phase 0～17 历史验收快照索引
+
+| Phase | 证据 Issue |
+| --- | --- |
+| 0 | [#243](https://github.com/dubbogo/nature/issues/243) |
+| 1 | [#23](https://github.com/dubbogo/nature/issues/23) |
+| 2 | [#30](https://github.com/dubbogo/nature/issues/30) |
+| 3 | [#35](https://github.com/dubbogo/nature/issues/35) |
+| 4 | [#50](https://github.com/dubbogo/nature/issues/50) |
+| 5 | [#58](https://github.com/dubbogo/nature/issues/58) |
+| 6 | [#74](https://github.com/dubbogo/nature/issues/74) |
+| 7 | [#84](https://github.com/dubbogo/nature/issues/84) |
+| 8 | [#108](https://github.com/dubbogo/nature/issues/108) |
+| 9 | [#116](https://github.com/dubbogo/nature/issues/116) |
+| 10 | [#128](https://github.com/dubbogo/nature/issues/128) |
+| 11 | [#137](https://github.com/dubbogo/nature/issues/137) |
+| 12 | [#155](https://github.com/dubbogo/nature/issues/155) |
+| 13 | [#169](https://github.com/dubbogo/nature/issues/169) |
+| 14 | [#175](https://github.com/dubbogo/nature/issues/175) |
+| 15 | [#188](https://github.com/dubbogo/nature/issues/188) |
+| 16 | [#200](https://github.com/dubbogo/nature/issues/200) |
+| 17 | [#204](https://github.com/dubbogo/nature/issues/204) |
+
+这些评论保存的是删除前报告的逐字快照；其中的仓库相对链接可能已失效，后续更正与当前状态仍以对应
+Issue、PR 和 exact-Head CI 证据为准。
+
 ## 文档规则
 
 - 权威顺序：规格是**需求**的权威来源；RFC 是**设计意图**的记录；源码是**已实现行为**的权威来源。三者不一致时按这个顺序判断。[IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) 不在这条链上——它是对规格阶段化之后的执行台账，只回答「做到哪一步、下一件事是什么」，与规格冲突一律以规格为准。
