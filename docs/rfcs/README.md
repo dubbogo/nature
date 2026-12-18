@@ -63,6 +63,7 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 - [0186-phase16-trusted-host-audit-projection.md](0186-phase16-trusted-host-audit-projection.md)：Phase 16 可信宿主审计投影边界。
 - [0205-phase17-trusted-host-audit-http-transport.md](0205-phase17-trusted-host-audit-http-transport.md)：Phase 17 可信宿主审计 HTTP 传输边界。
 - [0229-phase19-zero-token-signal-ingestion.md](0229-phase19-zero-token-signal-ingestion.md)：Phase 19 0-Token 目录与 Feed 信号感知契约。
+- [0000-phase20-quiet-proactivity-notice-delivery.md](0000-phase20-quiet-proactivity-notice-delivery.md)：Phase 20 静默优先显著度门控与崩溃安全 Notice 投递契约。
 
 ## 公开内容与引用
 
