@@ -46,10 +46,11 @@ const CREDENTIAL_KEYS: [&str; 13] = [
 
 /// Returns the Inbox-safe form of a signal headline.
 pub fn sanitise_notice_headline(raw: &str) -> String {
-    // The Phase 19 sanitiser cuts at 512 bytes. A credential that straddles the cut keeps only
-    // its prefix and a short tail, too short for the length rules below, so the cut token is
-    // redacted when the input was actually truncated.
-    let truncated = raw.len() > MAX_HEADLINE_BYTES;
+    // The Phase 19 sanitiser cuts at 512 bytes (already applied where the signal is stored). A
+    // credential that straddles the cut keeps only its prefix and a short tail, too short for
+    // the length rules below, so the cut token is redacted whenever the input is at the limit,
+    // which is the only shape a truncated line can have here.
+    let truncated = raw.len() >= MAX_HEADLINE_BYTES;
     let base = sanitise_headline(raw);
     let stripped = strip_credentials(&strip_paths(&base));
     let stripped = if truncated {
@@ -227,9 +228,13 @@ fn strip_credentials(text: &str) -> String {
             let start = text[..terminator]
                 .rfind(is_separator)
                 .map_or(0, |index| index + 1);
-            // `Key: value` headers and `key= value` carry their value after the spaces.
+            // `Key: value` headers and `key= value` carry their value after the whitespace.
             let mut value_start = terminator + 1;
-            while text[value_start..].starts_with(' ') {
+            while text[value_start..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_whitespace())
+            {
                 value_start += 1;
             }
             let end = if text[value_start..].chars().next().is_some_and(is_separator)
@@ -241,8 +246,15 @@ fn strip_credentials(text: &str) -> String {
             };
             // `Authorization: <scheme> <token>` carries two tokens; the scheme alone is not
             // the secret, so the second token is part of the value.
-            let end = if key == "authorization:" && text[end..].starts_with(' ') {
-                value_end(text, end + 1)
+            let second_token = text[end..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_whitespace());
+            let end = if key == "authorization:" && second_token {
+                value_end(
+                    text,
+                    end + text[end..].chars().next().map_or(1, char::len_utf8),
+                )
             } else {
                 end
             };
@@ -398,6 +410,10 @@ mod tests {
             "[credential]"
         );
         assert_eq!(
+            strip_credentials("Password:\thunter2 token=\tabc Authorization:\tBearer abc"),
+            "[credential] [credential] [credential]"
+        );
+        assert_eq!(
             strip_credentials("-----BEGIN PRIVATE KEY-----\nMIIEow"),
             "[credential]\nMIIEow"
         );
@@ -447,13 +463,21 @@ mod tests {
         // cannot keep the result under the limit.
         // A credential cut by the 512-byte boundary keeps only a short tail; the cut token is
         // redacted because the input was truncated.
-        let cut = format!("{} sk-abcdefghij", "x".repeat(505));
-        let cut = sanitise_notice_headline(&cut);
+        // Production shape: the signal storage already applied the Phase 19 cut, so the input is
+        // exactly 512 bytes and ends inside the key body.
+        let stored = sanitise_headline(&format!("{} sk-abcdefghij", "x".repeat(505)));
+        assert_eq!(stored.len(), MAX_HEADLINE_BYTES);
+        let cut = sanitise_notice_headline(&stored);
+        assert!(!cut.contains("sk-"), "{cut}");
+        // Growing the cut token past the limit is answered by the whole-line fallback.
         assert!(
             cut == REDACTED_MARKER || cut.ends_with(CREDENTIAL_MARKER),
             "{cut}"
         );
-        assert!(!cut.contains("sk-abcdefghij"));
+        // A 512-byte line whose tail is not credential-shaped keeps its last token.
+        let plain = sanitise_headline(&format!("{} done", "x".repeat(508)));
+        // The Phase 19 cut leaves "don" (512 bytes); it is not credential-shaped, so it stays.
+        assert!(sanitise_notice_headline(&plain).ends_with("don"));
         assert_eq!(
             sanitise_notice_headline("note sk-abcdefghij"),
             "note sk-abcdefghij"
