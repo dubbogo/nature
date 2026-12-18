@@ -1348,6 +1348,7 @@ mod quiet_gate_config_tests {
             "[quiet_gate]\nthreshold = -1",
             "[quiet_gate]\ndaily_quota = 0",
             "[quiet_gate]\ncooldown_secs = 0",
+            "[quiet_gate]\ncooldown_secs = 9223372036854776",
             "[quiet_gate]\nmin_delta = 0",
             "[quiet_gate]\nnormal_delta = 99999999999",
             "[quiet_gate]\nnormal_delta = 0\n[quiet_gate.quiet_hours]\nstart = \"23:00\"\nend = \"08:00\"\nutc_offset = \"+08:00\"",

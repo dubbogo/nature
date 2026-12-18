@@ -75,7 +75,10 @@ impl QuietGateConfig {
                 reason: "must be positive and salience_cap must cover urgent_delta",
             });
         }
-        if self.cooldown_millis == 0 || self.daily_quota == 0 {
+        if self.cooldown_millis == 0
+            || self.cooldown_millis > i64::MAX as u64
+            || self.daily_quota == 0
+        {
             return Err(NoticeError::InvalidValue {
                 field: "quota",
                 reason: "cooldown and daily quota must be positive",
@@ -252,7 +255,7 @@ pub fn cooldown_remaining(
     cooldown_millis: u64,
 ) -> i64 {
     let elapsed = now_millis.saturating_sub(last_notice_at_millis).max(0) as u64;
-    (cooldown_millis.saturating_sub(elapsed)) as i64
+    i64::try_from(cooldown_millis.saturating_sub(elapsed)).unwrap_or(i64::MAX)
 }
 
 /// Local minutes since local midnight for the given fixed offset.
@@ -277,7 +280,12 @@ pub fn next_local_day_start_after(
 ) -> i64 {
     let shifted_millis = now_millis + i64::from(utc_offset_minutes) * 60 * 1000;
     let next_local_day = (shifted_millis.div_euclid(24 * 60 * 60 * 1000) + 1) * 24 * 60 * 60 * 1000;
-    first_non_quiet_boundary(next_local_day, utc_offset_minutes, quiet_hours)
+    let offset_millis = i64::from(utc_offset_minutes) * 60 * 1000;
+    first_non_quiet_boundary(
+        next_local_day - offset_millis,
+        utc_offset_minutes,
+        quiet_hours,
+    )
 }
 
 /// Epoch millis at the end of the quiet interval that contains `now_millis`.
@@ -304,7 +312,8 @@ pub fn quiet_hours_end_after(
     } else {
         local_day * 24 * 60 * 60 * 1000 + i64::from(quiet.end_minute) * 60 * 1000
     };
-    first_non_quiet_boundary(end_boundary, utc_offset_minutes, quiet)
+    let offset_millis = i64::from(utc_offset_minutes) * 60 * 1000;
+    first_non_quiet_boundary(end_boundary - offset_millis, utc_offset_minutes, quiet)
 }
 
 /// Returns `true` when the local minute is in `[start, end)`; equal bounds disable the gate.
@@ -468,6 +477,10 @@ mod tests {
         assert_eq!(local_minute_of_day(24 * 60 * 60 * 1000, 0), 0);
         assert_eq!(local_day_key(24 * 60 * 60 * 1000, 0), 1);
         assert_eq!(local_day_key(24 * 60 * 60 * 1000 - 1, 0), 0);
+        assert_eq!(
+            quiet_hours_end_after(hour(6), -5 * 60, CONFIG.quiet_hours),
+            hour(13)
+        );
     }
 
     #[test]
@@ -487,7 +500,7 @@ mod tests {
             evaluate(&quiet, Urgency::Normal, hour(23), 0, true, &CONFIG),
             GateDecision::Deferred {
                 reason: DeferReason::QuietHours,
-                deliver_after_millis: hour(8) + 24 * 60 * 60 * 1000,
+                deliver_after_millis: hour(24),
             }
         );
         let quota = state(100);
@@ -502,7 +515,7 @@ mod tests {
             ),
             GateDecision::Deferred {
                 reason: DeferReason::DailyQuota,
-                deliver_after_millis: 24 * 60 * 60 * 1000,
+                deliver_after_millis: hour(24),
             }
         );
         let channel = state(100);

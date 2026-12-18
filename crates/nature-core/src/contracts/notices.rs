@@ -133,9 +133,9 @@ pub enum NoticeError {
 
 /// Delivery boundary for a fully queued notice Intent.
 ///
-/// Enforcement point: callers must commit a `Pending`/`Executing` notice operation before this
-/// method is invoked. An uncertain transport result must remain unknown; it must never be
-/// automatically classified as success or retried.
+/// Enforcement point: callers must win and commit the conditional `Pending` to `Executing`
+/// transition before this method is invoked. An uncertain transport result must remain unknown;
+/// it must never be automatically classified as success or retried.
 #[async_trait]
 pub trait NoticeDeliveryPort: Send + Sync {
     /// Delivers one already persisted Intent and returns a transport-level outcome.

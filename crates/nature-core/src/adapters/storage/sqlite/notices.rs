@@ -10,7 +10,7 @@ mod tests {
     use super::super::{migration_delta_after_second_run, open};
     use tempfile::TempDir;
 
-    async fn pool() -> SqlitePool {
+    async fn pool() -> (TempDir, SqlitePool) {
         let temp = TempDir::new().expect("create temporary directory");
         let pool = open(&temp.path().join("nature.db"))
             .await
@@ -18,12 +18,12 @@ mod tests {
         migration_delta_after_second_run(&pool)
             .await
             .expect("run migrations");
-        pool
+        (temp, pool)
     }
 
     #[tokio::test]
     async fn notice_ledger_schema_is_created_and_dedupe_is_unique() {
-        let pool = pool().await;
+        let (_temp, pool) = pool().await;
         sqlx::query(
             "INSERT INTO notice_topics              (topic_id, source_id, urgency, salience, ignore_count, updated_at_millis)              VALUES ('topic', 'docs', 'normal', 0, 0, 1)",
         )
@@ -47,7 +47,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_one_pending_or_executing_operation_is_allowed_per_intent() {
-        let pool = pool().await;
+        let (_temp, pool) = pool().await;
         sqlx::query(
             "INSERT INTO notice_topics              (topic_id, source_id, urgency, salience, ignore_count, updated_at_millis)              VALUES ('topic', 'docs', 'normal', 0, 0, 1)",
         )
