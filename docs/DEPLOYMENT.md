@@ -38,7 +38,7 @@ $env:NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 
 默认只绑定 `127.0.0.1`。不要把服务暴露到公网；仓库尚未交付 TLS、认证或反向代理配置。
 
-## 主服务路由（Phase 18 装配）
+## 主服务路由（Phase 18～20 装配）
 
 主服务只有 `bootstrap::build_persistent` 一个装配入口；下表的状态以该入口实际合并的路由为准，
 不以库级测试为准。四种状态的含义：**contract** 规格已定义；**library** 代码已实现并有库级测试；
