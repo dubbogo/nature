@@ -64,33 +64,39 @@ pub fn sanitise_notice_headline(raw: &str) -> String {
     stripped
 }
 
-/// Fragments that mark the last token of a truncated line as the start of a credential.
-const CUT_CREDENTIAL_HINTS: [&str; 9] = [
-    "sk-",
-    "bearer",
+/// Prefixes that must start the last token of a truncated line to mark it as a credential.
+const CUT_CREDENTIAL_PREFIXES: [&str; 4] = ["sk-", "bearer", "akia", "-----begin"];
+
+/// Keys with their terminator; they may sit anywhere inside the last token (`access_token=`).
+const CUT_CREDENTIAL_KEYS: [&str; 6] = [
     "token=",
-    "password",
+    "token:",
+    "password=",
+    "password:",
     "secret=",
-    "api_key",
-    "apikey",
-    "akia",
-    "-----begin",
+    "api_key=",
 ];
 
 fn redact_cut_credential(text: String) -> String {
     let start = text.rfind(is_separator).map_or(0, |index| index + 1);
-    let lowered = text[start..].to_ascii_lowercase();
-    if CUT_CREDENTIAL_HINTS
+    let token = &text[start..];
+    let lowered = token.to_ascii_lowercase();
+    let keyed = CUT_CREDENTIAL_PREFIXES
         .iter()
-        .any(|hint| lowered.contains(hint))
-    {
+        .any(|prefix| lowered.starts_with(prefix))
+        || CUT_CREDENTIAL_KEYS.iter().any(|key| lowered.contains(key));
+    // `scheme://user:` is a user-info password whose `@` anchor was cut away.
+    let user_info = token.contains("://")
+        && token
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.contains(':') && !authority.contains('@'));
+    if keyed || user_info {
         let mut output = text[..start].to_string();
         output.push_str(CREDENTIAL_MARKER);
         return output;
     }
     text
 }
-
 /// Token boundaries: a token is a maximal run of characters that are not ASCII whitespace or
 /// one of the structural separators that commonly terminate a value (`&`, `,`, `;`, `"`, `?`).
 fn is_separator(character: char) -> bool {
@@ -465,19 +471,41 @@ mod tests {
         // redacted because the input was truncated.
         // Production shape: the signal storage already applied the Phase 19 cut, so the input is
         // exactly 512 bytes and ends inside the key body.
-        let stored = sanitise_headline(&format!("{} sk-abcdefghij", "x".repeat(505)));
-        assert_eq!(stored.len(), MAX_HEADLINE_BYTES);
-        let cut = sanitise_notice_headline(&stored);
-        assert!(!cut.contains("sk-"), "{cut}");
-        // Growing the cut token past the limit is answered by the whole-line fallback.
-        assert!(
-            cut == REDACTED_MARKER || cut.ends_with(CREDENTIAL_MARKER),
-            "{cut}"
+        let at_limit = |tail: &str| {
+            let raw = format!("{} {tail}", "x".repeat(MAX_HEADLINE_BYTES - 1 - tail.len()));
+            let stored = sanitise_headline(&raw);
+            assert_eq!(stored.len(), MAX_HEADLINE_BYTES);
+            sanitise_notice_headline(&stored)
+        };
+        let at_limit_expected = |tail: &str, replacement: &str| {
+            format!(
+                "{} {replacement}",
+                "x".repeat(MAX_HEADLINE_BYTES - 1 - tail.len())
+            )
+        };
+        assert_eq!(
+            at_limit("sk-abcdefghij"),
+            at_limit_expected("sk-abcdefghij", CREDENTIAL_MARKER),
+            "a cut sk- body is replaced by the marker"
         );
-        // A 512-byte line whose tail is not credential-shaped keeps its last token.
-        let plain = sanitise_headline(&format!("{} done", "x".repeat(508)));
-        // The Phase 19 cut leaves "don" (512 bytes); it is not credential-shaped, so it stays.
-        assert!(sanitise_notice_headline(&plain).ends_with("don"));
+        assert_eq!(
+            at_limit("https://bob:hunter2"),
+            at_limit_expected("https://bob:hunter2", CREDENTIAL_MARKER),
+            "a user-info password whose @ was cut away is replaced"
+        );
+        assert_eq!(
+            at_limit("task-01a2"),
+            at_limit_expected("task-01a2", "task-01a2"),
+            "a task id is not an sk- key"
+        );
+        assert_eq!(
+            at_limit("done"),
+            at_limit_expected("done", "done"),
+            "an ordinary tail stays"
+        );
+        // Growing past the limit is answered by the whole-line fallback.
+        let grown = sanitise_notice_headline(&format!("{} sk-abcdefghij", "x".repeat(505)));
+        assert_eq!(grown, REDACTED_MARKER);
         assert_eq!(
             sanitise_notice_headline("note sk-abcdefghij"),
             "note sk-abcdefghij"
