@@ -230,6 +230,15 @@ async fn build_persistent_with_registry(
     crate::contracts::errors::StorageError,
 > {
     let mut composition = build_with_registry(config, registry);
+    config.quiet_gate().validate().map_err(|error| {
+        crate::contracts::errors::StorageError::PreconditionFailed {
+            reason: format!(
+                "invalid quiet gate configuration: {}: {}",
+                error.field(),
+                error.reason()
+            ),
+        }
+    })?;
     let signal_sources = build_signal_sources(config)?;
     let signal_timing = WatcherTiming::new(config.signal_poll_interval()).map_err(|error| {
         crate::contracts::errors::StorageError::PreconditionFailed {

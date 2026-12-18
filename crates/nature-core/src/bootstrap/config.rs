@@ -18,8 +18,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::contracts::models::EngineKind;
+use crate::contracts::notices::Urgency;
 use crate::contracts::signals::{SignalSourceId, SignalSourceKind};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::runtime::quiet_gate::QuietGateConfig;
 
 /// Environment variable that explicitly sets the data directory.
 pub const ENV_DATA_DIR: &str = "NATURE_DATA_DIR";
@@ -63,7 +65,7 @@ pub const ENV_LLM_TASK_PROVIDER: &str = "NATURE_LLM_TASK_PROVIDER";
 pub const ENV_SERVICE_BIND: &str = "NATURE_SERVICE_BIND";
 /// Environment variable holding the graceful shutdown timeout in milliseconds.
 pub const ENV_SERVICE_SHUTDOWN_TIMEOUT_MS: &str = "NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS";
-/// Environment variable naming the UTF-8 TOML file containing `[[signal_sources]]` entries.
+/// Environment variable naming the UTF-8 TOML file containing signal and quiet-gate settings.
 pub const ENV_SIGNAL_SOURCES_FILE: &str = "NATURE_SIGNAL_SOURCES_FILE";
 
 /// Runtime configuration.
@@ -76,6 +78,7 @@ pub struct Config {
     service: ServiceConfig,
     signal_sources: Vec<SignalSourceSettings>,
     signal_poll_interval: Duration,
+    quiet_gate: QuietGateConfig,
 }
 
 /// Plain settings of one `[[signal_sources]]` entry; concrete adapters are built only by the
@@ -92,6 +95,7 @@ pub struct SignalSourceSettings {
     pub(crate) max_dir_entries_per_poll: usize,
     pub(crate) max_depth: usize,
     pub(crate) max_body_bytes: usize,
+    pub(crate) urgency: Urgency,
 }
 
 impl std::fmt::Debug for SignalSourceSettings {
@@ -119,6 +123,7 @@ impl SignalSourceSettings {
             max_dir_entries_per_poll: 100_000,
             max_depth: 16,
             max_body_bytes: 1_048_576,
+            urgency: Urgency::Normal,
         })
     }
 
@@ -136,12 +141,18 @@ impl SignalSourceSettings {
             max_dir_entries_per_poll: 100_000,
             max_depth: 16,
             max_body_bytes: 1_048_576,
+            urgency: Urgency::Normal,
         })
     }
 
     /// Validated stable identifier.
     pub fn id(&self) -> &SignalSourceId {
         &self.id
+    }
+
+    /// Configured notice urgency.
+    pub fn urgency(&self) -> Urgency {
+        self.urgency
     }
 }
 
@@ -214,6 +225,7 @@ impl Config {
             service: ServiceConfig::default(),
             signal_sources: Vec::new(),
             signal_poll_interval: Duration::from_secs(300),
+            quiet_gate: QuietGateConfig::default(),
         }
     }
 
@@ -227,9 +239,17 @@ impl Config {
         Ok(self)
     }
 
-    /// Parses only the strict `[[signal_sources]]` configuration surface defined by RFC 0229.
+    /// Replaces the quiet-gate configuration after fail-closed validation.
+    pub fn with_quiet_gate(mut self, quiet_gate: QuietGateConfig) -> Result<Self, ConfigError> {
+        quiet_gate.validate().map_err(notice_config_error)?;
+        self.quiet_gate = quiet_gate;
+        Ok(self)
+    }
+
+    /// Parses the strict signal-source and quiet-gate configuration surfaces.
     pub fn with_signal_sources_toml(mut self, input: &str) -> Result<Self, ConfigError> {
         self.signal_sources = signal_sources_from_toml(input)?;
+        self.quiet_gate = quiet_gate_from_toml(input)?;
         Ok(self)
     }
 
@@ -307,8 +327,8 @@ impl Config {
             Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
             _ => default_data_dir()?,
         };
-        let signal_sources =
-            signal_sources_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
+        let (signal_sources, quiet_gate) =
+            signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
         let task = std::env::var(ENV_ENGINE_TASK).ok();
         let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
@@ -379,6 +399,7 @@ impl Config {
             service,
             signal_sources,
             signal_poll_interval: Duration::from_secs(300),
+            quiet_gate,
         })
     }
 
@@ -421,6 +442,11 @@ impl Config {
     pub fn signal_poll_interval(&self) -> Duration {
         self.signal_poll_interval
     }
+
+    /// Validated Phase 20 quiet-gate configuration.
+    pub fn quiet_gate(&self) -> &QuietGateConfig {
+        &self.quiet_gate
+    }
 }
 
 #[derive(Debug)]
@@ -437,6 +463,7 @@ type RawEntry = BTreeMap<String, RawValue>;
 pub fn signal_sources_from_toml(input: &str) -> Result<Vec<SignalSourceSettings>, ConfigError> {
     let mut entries = Vec::new();
     let mut current: Option<(RawEntry, Option<(String, String)>)> = None;
+    let mut in_quiet_gate = false;
     for original in input.lines() {
         let line = strip_comment(original).trim();
         if line.is_empty() {
@@ -447,14 +474,21 @@ pub fn signal_sources_from_toml(input: &str) -> Result<Vec<SignalSourceSettings>
                 entries.push(entry);
             }
             current = Some((RawEntry::new(), None));
+            in_quiet_gate = false;
+            continue;
+        }
+        if line == "[quiet_gate]" || line == "[quiet_gate.quiet_hours]" {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            in_quiet_gate = true;
             continue;
         }
         if line.starts_with('[') {
-            return Err(source_error(
-                "<unknown>",
-                "table",
-                "only [[signal_sources]] is supported",
-            ));
+            return Err(source_error("<unknown>", "table", "unsupported table"));
+        }
+        if in_quiet_gate {
+            continue;
         }
         let Some((entry, deferred_error)) = current.as_mut() else {
             return Err(source_error(
@@ -508,11 +542,11 @@ fn defer_entry_error(error: &mut Option<(String, String)>, field: &str, reason: 
     }
 }
 
-fn signal_sources_from_file(
+fn signal_config_from_file(
     path: Option<&OsStr>,
-) -> Result<Vec<SignalSourceSettings>, ConfigError> {
+) -> Result<(Vec<SignalSourceSettings>, QuietGateConfig), ConfigError> {
     let Some(path) = path else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), QuietGateConfig::default()));
     };
     let bytes = std::fs::read(path).map_err(|_| ConfigError::InvalidSignalSourceFile {
         reason: "file cannot be read",
@@ -520,7 +554,10 @@ fn signal_sources_from_file(
     let input = String::from_utf8(bytes).map_err(|_| ConfigError::InvalidSignalSourceFile {
         reason: "file must be UTF-8",
     })?;
-    signal_sources_from_toml(&input)
+    Ok((
+        signal_sources_from_toml(&input)?,
+        quiet_gate_from_toml(&input)?,
+    ))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -644,13 +681,15 @@ fn settings_from_raw(entry: &RawEntry) -> Result<SignalSourceSettings, ConfigErr
         "max_depth",
     ];
     let feed = ["feed_url", "max_body_bytes"];
+    let mut allowed_fields = common.to_vec();
+    allowed_fields.extend_from_slice(match kind {
+        SignalSourceKind::Directory => &directory,
+        SignalSourceKind::Feed => &feed,
+    });
+    allowed_fields.push("urgency");
+    allowed_fields.sort_unstable();
     for field in entry.keys() {
-        let applicable = common.contains(&field.as_str())
-            || match kind {
-                SignalSourceKind::Directory => directory.contains(&field.as_str()),
-                SignalSourceKind::Feed => feed.contains(&field.as_str()),
-            };
-        if !applicable {
+        if allowed_fields.binary_search(&field.as_str()).is_err() {
             return Err(source_error(label, field, "unknown or inapplicable field"));
         }
     }
@@ -700,6 +739,12 @@ fn settings_from_raw(entry: &RawEntry) -> Result<SignalSourceSettings, ConfigErr
     if settings.max_depth > 64 {
         return Err(source_error(label, "max_depth", "must be within 1..=64"));
     }
+    settings.urgency = match optional_string(entry, "urgency", label)? {
+        Some("normal") => Urgency::Normal,
+        Some("urgent") => Urgency::Urgent,
+        Some(_) => return Err(source_error(label, "urgency", "must be normal or urgent")),
+        None => Urgency::Normal,
+    };
     Ok(settings)
 }
 
@@ -717,6 +762,199 @@ fn optional_integer(entry: &RawEntry, field: &str, id: &str) -> Result<Option<u6
         Some(_) => Err(source_error(id, field, "must be a positive integer")),
         None => Ok(None),
     }
+}
+
+fn optional_string<'a>(
+    entry: &'a RawEntry,
+    field: &str,
+    id: &str,
+) -> Result<Option<&'a str>, ConfigError> {
+    match entry.get(field) {
+        Some(RawValue::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(source_error(id, field, "must be a string")),
+        None => Ok(None),
+    }
+}
+
+/// Parses the deliberately small RFC 0246 TOML surface without adding a TOML dependency.
+pub fn quiet_gate_from_toml(input: &str) -> Result<QuietGateConfig, ConfigError> {
+    let mut integer_values = BTreeMap::new();
+    let mut string_values = BTreeMap::new();
+    let mut current_section = String::new();
+    for original in input.lines() {
+        let line = strip_comment(original).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[quiet_gate]" || line == "[quiet_gate.quiet_hours]" {
+            current_section = line
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            continue;
+        }
+        if line == "[[signal_sources]]" {
+            current_section = "signal_sources".to_string();
+            continue;
+        }
+        if line.starts_with('[') {
+            return Err(quiet_gate_error(
+                "table",
+                "only quiet_gate tables are supported",
+            ));
+        }
+        if current_section.is_empty() {
+            return Err(quiet_gate_error(
+                "table",
+                "fields must follow a quiet_gate table",
+            ));
+        }
+        if current_section == "signal_sources" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(quiet_gate_error("entry", "expected field = value"));
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(quiet_gate_error("field", "invalid field name"));
+        }
+        let full_key = format!("{current_section}.{key}");
+        let expects_integer = matches!(
+            full_key.as_str(),
+            "quiet_gate.normal_delta"
+                | "quiet_gate.urgent_delta"
+                | "quiet_gate.ignore_penalty"
+                | "quiet_gate.min_delta"
+                | "quiet_gate.threshold"
+                | "quiet_gate.salience_cap"
+                | "quiet_gate.cooldown_secs"
+                | "quiet_gate.daily_quota"
+        );
+        let expects_string = matches!(
+            full_key.as_str(),
+            "quiet_gate.quiet_hours.start"
+                | "quiet_gate.quiet_hours.end"
+                | "quiet_gate.quiet_hours.utc_offset"
+        );
+        if !expects_integer && !expects_string {
+            return Err(quiet_gate_error("field", "unknown field"));
+        }
+        if integer_values.contains_key(&full_key) || string_values.contains_key(&full_key) {
+            return Err(quiet_gate_error("field", "duplicate field"));
+        }
+        match parse_raw_value(value.trim()) {
+            Some(RawValue::Integer(number)) if expects_integer => {
+                integer_values.insert(full_key, number);
+            }
+            Some(RawValue::String(text)) if expects_string => {
+                string_values.insert(full_key, text);
+            }
+            _ => return Err(quiet_gate_error("value", "invalid value type or syntax")),
+        }
+    }
+
+    let mut config = QuietGateConfig::default();
+    for (field, target) in [
+        ("normal_delta", &mut config.normal_delta),
+        ("urgent_delta", &mut config.urgent_delta),
+        ("ignore_penalty", &mut config.ignore_penalty),
+        ("min_delta", &mut config.min_delta),
+        ("threshold", &mut config.threshold),
+        ("salience_cap", &mut config.salience_cap),
+    ] {
+        if let Some(value) = integer_values.get(format!("quiet_gate.{field}").as_str()) {
+            *target =
+                u32::try_from(*value).map_err(|_| quiet_gate_error(field, "value is too large"))?;
+        }
+    }
+    if let Some(value) = integer_values.get("quiet_gate.cooldown_secs") {
+        config.cooldown_millis = (*value)
+            .checked_mul(1000)
+            .ok_or_else(|| quiet_gate_error("cooldown_secs", "value is too large"))?;
+    }
+    if let Some(value) = integer_values.get("quiet_gate.daily_quota") {
+        config.daily_quota = *value;
+    }
+    if let Some(value) = string_values.get("quiet_gate.quiet_hours.start") {
+        config.quiet_hours.start_minute = parse_minute_of_day(value)?;
+    }
+    if let Some(value) = string_values.get("quiet_gate.quiet_hours.end") {
+        config.quiet_hours.end_minute = parse_minute_of_day(value)?;
+    }
+    if let Some(value) = string_values.get("quiet_gate.quiet_hours.utc_offset") {
+        config.quiet_hours.utc_offset_minutes = parse_utc_offset(value)?;
+    }
+    config.validate().map_err(notice_config_error)?;
+    Ok(config)
+}
+
+fn parse_minute_of_day(value: &str) -> Result<u32, ConfigError> {
+    let mut parts = value.split(':');
+    let hour = parse_two_digit_field(parts.next(), 0, 23)
+        .ok_or_else(|| quiet_gate_error("quiet_hours.time", "must be HH:MM"))?;
+    let minute = parse_two_digit_field(parts.next(), 0, 59)
+        .ok_or_else(|| quiet_gate_error("quiet_hours.time", "must be HH:MM"))?;
+    if parts.next().is_some() {
+        return Err(quiet_gate_error("quiet_hours.time", "must be HH:MM"));
+    }
+    Ok(hour * 60 + minute)
+}
+
+fn parse_two_digit_field(value: Option<&str>, minimum: u32, maximum: u32) -> Option<u32> {
+    let value = value?;
+    if value.len() != 2 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = value.parse::<u32>().ok()?;
+    (parsed >= minimum && parsed <= maximum).then_some(parsed)
+}
+
+fn parse_utc_offset(value: &str) -> Result<i32, ConfigError> {
+    let (sign_digits, multiplier) = if let Some(rest) = value.strip_prefix('+') {
+        (rest, 1)
+    } else if let Some(rest) = value.strip_prefix('-') {
+        (rest, -1)
+    } else {
+        return Err(quiet_gate_error(
+            "quiet_hours.utc_offset",
+            "must be +HH:MM or -HH:MM",
+        ));
+    };
+    let mut parts = sign_digits.split(':');
+    let hour = parse_two_digit_field(parts.next(), 0, 14)
+        .ok_or_else(|| quiet_gate_error("quiet_hours.utc_offset", "must be +HH:MM or -HH:MM"))?;
+    let minute = parse_two_digit_field(parts.next(), 0, 59)
+        .ok_or_else(|| quiet_gate_error("quiet_hours.utc_offset", "must be +HH:MM or -HH:MM"))?;
+    if parts.next().is_some() {
+        return Err(quiet_gate_error(
+            "quiet_hours.utc_offset",
+            "must be +HH:MM or -HH:MM",
+        ));
+    }
+    let minutes = hour * 60 + minute;
+    if minutes > 14 * 60 {
+        return Err(quiet_gate_error(
+            "quiet_hours.utc_offset",
+            "must be within 14 hours",
+        ));
+    }
+    Ok(multiplier * minutes as i32)
+}
+
+fn notice_config_error(error: crate::contracts::notices::NoticeError) -> ConfigError {
+    ConfigError::InvalidQuietGate {
+        field: error.field(),
+        reason: error.reason(),
+    }
+}
+
+fn quiet_gate_error(field: &'static str, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidQuietGate { field, reason }
 }
 
 fn validated_id(value: &str) -> Result<SignalSourceId, ConfigError> {
@@ -949,6 +1187,14 @@ pub enum ConfigError {
         /// Non-sensitive validation reason.
         reason: String,
     },
+    /// The quiet-gate table violates RFC 0246 and must stop startup before any watcher runs.
+    #[error("invalid quiet gate configuration: {field}: {reason}")]
+    InvalidQuietGate {
+        /// Field or table defect.
+        field: &'static str,
+        /// Non-sensitive validation reason.
+        reason: &'static str,
+    },
     /// Neither `HOME` nor `USERPROFILE` is set.
     #[error("cannot determine home directory: neither HOME nor USERPROFILE is set")]
     NoHome,
@@ -1030,12 +1276,13 @@ mod tests {
             "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'",
         )
         .expect("write signal source file");
-        let sources = signal_sources_from_file(Some(path.as_os_str())).expect("load sources");
+        let (sources, _) = signal_config_from_file(Some(path.as_os_str())).expect("load sources");
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].id(), &SignalSourceId::new("docs").expect("id"));
         assert!(
-            signal_sources_from_file(None)
+            signal_config_from_file(None)
                 .expect("unset file")
+                .0
                 .is_empty()
         );
     }
@@ -1044,13 +1291,13 @@ mod tests {
     fn signal_source_file_failures_do_not_leak_the_path() {
         let directory = tempfile::TempDir::new().expect("tempdir");
         let secret = directory.path().join("private-signal-sources.toml");
-        let missing = signal_sources_from_file(Some(secret.as_os_str()))
+        let missing = signal_config_from_file(Some(secret.as_os_str()))
             .expect_err("missing file")
             .to_string();
         assert!(!missing.contains("private-signal-sources"), "{missing}");
 
         std::fs::write(&secret, [0xff, 0xfe]).expect("write non-UTF-8 file");
-        let invalid = signal_sources_from_file(Some(secret.as_os_str()))
+        let invalid = signal_config_from_file(Some(secret.as_os_str()))
             .expect_err("non-UTF-8 file")
             .to_string();
         assert!(invalid.contains("UTF-8"), "{invalid}");
@@ -1070,5 +1317,82 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod quiet_gate_config_tests {
+    use super::*;
+
+    #[test]
+    fn parses_defaults_and_signal_source_urgency() {
+        let config = quiet_gate_from_toml(
+            "[quiet_gate]\nthreshold = 61\n\n[quiet_gate.quiet_hours]\nstart = \"22:00\"\nend = \"07:00\"\nutc_offset = \"-05:00\"",
+        )
+        .expect("valid quiet gate configuration");
+        assert_eq!(config.threshold, 61);
+        assert_eq!(config.quiet_hours.start_minute, 22 * 60);
+        assert_eq!(config.quiet_hours.end_minute, 7 * 60);
+        assert_eq!(config.quiet_hours.utc_offset_minutes, -5 * 60);
+
+        let sources = signal_sources_from_toml(
+            "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\nurgency='urgent'",
+        )
+        .expect("valid sources");
+        assert_eq!(sources[0].urgency(), Urgency::Urgent);
+    }
+
+    #[test]
+    fn rejects_malformed_values_and_startup_boundaries() {
+        let cases = [
+            "[quiet_gate]\nthreshold = -1",
+            "[quiet_gate]\ndaily_quota = 0",
+            "[quiet_gate]\ncooldown_secs = 0",
+            "[quiet_gate]\ncooldown_secs = 9223372036854776",
+            "[quiet_gate]\nmin_delta = 0",
+            "[quiet_gate]\nnormal_delta = 99999999999",
+            "[quiet_gate]\nnormal_delta = 0\n[quiet_gate.quiet_hours]\nstart = \"23:00\"\nend = \"08:00\"\nutc_offset = \"+08:00\"",
+            "[quiet_gate.quiet_hours]\nutc_offset = \"Asia/Shanghai\"",
+            "[quiet_gate.quiet_hours]\nutc_offset = \"+14:01\"",
+            "[quiet_gate.quiet_hours]\nutc_offset = \"\"",
+            "[quiet_gate.quiet_hours]\nutc_offset = \"＋08:00\"",
+            "[quiet_gate]\nthrehold = 60",
+            "[quiet_gate.quiet_hours]\nstrt = \"23:00\"",
+            "[quiet_gate]\nthreshold = \"60\"",
+            "[quiet_gate.quiet_hours]\nstart = 23",
+        ];
+        for input in cases {
+            assert!(quiet_gate_from_toml(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn config_startup_calls_the_validator() {
+        let config = QuietGateConfig {
+            threshold: 0,
+            ..QuietGateConfig::default()
+        };
+        let error = Config::new("data")
+            .with_quiet_gate(config)
+            .expect_err("invalid config must fail startup");
+        assert!(matches!(error, ConfigError::InvalidQuietGate { .. }));
+    }
+
+    #[test]
+    fn production_file_loads_sources_and_non_default_quiet_gate() {
+        let directory = tempfile::TempDir::new().expect("tempdir");
+        let path = directory.path().join("signals.toml");
+        std::fs::write(
+            &path,
+            "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\n[quiet_gate]\nthreshold=61\nignore_penalty=30\n\n[quiet_gate.quiet_hours]\nstart='22:00'\nend='23:59'\nutc_offset='-05:00'",
+        )
+        .expect("write runtime config");
+        let (sources, quiet_gate) =
+            signal_config_from_file(Some(path.as_os_str())).expect("load runtime config");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(quiet_gate.threshold, 61);
+        assert_eq!(quiet_gate.ignore_penalty, 30);
+        assert_eq!(quiet_gate.quiet_hours.end_minute, 23 * 60 + 59);
+        assert_eq!(quiet_gate.quiet_hours.utc_offset_minutes, -5 * 60);
     }
 }
