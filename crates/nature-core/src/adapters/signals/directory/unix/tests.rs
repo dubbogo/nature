@@ -489,6 +489,39 @@ fn file_larger_than_the_whole_poll_budget_is_skipped_not_retried_forever() {
     assert_eq!(second[0].key, "b.txt");
 }
 
+#[test]
+fn continuation_checkpoint_advances_past_skipped_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"aa");
+    write(&root, "b.bin", vec![b'x'; 128].as_slice());
+    write(&root, "c.txt", b"cc");
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_file_bytes: 64,
+            max_total_bytes: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let (first, cursor, exhausted, _) = changed(source.scan(None).unwrap());
+    assert!(exhausted);
+    assert_eq!(first[0].key, "a.txt");
+    assert_eq!(
+        cursor.resume_after.as_deref(),
+        Some("b.bin"),
+        "the skipped file is examined and the checkpoint moves past it"
+    );
+    let (second, cursor, exhausted, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert!(!exhausted);
+    assert_eq!(second[0].key, "c.txt");
+    assert_eq!(cursor.resume_after, None);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn case_only_rename_is_a_new_signal_if_key_differs() {

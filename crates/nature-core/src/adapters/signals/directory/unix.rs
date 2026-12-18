@@ -256,8 +256,10 @@ impl DirectorySource {
                 }
                 ReadOutcome::Skipped { bytes } => {
                     total_bytes += bytes;
-                    // Skipped entries do not consume the read budget and never move the
-                    // continuation point: the leg must stay placeable by the repository.
+                    // A skipped candidate is examined, not pending: advancing the checkpoint
+                    // past it keeps a repeatedly failing file from starving every later file.
+                    // It emits no row, so the leg stays placeable by the repository.
+                    last_processed = Some(candidate.rel_path.clone());
                 }
                 ReadOutcome::Budget => {
                     // The scan stops here; the bytes already read are not committed and the
