@@ -287,6 +287,32 @@ async fn inbox_lists_newest_first_with_keyset_pagination() {
     assert_eq!(ids(&second), ["intent-0", "intent-3", "intent-1"]);
     assert!(second["next"].is_null(), "the Inbox is exhausted");
 
+    // The cursor is exclusive on both columns: a tie on `created_at_millis` must not skip or
+    // repeat the entry that shares the cursor timestamp.
+    let (status, tie) = send(
+        app.clone(),
+        Request::get("/api/inbox?limit=1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&tie), ["intent-5"]);
+    let cursor = &tie["next"];
+    let (status, after_tie) = send(
+        app.clone(),
+        Request::get(format!(
+            "/api/inbox?limit=1&before_created_at_millis={}&before_intent_id={}",
+            cursor["created_at_millis"],
+            cursor["intent_id"].as_str().expect("cursor intent id")
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&after_tie), ["intent-2"]);
+
     for query in [
         "limit=0",
         "limit=201",
@@ -311,6 +337,8 @@ async fn close_and_ignore_are_idempotent() {
     seed_inbox(&pool, "close-me", 10, "inbox").await;
     seed_inbox(&pool, "ignore-me", 20, "inbox").await;
     seed_inbox(&pool, "still-queued", 30, "queued").await;
+    // Closed by a manual review, never an Inbox fact.
+    seed_inbox(&pool, "review-closed", 40, "closed").await;
     let app = inbox_router(Arc::new(SqliteNoticeRepository::new(pool.clone())));
 
     for _ in 0..2 {
@@ -359,6 +387,8 @@ async fn close_and_ignore_are_idempotent() {
     for (path, expected) in [
         ("/api/inbox/missing/close", StatusCode::NOT_FOUND),
         ("/api/inbox/still-queued/ignore", StatusCode::NOT_FOUND),
+        ("/api/inbox/review-closed/close", StatusCode::NOT_FOUND),
+        ("/api/inbox/review-closed/ignore", StatusCode::NOT_FOUND),
     ] {
         let (status, body) = send(app.clone(), post(path)).await;
         assert_eq!(status, expected, "{path}");

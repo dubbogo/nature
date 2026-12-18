@@ -8,8 +8,9 @@
 //!
 //! 1. path tokens (Unix absolute, home-relative, Windows drive letters and UNC shares) are
 //!    replaced by `[path]`;
-//! 2. credential patterns (`token=`-style assignments, `Bearer` tokens, `AKIA` access key ids
-//!    and PEM `-----BEGIN` blocks) are replaced by `[credential]`;
+//! 2. credential patterns (`key=value` assignments, `Key: value` headers, `Bearer` tokens,
+//!    `AKIA` access key ids, `sk-` style keys, URL user-info and PEM `-----BEGIN` blocks) are
+//!    replaced by `[credential]`;
 //! 3. anything still longer than [`MAX_NOTICE_HEADLINE_BYTES`] is replaced by `[redacted]`.
 //!
 //! The function is pure and idempotent: neither marker contains a path or credential shape.
@@ -26,13 +27,20 @@ pub const CREDENTIAL_MARKER: &str = "[credential]";
 /// Marker that replaces an oversized headline.
 pub const REDACTED_MARKER: &str = "[redacted]";
 
-const CREDENTIAL_KEYS: [&str; 6] = [
+/// Credential keys, matched case-insensitively; `=` and `:` forms share one scanner.
+const CREDENTIAL_KEYS: [&str; 12] = [
     "token=",
     "password=",
-    "passwd=",
     "secret=",
     "api_key=",
     "apikey=",
+    "token:",
+    "password:",
+    "secret:",
+    "api_key:",
+    "apikey:",
+    "api-key:",
+    "private_key:",
 ];
 
 /// Returns the Inbox-safe form of a signal headline.
@@ -46,7 +54,7 @@ pub fn sanitise_notice_headline(raw: &str) -> String {
 }
 
 /// Token boundaries: a token is a maximal run of characters that are not ASCII whitespace or
-/// one of the structural separators that commonly terminate a value (`&`, `,`, `;`, `"`).
+/// one of the structural separators that commonly terminate a value (`&`, `,`, `;`, `"`, `?`).
 fn is_separator(character: char) -> bool {
     character.is_ascii_whitespace() || matches!(character, '&' | ',' | ';' | '"' | '?')
 }
@@ -54,12 +62,12 @@ fn is_separator(character: char) -> bool {
 /// Splits `text` into alternating separator and token spans, preserving every byte.
 fn token_spans(text: &str) -> Vec<(usize, usize, bool)> {
     let mut spans = Vec::new();
+    if text.is_empty() {
+        return spans;
+    }
     let mut start = 0;
-    let mut in_token = text
-        .chars()
-        .next()
-        .is_some_and(|character| !is_separator(character));
-    for (index, character) in text.char_indices() {
+    let mut in_token = !is_separator(text.chars().next().expect("non-empty text"));
+    for (index, character) in text.char_indices().skip(1) {
         let token = !is_separator(character);
         if token != in_token {
             spans.push((start, index, in_token));
@@ -110,53 +118,137 @@ fn is_path_token(token: &str) -> bool {
     false
 }
 
+/// End of the value that starts at `start`: a quoted string runs to its closing quote, otherwise
+/// the value ends at the next separator (or at the end of the text).
+fn value_end(text: &str, start: usize) -> usize {
+    match text[start..].chars().next() {
+        None => start,
+        Some('"') => text[start + 1..]
+            .find('"')
+            .map_or(text.len(), |offset| start + 1 + offset + 1),
+        Some(_) => text[start..]
+            .find(is_separator)
+            .map_or(text.len(), |offset| start + offset),
+    }
+}
+
+/// End of a key body that starts at `start`: exactly `len` key characters, or at least `len`
+/// followed by a non-key character. Returns `None` when the body is too short or too long.
+fn key_body_end(
+    text: &str,
+    start: usize,
+    len: usize,
+    exact: bool,
+    is_key: fn(u8) -> bool,
+) -> Option<usize> {
+    let mut offset = start;
+    while let Some(character) = text[offset..].chars().next() {
+        if character.len_utf8() != 1 || !is_key(character as u8) {
+            break;
+        }
+        offset += 1;
+    }
+    let seen = offset - start;
+    if (exact && seen != len) || (!exact && seen < len) {
+        return None;
+    }
+    Some(offset)
+}
+
+fn is_aws_key_byte(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+fn is_sk_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
 /// Replaces credential shapes with [`CREDENTIAL_MARKER`].
 fn strip_credentials(text: &str) -> String {
     let lowered = text.to_ascii_lowercase();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
 
-    // `key=value` assignments: the key may be glued to a longer word (`access_token=`), so the
-    // range starts at the beginning of the token that contains the key.
+    // `key=value` assignments and `Key: value` headers. The key may be glued to a longer word
+    // (`access_token=`), so the range starts at the beginning of the token that contains it.
     for key in CREDENTIAL_KEYS {
         let mut search_from = 0;
         while let Some(position) = lowered[search_from..].find(key) {
-            let equal = search_from + position + key.len() - 1;
-            let start = text[..equal]
-                .rfind(|character: char| is_separator(character))
+            let terminator = search_from + position + key.len() - 1;
+            let start = text[..terminator]
+                .rfind(is_separator)
                 .map_or(0, |index| index + 1);
-            let end = text[equal + 1..]
-                .find(|character: char| is_separator(character))
-                .map_or(text.len(), |offset| equal + 1 + offset);
+            // `Key: value` headers and `key= value` carry their value after the spaces.
+            let mut value_start = terminator + 1;
+            while text[value_start..].starts_with(' ') {
+                value_start += 1;
+            }
+            let end = if text[value_start..].chars().next().is_some_and(is_separator)
+                && !text[value_start..].starts_with('"')
+            {
+                terminator + 1
+            } else {
+                value_end(text, value_start)
+            };
             ranges.push((start, end.max(start)));
-            search_from = equal + 1;
+            search_from = terminator + 1;
         }
     }
 
-    // `Bearer <token>` (case-insensitive scheme).
-    let bearer = "bearer ";
+    // `Bearer <token>` (case-insensitive scheme followed by whitespace).
     let mut search_from = 0;
-    while let Some(position) = lowered[search_from..].find(bearer) {
+    while let Some(position) = lowered[search_from..].find("bearer") {
         let start = search_from + position;
-        let value_start = start + bearer.len();
-        let end = text[value_start..]
-            .find(|character: char| is_separator(character))
-            .map_or(text.len(), |offset| value_start + offset);
-        ranges.push((start, end));
-        search_from = end.max(value_start);
+        let after_scheme = start + "bearer".len();
+        let value_start = after_scheme
+            + text[after_scheme..]
+                .chars()
+                .take_while(|character| character.is_ascii_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
+        if value_start > after_scheme && !text[value_start..].starts_with(is_separator) {
+            let end = value_end(text, value_start);
+            ranges.push((start, end));
+            search_from = end;
+        } else {
+            search_from = after_scheme;
+        }
     }
 
-    // AWS access key ids: `AKIA` followed by 16 upper-case alphanumerics.
-    let mut search_from = 0;
-    while let Some(position) = text[search_from..].find("AKIA") {
-        let start = search_from + position;
-        let candidate = &text[start..text.len().min(start + 20)];
-        let body_is_key = candidate[4..]
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
-        if candidate.len() == 20 && body_is_key {
-            ranges.push((start, start + 20));
+    // AWS access key ids (`AKIA` + exactly 16 upper-case alphanumerics or digits) and `sk-`
+    // style keys (`sk-` + at least 20 key characters).
+    for (prefix, len, exact, is_key) in [
+        ("AKIA", 16usize, true, is_aws_key_byte as fn(u8) -> bool),
+        ("sk-", 20, false, is_sk_key_byte),
+    ] {
+        let mut search_from = 0;
+        while let Some(position) = text[search_from..].find(prefix) {
+            let start = search_from + position;
+            let body_start = start + prefix.len();
+            match key_body_end(text, body_start, len, exact, is_key) {
+                Some(end) => {
+                    ranges.push((start, end));
+                    search_from = end;
+                }
+                None => search_from = body_start,
+            }
         }
-        search_from = start + 4;
+    }
+
+    // URL user-info: `scheme://user:password@host` loses everything between `//` and `@`.
+    for &(start, end, is_token) in token_spans(text).iter() {
+        if !is_token {
+            continue;
+        }
+        let Some(scheme_end) = text[start..end].find("://") else {
+            continue;
+        };
+        let authority_start = start + scheme_end + 3;
+        let authority_end = text[authority_start..end]
+            .find('/')
+            .map_or(end, |offset| authority_start + offset);
+        if let Some(at) = text[authority_start..authority_end].find('@') {
+            ranges.push((authority_start, authority_start + at + 1));
+        }
     }
 
     // PEM blocks: from `-----BEGIN` to the closing `-----` of the header line, or to the end of
@@ -212,19 +304,60 @@ mod tests {
     }
 
     #[test]
-    fn strips_credentials() {
+    fn strips_assignments_headers_bearer_keys_and_pem() {
         assert_eq!(
             strip_credentials("token=abc123 Bearer xyz.pqr AKIAIOSFODNN7EXAMPLE"),
             "[credential] [credential] [credential]"
         );
         assert_eq!(
-            strip_credentials("https://h/cb?access_token=abc123&x=1 password: hunter2"),
-            "https://h/cb?[credential]&x=1 password: hunter2"
+            strip_credentials("https://h/cb?access_token=abc123&x=1"),
+            "https://h/cb?[credential]&x=1"
+        );
+        assert_eq!(
+            strip_credentials(
+                "Password: hunter2 X-Api-Key: k1 token=\"quoted value\" apikey=\"q v\""
+            ),
+            "[credential] [credential] [credential] [credential]"
+        );
+        assert_eq!(
+            strip_credentials("bearer\tabc sk-abcdefghij0123456789 tail"),
+            "[credential] [credential] tail"
+        );
+        assert_eq!(
+            strip_credentials("clone https://bob:hunter2@host/x?y=1"),
+            "clone https://[credential]host/x?y=1"
         );
         assert_eq!(
             strip_credentials("-----BEGIN PRIVATE KEY-----\nMIIEow"),
             "[credential]\nMIIEow"
         );
+    }
+
+    #[test]
+    fn keeps_non_credentials() {
+        assert_eq!(
+            strip_credentials("tokenizer=1 sk-short task bearer"),
+            "tokenizer=1 sk-short task bearer"
+        );
+        assert_eq!(strip_credentials("bearer sk-short"), "[credential]");
+        assert_eq!(
+            strip_credentials("AKIAIOSFODNN7EXAMPLEX"),
+            "AKIAIOSFODNN7EXAMPLEX"
+        );
+    }
+
+    #[test]
+    fn multibyte_input_never_panics_or_splits() {
+        assert_eq!(
+            strip_credentials("AKIA\u{952e}\u{952e} bearer\u{952e}"),
+            "AKIA\u{952e}\u{952e} bearer\u{952e}"
+        );
+        assert_eq!(
+            sanitise_notice_headline("\u{4e2d}\u{6587} /\u{8def}\u{5f84}/x token=\u{503c}"),
+            "\u{4e2d}\u{6587} [path] [credential]"
+        );
+        assert_eq!(sanitise_notice_headline(""), "");
+        assert_eq!(sanitise_notice_headline("   "), "   ");
     }
 
     #[test]

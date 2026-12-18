@@ -818,8 +818,20 @@ impl NoticeRepository for SqliteNoticeRepository {
         .ok_or_else(not_found)?;
         if row.5 == "closed" {
             // Idempotent: a second close or ignore changes nothing, in particular it never
-            // raises `ignore_count` again.
+            // raises `ignore_count` again. An intent closed elsewhere (a manual review) was never
+            // an Inbox fact, so it is reported like an unknown intent.
+            let closed_here = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM notice_events \
+                 WHERE intent_id = ? AND event_kind IN ('inbox_closed', 'inbox_ignored')",
+            )
+            .bind(intent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
             tx.commit().await.map_err(busy_as_conflict)?;
+            if closed_here != 1 {
+                return Err(not_found());
+            }
             return InboxEntry::try_from(&row);
         }
         if row.5 != "inbox" {
