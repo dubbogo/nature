@@ -72,7 +72,7 @@ pub struct SourceCursor {
 }
 
 pub enum SourcePoll {
-    Unchanged,
+    Unchanged { cursor: SourceCursor },
     Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool },
 }
 
@@ -264,7 +264,7 @@ Phase 4 以来的做法一致。
 ## 6. 依赖
 
 不新增 crate，`Cargo.lock` 不变，`nature-archcheck` 的依赖允许清单不受影响。两个
-现有依赖的 feature 声明会变化：
+现有依赖的 feature 声明会变化（Windows 目录源的例外见文末修订 A3，冲突时以修订为准）：
 
 1. `tokio` 的 `net`：校验解析器需要 `tokio::net::lookup_host`。`cargo tree -e features`
    显示该 feature 在产品依赖图里**已经**被 `sqlx-core` 与 `hyper-util` 激活，所以这只是
@@ -371,3 +371,49 @@ Phase 4 以来的做法一致。
 
 Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以增加 Atom / RSS、按平台的
 文件系统事件通知作为轮询的“提前唤醒”提示，以及把信号暴露为只读查询。
+
+# Amendments
+
+以下修订于 2026-12-18 经多视角评审后加入；与前文冲突时以本节为准。修订原因与取舍记录在
+对应的实现 PR 中。
+
+- **A1（§1）** `SourcePoll::Unchanged` 携带游标：`Unchanged { cursor }`。`200` 但正文摘要不变
+  时新校验器必须能落盘，所以 `commit_poll` 对两种结果都替换状态行。
+- **A2（§2）平台范围。** “Unix”指 Linux 与 macOS，二者共用 rustix 的 libc backend
+  （其 `fs` 调用含 `cfg(apple)`）。macOS 的 APFS 默认大小写不敏感、文件名归一化不敏感但
+  保留原形式：仅大小写或仅归一化形式不同的重命名表现为“删除 + 新建”，摘要相同则被去重，
+  不产生新信号。条目键、`resume_after` 的排序与比较一律按相对路径的 UTF-8 字节序，
+  不做 locale 排序、大小写折叠或归一化。非 UTF-8 文件名跳过并计为 `skipped_non_utf8_name`，
+  不做有损转换。
+- **A3（§2、§6）Windows 目录源。** 原文要求“相对父目录句柄打开 + 比对卷序列号与文件索引”，
+  但 Rust 1.95 的标准库在 Windows 上没有相对目录句柄的打开，`file_index` /
+  `volume_serial_number` 仍是 unstable（`windows_by_handle`），用标准库做不到。
+  `windows-sys` 可以做到，但其 API 全部是 `unsafe`，而本仓库禁止 `unsafe`。
+  因此 Windows 一侧改用一个经过审计的、能力式（capability-based）的目录抽象，提供句柄相对
+  打开、不跟随重解析点与文件身份读取且不需要调用方写 `unsafe`；候选为 `cap-std`。
+  落地前必须先做最小 Spike 核实其 API、依赖面与 Windows 行为并记录核实日期。
+  这构成对“不新增 crate”的唯一例外：允许新增**一个仅 Windows 生效**的直接依赖，
+  必须在同一个 PR 内更新根 `phase`、`PHASE_SCOPES`、allow / deny 语料与规格 §15.2。
+  在该抽象落地之前，Windows 上的目录源在启动时即返回 `InvalidConfig`；这只是临时状态，
+  不满足规格 §17.19 的 Windows 用例，不能作为 Phase 19 的验收结果。
+- **A4（§3.3）超时范围。** 8 秒是**整条重定向链加读体**的总期限（外层
+  `tokio::time::timeout`），每跳的 `RequestBuilder::timeout` 与连接超时作为兜底。
+- **A5（§3.3、§4）持续失败的源。** 按配置间隔重试，不退避、不挂起，保留最后一次已提交
+  状态，每次只记录错误分类。与固定轮询模型一致，不引入额外状态机。
+- **A6（§5）源配置变更。** `signal_source_state` 增加 `kind` 与 `root` 两列。启动时配置的
+  类型、规范根或 Feed URL 与持久化值不一致，就清空游标、校验器、响应体摘要、`resume_after`
+  与该源的文件行，按全新源处理。
+- **A7（§7）配置面。** 配置文件新增 `[[signal_sources]]`：`id`、`kind`、类型相关参数与
+  每源限额；`id` 必须匹配 `[a-z0-9_-]{1,64}` 且唯一。启动失败的错误包含 `id` 与字段名，
+  不包含字段值（路径与 URL 可能敏感）。
+- **A8（§7）清洗。** `headline` 去掉控制字符、换行与终端转义序列后，再按 UTF-8 边界截断到
+  512 字节；日志只出现已校验的 `id`、类型化计数与错误分类。
+- **A9（§3.4）摘要算法。** Feed 条目摘要使用仓库现有的 Canonical JSON（`kernel/json_digest`）
+  对完整条目对象计算，不直接对任意序列化结果哈希。
+- **A10（§8）新增测试。** `unchanged_response_persists_new_validators`、
+  `root_or_kind_change_resets_state`、`case_only_rename_is_deduplicated`（`cfg(target_os = "macos")`）、
+  `non_utf8_name_is_skipped`、`whole_redirect_chain_exceeds_deadline_is_timeout`、
+  `failing_source_retries_at_fixed_interval`，以及 Windows 句柄相对打开的身份比对用例。
+- **A11（§8）平台证据。** Linux 与 macOS 的证据来自 CI 的 test job（矩阵已含 `macos-latest`）；
+  Windows 不在 CI 中，证据来自本机运行并在验收记录里注明；未运行的平台写 `NOT_RUN`。
+- **A12（§6）** “不新增 crate”仅被 A3 的 Windows 例外打破。

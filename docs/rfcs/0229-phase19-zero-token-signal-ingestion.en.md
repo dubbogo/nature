@@ -78,7 +78,7 @@ pub struct SourceCursor {
 }
 
 pub enum SourcePoll {
-    Unchanged,
+    Unchanged { cursor: SourceCursor },
     Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool },
 }
 
@@ -300,7 +300,8 @@ tokens it must relax the constraint through a migration and may not write other 
 ## 6. Dependencies
 
 No new crate, `Cargo.lock` is unchanged and the `nature-archcheck` dependency allowlist is
-unaffected. Two existing dependencies change their feature declarations:
+unaffected. Two existing dependencies change their feature declarations (the Windows directory
+exception is amendment A3 at the end of this document, which wins on conflict):
 
 1. `net` on `tokio`: the validating resolver needs `tokio::net::lookup_host`. `cargo tree -e
    features` shows that the feature is **already** active in the product dependency graph through
@@ -425,3 +426,62 @@ migration number continues after Phase 18.
 Phase 20 defines salience, quiet hours and the Inbox on top of this contract; later RFCs may add
 Atom / RSS, platform file-system events as an "wake early" hint for polling, and a read-only query
 over signals.
+
+# Amendments
+
+The following amendments were added on 2026-12-18 after a multi-perspective review; where they
+conflict with the text above, this section wins. Rationale and trade-offs are recorded in the
+implementation PRs.
+
+- **A1 (§1)** `SourcePoll::Unchanged` carries the cursor: `Unchanged { cursor }`. When a `200`
+  leaves the body digest unchanged, the new validators must still be persistable, so `commit_poll`
+  replaces the state row for both outcomes.
+- **A2 (§2) Platform scope.** "Unix" means Linux and macOS; both use the libc backend of rustix
+  (its `fs` calls carry `cfg(apple)`). APFS on macOS is case-insensitive by default and
+  normalisation-insensitive while preserving the stored form: a rename that differs only in case or
+  only in normalisation form shows up as "delete + create", and an identical digest is deduplicated
+  without a new signal. Entry keys and the ordering of `resume_after` are compared by the UTF-8
+  bytes of the relative path, without locale ordering, case folding or normalisation. A non-UTF-8
+  file name is skipped and counted as `skipped_non_utf8_name`; there is no lossy conversion.
+- **A3 (§2, §6) Windows directory source.** The text above requires "open relative to the parent
+  directory handle and compare volume serial number and file index", but the Rust 1.95 standard
+  library has no open relative to a directory handle on Windows, and `file_index` /
+  `volume_serial_number` are still unstable (`windows_by_handle`); it cannot be done with std.
+  `windows-sys` can, but its API is entirely `unsafe`, and this repository forbids `unsafe`.
+  The Windows side therefore uses an audited, capability-based directory abstraction that offers
+  handle-relative opening, no-follow semantics and file identity without callers writing `unsafe`;
+  the candidate is `cap-std`. A minimal spike must verify its API, dependency surface and Windows
+  behaviour before it is adopted, with the verification date recorded. This is the only exception
+  to "no new crate": one **Windows-only** direct dependency may be added, and the same PR must
+  update the root `phase`, `PHASE_SCOPES`, the allow / deny fixtures and spec §15.2.
+  Until that abstraction lands, a directory source on Windows fails at startup with
+  `InvalidConfig`; that is an interim state only, it does not satisfy the Windows cases of spec
+  §17.19 and cannot count as Phase 19 acceptance.
+- **A4 (§3.3) Timeout scope.** The 8 seconds are one deadline for the **whole redirect chain plus
+  body reading** (an outer `tokio::time::timeout`); the per-hop `RequestBuilder::timeout` and the
+  connect timeout are backstops.
+- **A5 (§3.3, §4) Persistently failing source.** Retry at the configured interval, with no backoff
+  and no parking; keep the last committed state and record only the error class each time. This
+  matches the fixed polling model and adds no state machine.
+- **A6 (§5) Source reconfiguration.** `signal_source_state` gains `kind` and `root` columns. When
+  the configured kind, canonical root or feed URL differs from the persisted value at startup, the
+  cursor, validators, body digest, `resume_after` and the file rows of that source are cleared and
+  the source is treated as new.
+- **A7 (§7) Configuration surface.** The configuration file gains `[[signal_sources]]` with `id`,
+  `kind`, kind-specific parameters and per-source limits; `id` must match `[a-z0-9_-]{1,64}` and be
+  unique. A startup error names the `id` and the field, never the field value (paths and URLs may
+  be sensitive).
+- **A8 (§7) Sanitisation.** `headline` has control characters, line breaks and terminal escape
+  sequences removed and is then truncated to 512 bytes on a UTF-8 boundary; logs contain only the
+  validated `id`, typed counters and the error class.
+- **A9 (§3.4) Digest algorithm.** The feed entry digest uses the repository's existing Canonical
+  JSON (`kernel/json_digest`) over the complete entry object; no arbitrary serialisation is hashed.
+- **A10 (§8) Added tests.** `unchanged_response_persists_new_validators`,
+  `root_or_kind_change_resets_state`, `case_only_rename_is_deduplicated`
+  (`cfg(target_os = "macos")`), `non_utf8_name_is_skipped`,
+  `whole_redirect_chain_exceeds_deadline_is_timeout`,
+  `failing_source_retries_at_fixed_interval`, and the Windows handle-relative identity cases.
+- **A11 (§8) Platform evidence.** Linux and macOS evidence comes from the CI test job (the matrix
+  already includes `macos-latest`); Windows is not in CI, so its evidence comes from a local run
+  and is labelled as such in the acceptance record; a platform that was not run is `NOT_RUN`.
+- **A12 (§6)** "No new crate" is broken only by the Windows exception in A3.
