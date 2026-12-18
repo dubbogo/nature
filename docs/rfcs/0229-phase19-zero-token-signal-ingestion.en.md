@@ -78,8 +78,8 @@ pub struct SourceCursor {
 }
 
 pub enum SourcePoll {
-    Unchanged { cursor: SourceCursor },
-    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool },
+    Unchanged { cursor: SourceCursor, files: Vec<SignalFileState> },
+    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool, files: Vec<SignalFileState> },
 }
 
 #[async_trait]
@@ -285,10 +285,11 @@ CREATE TABLE signal_source_files (
 ) WITHOUT ROWID;
 ```
 
-The port `SignalRepository::commit_poll(source_id, signals, cursor_state)` inserts the signals
+The port `SignalRepository::commit_poll(source_id, signals, &SignalCommit)` inserts the signals
 (`ON CONFLICT DO NOTHING`) and replaces the source and file state inside one `BEGIN IMMEDIATE`
 transaction, returning the number of newly inserted rows. `resume_after` is written and cleared
 with the cursor in the same transaction, so the continuation point survives a restart. Signals
+Each commit owns one leg, `(previous resume point, new resume point]`; continuation cursors must strictly advance, or use `None` to finish. Only that leg's file rows are replaced, so a scan spanning multiple polls converges to the complete file table.
 and cursor commit together:
 after a restart either both are in effect or neither, so an acknowledged signal is never generated
 twice and a written signal is never lost. All queries are run-time queries, `.sqlx/` stays empty,
@@ -562,3 +563,5 @@ implementation PRs.
   evidence comes from a local run and is labelled as such. A platform that was not run is `NOT_RUN`
   and must not be reported as PASS.
 - **A12 (§6)** "No new crate" is broken only by the Windows exception in A3.
+ - **A12 (§6)** "No new crate" is broken only by the Windows exception in A3.
+ - **A13 (§1, §2, §5)** Both `SourcePoll` variants carry `files`; file rows are reconciled per poll leg, continuation cursors must strictly advance, and the commit contract is `SignalCommit` with `commit_poll(source_id, signals, &SignalCommit)`.

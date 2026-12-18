@@ -205,6 +205,13 @@ impl SignalRepository for SqliteSignalRepository {
             SignalSourceKind::Feed => None,
         };
         if let Some((leg_start, leg_end)) = leg {
+            if let (Some(start), Some(end)) = (leg_start, leg_end)
+                && end <= start
+            {
+                return Err(StorageError::PreconditionFailed {
+                    reason: "continuation resume point must advance".to_string(),
+                });
+            }
             let outside = commit.files.iter().any(|file| {
                 leg_start.is_some_and(|start| file.rel_path.as_str() <= start)
                     || leg_end.is_some_and(|end| file.rel_path.as_str() > end)
@@ -545,6 +552,39 @@ mod tests {
             .expect_err("a continuation needs a stored resume point");
         assert!(matches!(error, StorageError::PreconditionFailed { .. }));
         assert_eq!(repository.load_state(&source).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn continuation_resume_point_must_advance() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let mut baseline = directory_commit();
+        baseline.cursor.resume_after = Some("b.md".to_string());
+        repository
+            .commit_poll(&source, &[], &baseline)
+            .await
+            .expect("baseline");
+        for resume_after in ["b.md", "a.md"] {
+            let mut continuation = directory_commit();
+            continuation.full_scan = false;
+            continuation.cursor.resume_after = Some(resume_after.to_string());
+            let error = repository
+                .commit_poll(&source, &[], &continuation)
+                .await
+                .expect_err("non-advancing continuation must be rejected");
+            assert!(matches!(error, StorageError::PreconditionFailed { .. }));
+            assert_eq!(
+                repository
+                    .load_state(&source)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .cursor
+                    .resume_after
+                    .as_deref(),
+                Some("b.md")
+            );
+        }
     }
 
     #[tokio::test]
