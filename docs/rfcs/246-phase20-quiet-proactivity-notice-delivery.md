@@ -194,7 +194,7 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 3. 启动对账：所有 `Executing` → `Unknown`、`review_status = Unreviewed`，写恢复事件；
    **禁止** `Executing -> Pending`、`Unknown -> Succeeded` 的自动转换。
 4. 人工处置复用 Phase 8 的核验结论：`ConfirmedSuccess` / `ConfirmedFailure` / `ManuallyClosed`，
-   落独立审计表 `notice_operation_reviews`（字段与 `operation_reviews` 相同）。只有
+   落独立审计表 `notice_operation_reviews`（字段与 `operation_reviews` 相同）。
    只有 `ConfirmedFailure` 之后才允许为同一 Intent 创建**新的** attempt；`ManuallyClosed`
    表示人工关闭该 Intent，之后不得再创建 attempt；`Unreviewed` 或 `ConfirmedSuccess` 的
    Intent 同样不得再创建 attempt。
