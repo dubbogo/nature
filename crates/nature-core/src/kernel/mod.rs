@@ -16,5 +16,6 @@ pub mod permission;
 pub mod retention_audit;
 pub mod routing;
 pub mod scoped_token;
+pub mod signal_headline;
 pub mod tool_name;
 pub mod tool_registry;

@@ -15,11 +15,9 @@ use crate::contracts::signals::{
     ConditionalValidators, ExternalSignal, SignalCommit, SignalFileState, SignalRepository,
     SignalSourceId, SignalSourceKind, SourceCursor, StoredSourceState,
 };
+use crate::kernel::signal_headline::{MAX_HEADLINE_BYTES, sanitise_headline};
 
 use super::{begin_immediate, busy_as_conflict};
-
-/// Maximum persisted headline length in bytes (RFC 0229 A8).
-const MAX_HEADLINE_BYTES: usize = 512;
 
 /// SQLite extended result codes with primary code `SQLITE_CONSTRAINT` (19).
 fn is_constraint_error(error: &sqlx::Error) -> bool {
@@ -157,6 +155,14 @@ impl SignalRepository for SqliteSignalRepository {
         {
             return Err(StorageError::PreconditionFailed {
                 reason: format!("headline exceeds {MAX_HEADLINE_BYTES} bytes"),
+            });
+        }
+        if signals
+            .iter()
+            .any(|signal| sanitise_headline(&signal.headline) != signal.headline)
+        {
+            return Err(StorageError::PreconditionFailed {
+                reason: "headline was not produced by sanitise_headline".to_string(),
             });
         }
         if commit.files.iter().any(|file| file.len < 0) {
@@ -500,6 +506,14 @@ mod tests {
                 .expect("a 512-byte headline is accepted"),
             1
         );
+
+        let mut unsanitised = signal("d", 1);
+        unsanitised.headline = "\u{1b}[31mred".to_string();
+        let error = repository
+            .commit_poll(&source, &[unsanitised], &feed_commit(None))
+            .await
+            .expect_err("a headline with a terminal sequence is a rejected precondition");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
 
         let loaded = repository
             .load_state(&source)
