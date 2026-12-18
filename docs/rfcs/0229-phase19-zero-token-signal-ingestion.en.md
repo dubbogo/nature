@@ -217,17 +217,17 @@ loop {
     select! { _ = token.cancelled() => break, _ = sleep(interval) => {} }
     select! {
         _ = token.cancelled() => break,          // discard the uncommitted batch
-        outcome = source.poll(cursor) => {
-            if token.is_cancelled() { break }    // cancellation wins when both are ready
-            persist(outcome)
-        }
+        outcome = source.poll(cursor) => persist(outcome),
     }
 }
 ```
 
-The `select!` uses `biased;` with the cancellation branch first; together with the check before
-persisting this guarantees that whenever cancellation is observed before the commit, the batch is
-discarded. There is no ambiguity when a poll completes at the same moment cancellation arrives.
+The `select!` uses `biased;` with the cancellation branch first: when both branches are ready,
+cancellation wins and the batch is discarded. The boundary is stated precisely: a batch is
+guaranteed to be discarded only if cancellation is observed **before persistence starts**. Once
+persistence starts, that `BEGIN IMMEDIATE` may complete before cancellation is seen. This is
+harmless: signals and cursor commit atomically and the next start resumes from the committed
+cursor without duplicates. This RFC does not promise "nothing is ever written after cancellation".
 
 One task per source. The timer starts only after a poll completes, so one source never re-enters.
 On cancellation an in-flight HTTP request is dropped with its future. Directory reads and hashing
@@ -239,9 +239,11 @@ dropped). Because only regular files are allowed and a file is ≤ 1 MiB, that w
 **work**, not in time: on a network or FUSE file system a synchronous read may hang, and
 `spawn_blocking` is not aborted by the cancellation token. The watcher task is therefore subject
 to the existing `ServiceLifecycle` shutdown deadline: past it the service applies the Phase 18
-forced-stop semantics and returns `ShutdownTimeout` instead of waiting forever; the leftover
-blocking thread finishes after reading at most 1 MiB more and writes no state. The uncommitted
-batch is discarded with the poll. After cancellation no timer wakes any task again.
+forced-stop semantics and returns `ShutdownTimeout` instead of waiting forever. The leftover
+blocking thread writes no state: if the read eventually returns it ends after at most 1 MiB more;
+if the file-system operation stays hung, the thread may remain blocked past the shutdown
+deadline, which is the known boundary listed under Drawbacks. The uncommitted batch is discarded
+with the poll. After cancellation no timer wakes any task again.
 
 ## 5. Persistence, cursor and deduplication
 
@@ -376,7 +378,8 @@ The 0-Token proof has two parts:
   then a file in the directory; this RFC's boundary is symlinks and reparse points, not a defence
   against write access to the directory.
 - The exit guarantee is bounded in work, not in time, and relies on the service shutdown deadline
-  as the backstop; local file systems are recommended.
+  as the backstop; a hung file-system operation may leave one thread blocked after shutdown (it
+  writes no state). Local file systems are recommended.
 
 # Rationale and alternatives
 
