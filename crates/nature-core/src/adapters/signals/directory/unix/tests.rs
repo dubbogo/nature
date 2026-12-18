@@ -52,6 +52,8 @@ fn baseline_yields_one_signal_per_non_empty_regular_file() {
     std::os::unix::fs::symlink("/etc/hostname", root.join("escape")).unwrap();
 
     let source = source(&root);
+    let debug = format!("{source:?}");
+    assert!(debug.contains("inbox") && !debug.contains("root"));
     let (signals, cursor, budget_exhausted, files) = changed(source.scan(None).unwrap());
     assert_eq!(signals.len(), 2);
     assert_eq!(signals[0].key, "a.txt");
@@ -396,6 +398,65 @@ async fn poll_wraps_the_blocking_scan() {
     let source = source(&root);
     let outcome = source.poll(None).await.unwrap();
     assert!(matches!(outcome, SourcePoll::Changed { .. }));
+}
+
+#[test]
+fn total_byte_budget_stops_before_overrunning_and_resumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(&root, name, b"xxx");
+    }
+    let source = DirectorySourceConfig::new(
+        "inbox",
+        root.to_str().unwrap(),
+        DirectoryLimits {
+            max_total_bytes: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let (first, cursor, exhausted, files) = changed(source.scan(None).unwrap());
+    assert!(exhausted);
+    assert_eq!(
+        first.len(),
+        1,
+        "the second 3-byte file does not fit the 2 remaining bytes"
+    );
+    assert_eq!(files.len(), 1);
+    assert_eq!(cursor.resume_after.as_deref(), Some("a.txt"));
+
+    let (second, cursor, exhausted, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert!(exhausted);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].key, "b.txt");
+    assert_eq!(cursor.resume_after.as_deref(), Some("b.txt"));
+
+    let (third, cursor, exhausted, _) = changed(source.scan(Some(&cursor)).unwrap());
+    assert!(!exhausted);
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].key, "c.txt");
+    assert_eq!(cursor.resume_after, None);
+}
+
+#[test]
+fn repeated_full_scans_see_new_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    write(&root, "a.txt", b"a");
+    let source = source(&root);
+    assert_eq!(changed(source.scan(None).unwrap()).0.len(), 1);
+    write(&root, "z.txt", b"z");
+    let second = changed(source.scan(None).unwrap()).0;
+    assert_eq!(
+        second.len(),
+        2,
+        "the second scan must enumerate the root again"
+    );
+    write(&root, "m.txt", b"m");
+    assert_eq!(changed(source.scan(None).unwrap()).0.len(), 3);
 }
 
 #[cfg(target_os = "macos")]

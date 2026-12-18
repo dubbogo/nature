@@ -23,18 +23,26 @@ use crate::contracts::signals::{
 use crate::kernel::signal_headline::sanitise_headline;
 
 /// A directory signal source; construction opens and validates the root.
-#[derive(Debug)]
 pub struct DirectorySource {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     source_id: SignalSourceId,
     root: String,
     limits: DirectoryLimits,
     anchor: OwnedFd,
     counters: Mutex<ScanCounters>,
+}
+
+impl std::fmt::Debug for DirectorySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The canonical root may be sensitive; only the identifier and counters are printable.
+        f.debug_struct("DirectorySource")
+            .field("id", &self.inner.source_id)
+            .field("limits", &self.inner.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DirectorySource {
@@ -173,6 +181,17 @@ struct Candidate {
     mtime_millis: i64,
 }
 
+/// Result of opening and hashing one candidate.
+enum ReadOutcome {
+    /// The file was hashed within both budgets.
+    Hashed { digest: [u8; 32], bytes: u64 },
+    /// The file was skipped and counted; it consumes no read budget.
+    Skipped,
+    /// The remaining per-poll byte budget cannot hold this file; stop the scan here so the
+    /// next poll resumes after the last processed file instead of reading a partial file.
+    Budget,
+}
+
 impl DirectorySource {
     /// Blocking scan entry point; the caller owns the blocking task (RFC 0229 §4).
     ///
@@ -196,7 +215,7 @@ impl DirectorySource {
         let mut last_processed: Option<String> = None;
         let mut parents = ParentCache::default();
 
-        for (index, candidate) in candidates.iter().enumerate() {
+        for candidate in &candidates {
             if resume_after
                 .as_deref()
                 .is_some_and(|point| candidate.rel_path.as_str() <= point)
@@ -209,8 +228,10 @@ impl DirectorySource {
                 budget_exhausted = true;
                 break;
             }
-            match self.read_candidate(candidate, &mut parents, &mut counters)? {
-                Some((digest, bytes)) => {
+            let remaining = self.inner.limits.max_total_bytes - total_bytes;
+            let allowance = self.inner.limits.max_file_bytes.min(remaining);
+            match self.read_candidate(candidate, &mut parents, &mut counters, allowance) {
+                ReadOutcome::Hashed { digest, bytes } => {
                     total_bytes += bytes;
                     counters.files_read += 1;
                     manifest.push(candidate.rel_path.as_str());
@@ -233,13 +254,14 @@ impl DirectorySource {
                     }
                     last_processed = Some(candidate.rel_path.clone());
                 }
-                None => {
+                ReadOutcome::Skipped => {
                     // Skipped entries do not consume the read budget and never move the
                     // continuation point: the leg must stay placeable by the repository.
                 }
-            }
-            if index + 1 == candidates.len() {
-                break;
+                ReadOutcome::Budget => {
+                    budget_exhausted = true;
+                    break;
+                }
             }
         }
         *self.inner.counters.lock().unwrap() = counters;
@@ -275,6 +297,8 @@ impl DirectorySource {
         counters: &mut ScanCounters,
     ) -> Result<(), SignalSourceError> {
         let mut pending: VecDeque<(String, OwnedFd, usize)> = VecDeque::new();
+        // `Dir::read_from` opens an independent descriptor of "." relative to this one, so
+        // consecutive polls never share a directory-stream offset.
         let root = duplicate(&self.inner.anchor).map_err(|_| SignalSourceError::Transport {
             reason: "root handle cannot be duplicated".to_string(),
         })?;
@@ -346,35 +370,43 @@ impl DirectorySource {
     }
 
     /// Opens one candidate relative to its parent handle and reads it when the identity holds.
+    ///
+    /// `allowance` is the smaller of the per-file cap and the remaining per-poll byte budget;
+    /// every read is bounded by it, so neither budget is ever exceeded, not even by one buffer
+    /// when the file grows after the metadata check.
     fn read_candidate(
         &self,
         candidate: &Candidate,
         parents: &mut ParentCache,
         counters: &mut ScanCounters,
-    ) -> Result<Option<([u8; 32], u64)>, SignalSourceError> {
+        allowance: u64,
+    ) -> ReadOutcome {
         if candidate.len > self.inner.limits.max_file_bytes {
             counters.skipped_too_large += 1;
-            return Ok(None);
+            return ReadOutcome::Skipped;
+        }
+        if candidate.len > allowance {
+            return ReadOutcome::Budget;
         }
         let parent = match parents.open(&self.inner.anchor, &candidate.parent) {
             Ok(parent) => parent,
             Err(_) => {
                 counters.skipped_special += 1;
-                return Ok(None);
+                return ReadOutcome::Skipped;
             }
         };
         let file = match open_child(&parent, &candidate.name, OFlags::NONBLOCK) {
             Ok(file) => file,
             Err(_) => {
                 counters.skipped_special += 1;
-                return Ok(None);
+                return ReadOutcome::Skipped;
             }
         };
         let stat = match rustix::fs::fstat(&file) {
             Ok(stat) => stat,
             Err(_) => {
                 counters.skipped_special += 1;
-                return Ok(None);
+                return ReadOutcome::Skipped;
             }
         };
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
@@ -382,32 +414,40 @@ impl DirectorySource {
             || stat.st_ino != candidate.ino
         {
             counters.skipped_special += 1;
-            return Ok(None);
+            return ReadOutcome::Skipped;
         }
-        let cap = self.inner.limits.max_file_bytes;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
-            match rustix::io::read(&file, &mut buffer) {
+            // Read at most one byte past the allowance: that byte proves the file no longer
+            // fits, without ever consuming more than the budget allows.
+            let want = ((allowance + 1 - total) as usize).min(buffer.len());
+            match rustix::io::read(&file, &mut buffer[..want]) {
                 Ok(0) => break,
                 Ok(count) => {
                     total += count as u64;
-                    if total > cap {
+                    if total > allowance {
                         // The file grew after the metadata check; it is not hashed in part.
+                        if allowance < self.inner.limits.max_file_bytes {
+                            return ReadOutcome::Budget;
+                        }
                         counters.skipped_too_large += 1;
-                        return Ok(None);
+                        return ReadOutcome::Skipped;
                     }
                     hasher.update(&buffer[..count]);
                 }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => {
                     counters.skipped_special += 1;
-                    return Ok(None);
+                    return ReadOutcome::Skipped;
                 }
             }
         }
-        Ok(Some((hasher.finalize().into(), total)))
+        ReadOutcome::Hashed {
+            digest: hasher.finalize().into(),
+            bytes: total,
+        }
     }
 }
 
