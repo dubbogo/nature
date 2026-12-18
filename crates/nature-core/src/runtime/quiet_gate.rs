@@ -81,8 +81,8 @@ impl QuietGateConfig {
                 reason: "cooldown and daily quota must be positive",
             });
         }
-        if self.quiet_hours.start_minute > 23 * 60
-            || self.quiet_hours.end_minute > 23 * 60
+        if self.quiet_hours.start_minute >= 24 * 60
+            || self.quiet_hours.end_minute >= 24 * 60
             || !(-14 * 60..=14 * 60).contains(&self.quiet_hours.utc_offset_minutes)
         {
             return Err(NoticeError::InvalidValue {
@@ -117,8 +117,17 @@ impl Default for QuietHours {
 
 /// Returns the effective increment, or `None` when any required calculation would overflow.
 pub fn effective_delta(delta: u32, ignore_count: u32, floor: u32) -> Option<u32> {
+    effective_delta_with_penalty(delta, ignore_count, floor, 15)
+}
+
+fn effective_delta_with_penalty(
+    delta: u32,
+    ignore_count: u32,
+    floor: u32,
+    ignore_penalty: u32,
+) -> Option<u32> {
     delta
-        .checked_sub(ignore_count.checked_mul(15)?)
+        .checked_sub(ignore_count.checked_mul(ignore_penalty)?)
         .filter(|remaining| *remaining >= floor)
         .or(if floor == 0 { None } else { Some(floor) })
 }
@@ -129,8 +138,13 @@ pub fn accumulate(
     delta: u32,
     config: &QuietGateConfig,
 ) -> Result<TopicState, NoticeError> {
-    let increment = effective_delta(delta, state.ignore_count, config.min_delta)
-        .ok_or(NoticeError::TooLarge)?;
+    let increment = effective_delta_with_penalty(
+        delta,
+        state.ignore_count,
+        config.min_delta,
+        config.ignore_penalty,
+    )
+    .ok_or(NoticeError::TooLarge)?;
     let salience = state
         .salience
         .checked_add(increment)
@@ -178,42 +192,41 @@ pub fn evaluate(
     channel_configured: bool,
     config: &QuietGateConfig,
 ) -> GateDecision {
-    if urgency == Urgency::Urgent {
-        return GateDecision::Notice;
-    }
-    let within_cooldown = state
-        .last_notice_at_millis
-        .is_some_and(|last| cooldown_remaining(last, now_millis, config.cooldown_millis) > 0);
-    if within_cooldown {
-        return GateDecision::Inbox {
-            reason: InboxReason::Cooldown,
-        };
-    }
-    if state.salience < config.threshold {
-        return GateDecision::Inbox {
-            reason: InboxReason::BelowThreshold,
-        };
-    }
-    let local_minute = local_minute_of_day(now_millis, config.quiet_hours.utc_offset_minutes);
-    if is_in_quiet_hours(local_minute, config.quiet_hours) {
-        return GateDecision::Deferred {
-            reason: DeferReason::QuietHours,
-            deliver_after_millis: quiet_hours_end_after(
-                now_millis,
-                config.quiet_hours.utc_offset_minutes,
-                config.quiet_hours,
-            ),
-        };
-    }
-    if local_dispatched_count >= config.daily_quota {
-        return GateDecision::Deferred {
-            reason: DeferReason::DailyQuota,
-            deliver_after_millis: next_local_day_start_after(
-                now_millis,
-                config.quiet_hours.utc_offset_minutes,
-                config.quiet_hours,
-            ),
-        };
+    if urgency != Urgency::Urgent {
+        let within_cooldown = state
+            .last_notice_at_millis
+            .is_some_and(|last| cooldown_remaining(last, now_millis, config.cooldown_millis) > 0);
+        if within_cooldown {
+            return GateDecision::Inbox {
+                reason: InboxReason::Cooldown,
+            };
+        }
+        if state.salience < config.threshold {
+            return GateDecision::Inbox {
+                reason: InboxReason::BelowThreshold,
+            };
+        }
+        let local_minute = local_minute_of_day(now_millis, config.quiet_hours.utc_offset_minutes);
+        if is_in_quiet_hours(local_minute, config.quiet_hours) {
+            return GateDecision::Deferred {
+                reason: DeferReason::QuietHours,
+                deliver_after_millis: quiet_hours_end_after(
+                    now_millis,
+                    config.quiet_hours.utc_offset_minutes,
+                    config.quiet_hours,
+                ),
+            };
+        }
+        if local_dispatched_count >= config.daily_quota {
+            return GateDecision::Deferred {
+                reason: DeferReason::DailyQuota,
+                deliver_after_millis: next_local_day_start_after(
+                    now_millis,
+                    config.quiet_hours.utc_offset_minutes,
+                    config.quiet_hours,
+                ),
+            };
+        }
     }
     if !channel_configured {
         return GateDecision::Inbox {
@@ -501,7 +514,26 @@ mod tests {
         );
         assert_eq!(
             evaluate(&state(0), Urgency::Urgent, hour(23), 100, false, &CONFIG),
-            GateDecision::Notice
+            GateDecision::Inbox {
+                reason: InboxReason::NoChannel
+            }
+        );
+    }
+
+    #[test]
+    fn configured_ignore_penalty_changes_accumulation() {
+        let mut config = CONFIG;
+        config.ignore_penalty = 30;
+        let topic = TopicState {
+            salience: 0,
+            ignore_count: 1,
+            last_notice_at_millis: None,
+        };
+        assert_eq!(
+            accumulate(&topic, 35, &config)
+                .expect("configured penalty")
+                .salience,
+            5
         );
     }
 
@@ -520,5 +552,9 @@ mod tests {
         config = CONFIG;
         config.salience_cap = 99;
         assert!(config.validate().is_err());
+        config = CONFIG;
+        config.quiet_hours.start_minute = 23 * 60 + 59;
+        config.quiet_hours.end_minute = 23 * 60 + 59;
+        assert_eq!(config.validate(), Ok(()));
     }
 }
