@@ -310,9 +310,11 @@ pub trait SignalSourcePort: Send + Sync {
 /// Persists signals and source state atomically (RFC 0229 section 5).
 ///
 /// Enforcement point: `commit_poll` inserts every signal with `ON CONFLICT DO NOTHING`, replaces
-/// the source state row and rewrites the file table (completely after a completed full scan,
-/// otherwise the processed files only) in one `BEGIN IMMEDIATE` transaction, and returns the
-/// number of newly inserted signals. A failure anywhere leaves the previous state.
+/// the source state row and rewrites the file rows of the leg this poll processed (from the
+/// previous resume point, or from the start of a full scan, up to the new resume point) in one
+/// `BEGIN IMMEDIATE` transaction, and returns the number of newly inserted signals. A scan that
+/// spans several polls therefore converges to the exact file table when it finishes. A failure
+/// anywhere leaves the previous state.
 ///
 /// Reconfiguration (RFC 0229 A6) is a separate, explicit step: when the configured `kind`, root
 /// or feed URL differs from [`Self::load_state`], the caller runs [`Self::reset_state`] **before**

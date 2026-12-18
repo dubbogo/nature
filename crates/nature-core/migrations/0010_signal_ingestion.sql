@@ -36,9 +36,10 @@ CREATE TABLE signal_source_state (
     )
 );
 
--- Complete file table of every directory source after its last committed poll.
+-- Complete file table of every directory source after its last committed poll. Rows exist only
+-- for a source that has a state row; resetting the source removes them (RFC 0229 A6).
 CREATE TABLE signal_source_files (
-    source_id    TEXT    NOT NULL,
+    source_id    TEXT    NOT NULL REFERENCES signal_source_state (source_id) ON DELETE CASCADE,
     rel_path     TEXT    NOT NULL,
     mtime_millis INTEGER NOT NULL,
     len          INTEGER NOT NULL CHECK (len >= 0),

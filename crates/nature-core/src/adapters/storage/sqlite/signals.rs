@@ -172,6 +172,16 @@ impl SignalRepository for SqliteSignalRepository {
         }
         let mut inserted = 0_u64;
         let mut tx = begin_immediate(&self.pool).await?;
+        // Where the previous commit of this scan left off.
+        let previous_resume_after = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT resume_after FROM signal_source_state WHERE source_id = ?",
+        )
+        .bind(source_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(write_error)?
+        .flatten();
+
         for signal in signals {
             let result = sqlx::query(
                 "INSERT INTO external_signals \
@@ -215,16 +225,33 @@ impl SignalRepository for SqliteSignalRepository {
         .await
         .map_err(write_error)?;
 
-        // Enforcement point (RFC 0229 section 2): rows missing from the new table are removed only
-        // after a scan that started from the root and ran to completion. A scan that exhausted its
-        // budget or a continuation carries only the files it processed, so the untouched rows
-        // must survive.
-        if commit.full_scan && commit.cursor.resume_after.is_none() {
-            sqlx::query("DELETE FROM signal_source_files WHERE source_id = ?")
-                .bind(source_id.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(write_error)?;
+        // Enforcement point (RFC 0229 section 2): a scan may span several polls. Each commit
+        // owns exactly the leg it processed, `(previous resume point, new resume point]`, and
+        // replaces the rows of that leg; rows outside the leg belong to earlier legs of the same
+        // scan or to the not-yet-scanned part and are left alone. A scan that started from the
+        // root owns `(-inf, resume point]`, a finished leg owns `(previous, +inf)`, so a completed
+        // scan always converges to the exact file table, however many polls it took.
+        if commit.kind == SignalSourceKind::Directory {
+            let leg_end = commit.cursor.resume_after.as_deref();
+            let leg_start = if commit.full_scan {
+                None
+            } else {
+                previous_resume_after.as_deref()
+            };
+            sqlx::query(
+                "DELETE FROM signal_source_files \
+                 WHERE source_id = ? \
+                 AND (? IS NULL OR rel_path > ?) \
+                 AND (? IS NULL OR rel_path <= ?)",
+            )
+            .bind(source_id.as_str())
+            .bind(leg_start)
+            .bind(leg_start)
+            .bind(leg_end)
+            .bind(leg_end)
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
         }
         for file in &commit.files {
             upsert_file(&mut tx, source_id, file).await?;
@@ -418,6 +445,62 @@ mod tests {
                 .execute(&pool)
                 .await;
             assert!(result.is_err(), "{label} must violate the table CHECK");
+        }
+
+        let orphan = sqlx::query(
+            "INSERT INTO signal_source_files (source_id, rel_path, mtime_millis, len, digest) \
+             VALUES ('nowhere', 'a.md', 1, 1, \
+             X'0000000000000000000000000000000000000000000000000000000000000000')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(
+            orphan.is_err(),
+            "file rows must belong to a source that has a state row"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_always_needs_continuation_still_removes_stale_rows() {
+        let (repository, _temp) = repository().await;
+        let source = source();
+        let pool = repository.pool.clone();
+        let file = |rel_path: &str| SignalFileState {
+            rel_path: rel_path.to_string(),
+            mtime_millis: 1,
+            len: 1,
+            digest: [1; 32],
+        };
+        let mut baseline = directory_commit();
+        baseline.files = vec![file("a.md"), file("b.md"), file("c.md")];
+        repository
+            .commit_poll(&source, &[], &baseline)
+            .await
+            .expect("baseline");
+
+        // Every scan of this tree needs two polls; `c.md` was deleted since the baseline.
+        let mut first_leg = directory_commit();
+        first_leg.cursor.resume_after = Some("a.md".to_string());
+        first_leg.files = vec![file("a.md")];
+        repository
+            .commit_poll(&source, &[], &first_leg)
+            .await
+            .expect("first leg");
+        let mut last_leg = directory_commit();
+        last_leg.full_scan = false;
+        last_leg.files = vec![file("b.md")];
+        repository
+            .commit_poll(&source, &[], &last_leg)
+            .await
+            .expect("last leg finishes the scan");
+        for (rel_path, expected) in [("a.md", 1), ("b.md", 1), ("c.md", 0)] {
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM signal_source_files WHERE rel_path = ?")
+                    .bind(rel_path)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count rows");
+            assert_eq!(rows, expected, "{rel_path} after the completed scan");
         }
     }
 
