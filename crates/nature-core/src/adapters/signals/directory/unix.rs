@@ -542,6 +542,16 @@ impl DirectorySource {
             Err(_) => return ReadOutcome::Failed,
         };
         let final_len = final_stat.st_size.max(0) as u64;
+        if final_stat.st_dev != candidate.dev || final_stat.st_ino != candidate.ino {
+            counters.skipped_special += 1;
+            return ReadOutcome::Skipped { bytes: total };
+        }
+        if final_stat.st_size != stat.st_size
+            || final_stat.st_mtime != stat.st_mtime
+            || final_stat.st_mtime_nsec != stat.st_mtime_nsec
+        {
+            return ReadOutcome::Failed;
+        }
         if final_len > allowance {
             if allowance < file_cap {
                 return ReadOutcome::Budget;
@@ -549,14 +559,7 @@ impl DirectorySource {
             counters.skipped_too_large += 1;
             return ReadOutcome::Skipped { bytes: total };
         }
-        if final_stat.st_dev != candidate.dev || final_stat.st_ino != candidate.ino {
-            counters.skipped_special += 1;
-            return ReadOutcome::Skipped { bytes: total };
-        }
-        if final_len != total
-            || final_stat.st_mtime != stat.st_mtime
-            || final_stat.st_mtime_nsec != stat.st_mtime_nsec
-        {
+        if final_len != total {
             return ReadOutcome::Failed;
         }
         ReadOutcome::Hashed {
