@@ -6,8 +6,10 @@
 
 ## 当前状态
 
-- **Phase 0～17 已完成历史交付；Phase 18 待实施**。各阶段实现与验证边界见
-  `docs/PHASE0_REPORT.md`～`docs/PHASE17_REPORT.md`；Phase 18～22 的新增目标与顺序以
+- **Phase 0～18 已完成；Phase 19 待实施**。Phase 0～17 的实现与验证边界见
+  `docs/PHASE0_REPORT.md`～`docs/PHASE17_REPORT.md`；自 Phase 18 起不再新增阶段报告，
+  验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
+  阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
   `docs/PROJECT_SPEC.md` §16～§17 为准。
 - “契约存在”“库级实现”“生产装配”“真实外部验证”必须分开描述。当前主服务没有装配所有
   已存在模块；Phase 18 专门收口 Outbox、审批恢复、票据绑定、SSE/监控与 trusted-host Router。
