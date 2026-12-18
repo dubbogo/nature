@@ -17,8 +17,8 @@ use async_trait::async_trait;
 
 use super::{DirectoryLimits, ScanCounters};
 use crate::contracts::signals::{
-    ExternalSignal, SignalFileState, SignalSourceError, SignalSourceId, SignalSourcePort,
-    SourceCursor, SourcePoll,
+    BlockingSignalSourcePort, ExternalSignal, SignalFileState, SignalSourceCounters,
+    SignalSourceError, SignalSourceId, SignalSourcePort, SourceCursor, SourcePoll,
 };
 use crate::kernel::signal_headline::sanitise_headline;
 
@@ -46,6 +46,11 @@ impl std::fmt::Debug for DirectorySource {
 }
 
 impl DirectorySource {
+    /// The validated source identifier.
+    pub fn source_id(&self) -> &SignalSourceId {
+        &self.inner.source_id
+    }
+
     /// The canonical root text persisted in `signal_source_state.root` (A6).
     pub fn root(&self) -> &str {
         &self.inner.root
@@ -72,6 +77,33 @@ impl SignalSourcePort for DirectorySource {
         tokio::task::spawn_blocking(move || source.scan(cursor.as_ref()))
             .await
             .map_err(|_| SignalSourceError::Cancelled)?
+    }
+
+    fn counters(&self) -> SignalSourceCounters {
+        directory_counters(self.counters())
+    }
+}
+
+impl BlockingSignalSourcePort for DirectorySource {
+    fn poll_blocking(
+        &self,
+        cursor: Option<&SourceCursor>,
+    ) -> Result<SourcePoll, SignalSourceError> {
+        self.scan(cursor)
+    }
+
+    fn counters(&self) -> SignalSourceCounters {
+        directory_counters(self.counters())
+    }
+}
+
+fn directory_counters(counters: ScanCounters) -> SignalSourceCounters {
+    SignalSourceCounters {
+        files_read: counters.files_read as u64,
+        skipped_non_utf8_name: counters.skipped_non_utf8_name as u64,
+        skipped_special: counters.skipped_special as u64,
+        skipped_too_large: counters.skipped_too_large as u64,
+        skipped_no_identity: 0,
     }
 }
 

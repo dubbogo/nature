@@ -23,12 +23,16 @@ use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
 use crate::adapters::http::{ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::signals::address::ValidatingResolver;
+use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
+use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
+use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::ports::StartupReconciliation;
@@ -42,11 +46,12 @@ use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostServ
 use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
 use crate::runtime::service_lifecycle::ServiceLifecycle;
 use crate::runtime::service_lifecycle::StorageReadiness;
+use crate::runtime::signal_watcher::{SignalWatcher, WatcherSource, WatcherTiming};
 use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
 use crate::runtime::task_manager::TaskManager;
 use crate::runtime::watchdog::TaskWatchdog;
 
-use super::{Config, LlmSettings};
+use super::{Config, LlmSettings, SignalSourceSettings};
 
 /// Assembled runtime: the router plus the ids it can reach.
 #[derive(Debug)]
@@ -70,6 +75,7 @@ pub struct Composition {
     health: Option<Arc<StorageReadiness>>,
     service: Option<ServiceLifecycle>,
     operation_review_host: Option<Arc<OperationReviewHostService>>,
+    signal_watcher: Option<Arc<SignalWatcher>>,
 }
 
 impl Composition {
@@ -157,6 +163,11 @@ impl Composition {
     pub fn operation_review_host(&self) -> Option<&Arc<OperationReviewHostService>> {
         self.operation_review_host.as_ref()
     }
+
+    /// Phase 19 signal watcher, present only when at least one source is configured.
+    pub fn signal_watcher(&self) -> Option<&Arc<SignalWatcher>> {
+        self.signal_watcher.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -185,6 +196,7 @@ pub fn build(config: &Config) -> Composition {
         health: None,
         service: None,
         operation_review_host: None,
+        signal_watcher: None,
     }
 }
 
@@ -202,6 +214,12 @@ pub async fn build_persistent(
     crate::contracts::errors::StorageError,
 > {
     let mut composition = build(config);
+    let signal_sources = build_signal_sources(config)?;
+    let signal_timing = WatcherTiming::new(config.signal_poll_interval()).map_err(|error| {
+        crate::contracts::errors::StorageError::PreconditionFailed {
+            reason: error.to_string(),
+        }
+    })?;
     std::fs::create_dir_all(config.data_dir()).map_err(|error| {
         crate::contracts::errors::StorageError::Unavailable {
             reason: error.to_string(),
@@ -234,6 +252,23 @@ pub async fn build_persistent(
             .with_timing(OUTBOX_PUBLISHER_TIMING)
             .expect("outbox publisher timing is a valid constant"),
     );
+    let signal_watcher = if signal_sources.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            SignalWatcher::new(
+                signal_sources,
+                Arc::new(SqliteSignalRepository::new(pool.clone())),
+                signal_timing,
+                Arc::new(|| system_epoch_millis() as i64),
+            )
+            .map_err(|error| {
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: error.to_string(),
+                }
+            })?,
+        ))
+    };
     let monitor = RuntimeStatusMonitor::new(
         task_ledger.clone(),
         resource_locks,
@@ -274,12 +309,17 @@ pub async fn build_persistent(
         .build();
     composition.monitoring = Some(monitor);
     let publisher_for_service = publisher.clone();
-    let service = ServiceLifecycle::new(router, health)
+    let mut service = ServiceLifecycle::new(router, health)
         .with_ingress_shutdown(ingress)
         .with_task(move |background| Box::pin(async move { watchdog.run(background).await }))
         .with_task(move |background| {
             Box::pin(async move { publisher_for_service.run(background).await })
         });
+    if let Some(watcher) = signal_watcher.clone() {
+        service = service
+            .with_task(move |background| Box::pin(async move { watcher.run(background).await }));
+    }
+    composition.signal_watcher = signal_watcher;
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
@@ -288,6 +328,81 @@ pub async fn build_persistent(
     composition.outbox = Some(outbox);
     composition.reconciliation = Some(reconciliation);
     Ok((composition, publisher))
+}
+
+fn build_signal_sources(
+    config: &Config,
+) -> Result<Vec<WatcherSource>, crate::contracts::errors::StorageError> {
+    config
+        .signal_sources()
+        .iter()
+        .map(|settings| match settings.kind {
+            crate::contracts::signals::SignalSourceKind::Directory => {
+                let limits = DirectoryLimits {
+                    max_files_per_poll: settings.max_files_per_poll,
+                    max_file_bytes: settings.max_file_bytes,
+                    max_total_bytes: settings.max_total_bytes,
+                    max_dir_entries_per_poll: settings.max_dir_entries_per_poll,
+                    max_depth: settings.max_depth,
+                };
+                DirectorySourceConfig::new(
+                    settings.id.as_str(),
+                    settings.root.as_deref().unwrap_or_default(),
+                    limits,
+                )
+                .and_then(DirectorySourceConfig::build)
+                .map(|source| {
+                    WatcherSource::blocking(
+                        settings.id.clone(),
+                        source.root().to_string(),
+                        Arc::new(source),
+                    )
+                })
+                .map_err(|error| signal_source_config_error(settings, error))
+            }
+            crate::contracts::signals::SignalSourceKind::Feed => {
+                let feed = FeedSourceConfig::new(
+                    settings.id.as_str(),
+                    settings.feed_url.as_deref().unwrap_or_default(),
+                    Some(settings.max_body_bytes),
+                )
+                .map_err(|error| signal_source_config_error(settings, error))?;
+                let transport = ReqwestTransport::new(Arc::new(ValidatingResolver::default()))
+                    .map_err(|error| signal_source_config_error(settings, error))?;
+                WatcherSource::new(
+                    settings.id.clone(),
+                    crate::contracts::signals::SignalSourceKind::Feed,
+                    None,
+                    Some(feed.feed_url().to_string()),
+                    Arc::new(FeedSource::new(feed, Arc::new(transport))),
+                )
+                .map_err(|error| {
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: error.to_string(),
+                    }
+                })
+            }
+        })
+        .collect()
+}
+
+fn signal_source_config_error(
+    settings: &SignalSourceSettings,
+    error: crate::contracts::signals::SignalSourceError,
+) -> crate::contracts::errors::StorageError {
+    use crate::contracts::signals::SignalSourceError;
+    let (field, class) = match error {
+        SignalSourceError::InvalidConfig { field, .. } => (field, "invalid_config"),
+        SignalSourceError::ForbiddenTarget { .. } => ("feed_url", "forbidden_target"),
+        SignalSourceError::TooLarge { .. } => ("limits", "too_large"),
+        SignalSourceError::Timeout { .. } => ("transport", "timeout"),
+        SignalSourceError::Transport { .. } => ("transport", "transport"),
+        SignalSourceError::Malformed { .. } => ("source", "malformed"),
+        SignalSourceError::Cancelled => ("source", "cancelled"),
+    };
+    crate::contracts::errors::StorageError::PreconditionFailed {
+        reason: format!("invalid signal source {}: {field}: {class}", settings.id),
+    }
 }
 
 /// Poll and retry cadence of the Outbox publisher (spec §16 Phase 18: bounded polling and

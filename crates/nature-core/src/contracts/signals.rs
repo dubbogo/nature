@@ -184,6 +184,21 @@ pub struct SignalFileState {
     pub digest: [u8; 32],
 }
 
+/// Sanitized counters of the most recent source poll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignalSourceCounters {
+    /// Regular files read and hashed by a directory source.
+    pub files_read: u64,
+    /// Directory entries skipped because their names are not UTF-8.
+    pub skipped_non_utf8_name: u64,
+    /// Directory entries skipped because they are not stable regular files.
+    pub skipped_special: u64,
+    /// Directory files above the per-file size cap.
+    pub skipped_too_large: u64,
+    /// Feed entries without a stable identity.
+    pub skipped_no_identity: u64,
+}
+
 /// Everything one poll writes to `signal_source_state` and `signal_source_files`.
 ///
 /// For a directory source the file table is replaced only after a scan that started from the
@@ -322,6 +337,23 @@ fn invalid(field: &'static str) -> SignalSourceError {
 pub trait SignalSourcePort: Send + Sync {
     /// Polls the source once, continuing from `cursor` when given.
     async fn poll(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError>;
+
+    /// Sanitized counters of the most recent poll; no names, paths, URLs or content.
+    fn counters(&self) -> SignalSourceCounters {
+        SignalSourceCounters::default()
+    }
+}
+
+/// Synchronous source whose blocking work must be owned by the watcher's blocking task.
+pub trait BlockingSignalSourcePort: Send + Sync + 'static {
+    /// Polls with blocking file IO; the caller owns and awaits the blocking `JoinHandle`.
+    fn poll_blocking(&self, cursor: Option<&SourceCursor>)
+    -> Result<SourcePoll, SignalSourceError>;
+
+    /// Sanitized counters of the most recent poll.
+    fn counters(&self) -> SignalSourceCounters {
+        SignalSourceCounters::default()
+    }
 }
 
 /// Persists signals and source state atomically (RFC 0229 section 5).
