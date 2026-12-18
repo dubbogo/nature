@@ -78,6 +78,7 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Opti
   `TooLarge` and neither wraps around nor saturates silently.
 - `ignore_count` is increased by the user's "ignore" action on the Inbox (§7); `+1` per action, and
   the action is refused on `u32` overflow.
+- Every identity hash (`dedupe_key`, `idempotency_key`) follows the `args_hash` rule: SHA-256 over Canonical JSON with sorted keys and no whitespace (spec §11); raw string concatenation is forbidden so that (`ab`, `c`) and (`a`, `bc`) never share a hash.
 
 ## 2. Gate order and decisions
 
@@ -162,7 +163,7 @@ CREATE TABLE notice_intents (
     intent_id           TEXT PRIMARY KEY,
     topic_id            TEXT NOT NULL REFERENCES notice_topics(topic_id),
     urgency             TEXT NOT NULL CHECK (urgency IN ('normal','urgent')),
-    dedupe_key          TEXT NOT NULL UNIQUE,   -- triggering signal identity: sha256(source_id || key || content_digest)
+    dedupe_key          TEXT NOT NULL UNIQUE,   -- triggering signal identity: SHA-256(Canonical JSON {source_id, key, content_digest})
     headline            TEXT NOT NULL,          -- DLP-processed (§6)
     state               TEXT NOT NULL CHECK (state IN ('inbox','deferred','queued','closed')),
     reason              TEXT NOT NULL,          -- quiet_hours / daily_quota / no_channel

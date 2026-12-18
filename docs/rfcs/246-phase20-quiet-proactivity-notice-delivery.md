@@ -70,6 +70,7 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Opti
 - 有效增量下限 `floor` 默认 5；`effective_delta` 在 `delta`、惩罚或累计溢出 `u32`/`cap`
   时返回 `None`，调用方按 `TooLarge` 记录 Inbox 事实，**不**回绕、不静默饱和。
 - `ignore_count` 由用户在 Inbox 上执行“忽略”产生（§5），每次 `+1`，`u32` 溢出时拒绝操作。
+- 所有身份哈希（dedupe_key、idempotency_key）与 rgs_hash 同口径：对字段名排序、无空白 的 Canonical JSON 做 SHA-256（规格 §11），禁止直接拼接字符串，避免 (b,c) 与 (,c) 同哈希。
 
 ## 2. 门控顺序与决策
 
@@ -148,7 +149,7 @@ CREATE TABLE notice_intents (
     intent_id           TEXT PRIMARY KEY,
     topic_id            TEXT NOT NULL REFERENCES notice_topics(topic_id),
     urgency             TEXT NOT NULL CHECK (urgency IN ('normal','urgent')),
-    dedupe_key          TEXT NOT NULL UNIQUE,   -- 触发信号身份：sha256(source_id || key || content_digest)
+    dedupe_key          TEXT NOT NULL UNIQUE,   -- 触发信号身份：SHA-256(Canonical JSON {source_id, key, content_digest})
     headline            TEXT NOT NULL,          -- 已过 DLP（§6）
     state               TEXT NOT NULL CHECK (state IN ('inbox','deferred','queued','closed')),
     reason              TEXT NOT NULL,          -- quiet_hours / daily_quota / no_channel
