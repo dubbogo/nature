@@ -1379,6 +1379,9 @@ Failed
 Unknown
 ```
 
+Phase 20 的 Notice 投递同样复用本节的状态机、`Executing -> Unknown` 恢复语义与人工核验词汇，
+但记录在独立的 `notice_operations` 表中（通知没有 Task，`operations.task_id` 保持 `NOT NULL`）。
+
 本节以下的人工核验状态、审计表和 Task 收口护栏是 Phase 8 契约（RFC 0093）。实施时必须与
 阶段验收记录同步；Phase 7 及之前只按本节其余规则记录 Operation 执行事实。
 
@@ -2228,9 +2231,12 @@ Phase 19 只产生持久化信号，不发送通知、不自动创建 Task、不
 
 - 确定性显著度累计与主题级负反馈；默认普通增量 35、紧急增量 100、每次忽略惩罚 15、有效增量下限 5。
 - 四重门控：严格去重、默认 24 小时主题冷却、默认显著度阈值 60、默认 23:00～08:00 静默与每日最多 3 条非紧急通知。
-- 所有默认值可显式配置；非法时区、跨午夜区间、0/负配额和溢出必须 fail-closed。
+- 所有默认值可显式配置；非法时区、非法区间写法（含格式错误的跨午夜区间）、0/负配额和溢出必须 fail-closed；合法的跨午夜区间（如默认 23:00～08:00）受支持。
 - 静默、冷却、配额或阈值未通过时写 Inbox/deferred 事实，不丢信号，也不调用外部通道。
 - Notice Outbox 与按通道持久化状态；调用前记录 `Executing`，重启发现发送中状态转 `Unknown`，禁止自动判定成功或自动重发。
+- Notice 投递没有 Task：复用 §12 的状态机、`Executing -> Unknown` 恢复语义与人工核验词汇，
+  但使用独立的 `notice_operations` 表，不放宽 `operations.task_id`，也不创建合成 Task（RFC 246）。
+  时区以固定 UTC 偏移配置，IANA 名称与 DST 语义在 Phase 20 显式拒绝。
 - 日志、事件和通知摘要执行 DLP，不包含 Prompt、模型输出、凭据或敏感路径。
 - 验收证据记录在 Issue 关闭评论。
 

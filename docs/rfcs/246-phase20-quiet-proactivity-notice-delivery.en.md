@@ -1,0 +1,299 @@
+---
+title: "RFC 246: Phase 20 — Quiet Proactivity and Crash-Safe Notice Delivery"
+description: "Phase 20 proposal: deterministic salience gating, Inbox/deferred facts and a crash-safe notice delivery ledger."
+---
+
+[简体中文](246-phase20-quiet-proactivity-notice-delivery.md) | English
+
+- Proposal Name: `phase20_quiet_proactivity_notice_delivery`
+- Start Date: 2026-12-18
+- RFC PR: [dubbogo/nature#246](https://github.com/dubbogo/nature/pull/246)
+- Tracking Issue: [dubbogo/nature#220](https://github.com/dubbogo/nature/issues/220)
+
+# Summary
+
+Phase 20 defines a **deterministic, silent-by-default** chain on top of the Phase 19 persisted
+signals: `Signal Ledger -> Quiet Gate -> Inbox / Notice Intent -> Notice Ledger -> (no default channel)`.
+The Quiet Gate only does local integer arithmetic and never calls a model. Every new signal yields
+exactly one auditable outcome: dropped as a strict duplicate, written as an Inbox fact, or turned
+into a Notice Intent. An Intent blocked by quiet hours or the daily quota becomes `deferred` with a
+`deliver_after`; nothing is dropped, recomputed or handed to a delivery adapter.
+
+External delivery is a side effect: before every call the Notice ledger row must be conditionally
+moved from `Pending` to `Executing` and committed. Startup reconciliation turns a leftover
+`Executing` into `Unknown`; it must never infer success or resend automatically. No channel is
+configured by default; every concrete channel requires its own RFC.
+
+This RFC adds no dependency, does not bump the root `Cargo.toml` `phase`, and does not implement
+Phase 21–22.
+
+# Motivation
+
+Phase 19 only answers "which content changed". Spec §1 requires proactive reach to be quiet by
+default: without a deterministic gate any polled change can become an interruption, and without a
+crash-safe ledger one restart can duplicate a notice. This RFC pins every boundary of spec §16
+Phase 20 and §17.20 into a testable contract so implementation PRs follow this text instead of
+each interpreting "salience", "quiet" and "quota".
+
+# Guide-level explanation
+
+1. After each `SignalWatcher` poll commits new signals, the `QuietGate` evaluates them per **topic**.
+   A topic is derived deterministically from the source and the entry path; the body is never read.
+2. Each topic keeps an integer `salience` and an `ignore_count`. The **effective delta** of a new
+   signal is `max(delta - 15 × ignore_count, 5)` with `delta` = 35 (normal) or 100 (urgent).
+3. The evaluation order is fixed: **strict dedup -> cooldown -> threshold -> quiet hours -> daily
+   quota**. When any gate fails only a fact is written (Inbox or a deferred Intent); the delivery
+   Port is never called.
+4. An Intent that passes every gate enters the Notice ledger; with a channel the dispatcher delivers
+   it, without one it stays in the Inbox (`Inbox` state), readable and manually closable.
+5. Every default is configurable; any invalid configuration is `InvalidConfig` at startup and the
+   service loop never starts.
+
+# Reference-level explanation
+
+## 1. Topics and salience
+
+``rust
+pub struct TopicId(String);        // "{source_id}/{topic_path}"
+pub enum Urgency { Normal, Urgent }
+
+pub struct TopicState {
+    pub salience: u32,             // must stay <= salience_cap (default 1_000_000); exceeding it fails accumulation
+    pub ignore_count: u32,
+    pub last_notice_at_millis: Option<i64>,
+}
+
+pub fn effective_delta(delta: u32, ignore_count: u32, floor: u32) -> Option<u32>
+pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Option<TopicState>
+``
+
+- `topic_path`: for a directory source it is the parent directory of `ExternalSignal.key` (empty
+  string for the root, `/` as separator); for a feed source it is always empty (the whole feed is
+  one topic). `TopicId` uses only `source_id` and `topic_path`, never the file name, so "a new file
+  in the same directory every time" accumulates on one topic.
+- `Urgency` comes from a new optional `[[signal_sources]]` field `urgency` (`"normal"` | `"urgent"`,
+  default `"normal"`); it is never inferred from file names, content or a model.
+- The effective-delta floor defaults to 5; `effective_delta` returns `None` when `delta`, the
+  penalty or the accumulated value would overflow `u32`/`cap`. The caller records an Inbox fact as
+  `TooLarge` and neither wraps around nor saturates silently.
+- `ignore_count` is increased by the user's "ignore" action on the Inbox (§7); `+1` per action, and
+  the action is refused on `u32` overflow.
+- Every identity hash (`dedupe_key`, `idempotency_key`) follows the `args_hash` rule: it is computed by the existing `kernel::json_digest::canonical_sha256` (the Canonical JSON + SHA-256 implementation of spec section 10); raw string concatenation is forbidden so that (`ab`, `c`) and (`a`, `bc`) never share a hash.
+
+## 2. Gate order and decisions
+
+``rust
+pub enum GateDecision {
+    Duplicate,                                      // the same signal was already processed
+    Inbox { reason: InboxReason },                  // cooldown / threshold / no channel
+    Deferred { reason: DeferReason, deliver_after_millis: i64 }, // quiet hours / quota
+    Notice,                                         // delivery allowed
+}
+``
+
+| Order | Gate | Rule | On failure |
+| --- | --- | --- | --- |
+| 1 | Strict dedup | duplicate when `(source_id, key, content_digest)` already exists in `signal_ledger` (Phase 19) | `Duplicate`, no fact |
+| 2 | Cooldown (non-urgent only) | `now - last_notice_at < cooldown` for the topic (default 24h) | `Inbox{Cooldown}` |
+| 3 | Threshold | `salience < threshold` (default 60, `>=` passes) | `Inbox{BelowThreshold}` |
+| 4 | Quiet hours (non-urgent only) | `local_time ∈ [start, end)`, default 23:00–08:00 | `Deferred{QuietHours, deliver_after = end of interval}` |
+| 5 | Daily quota (non-urgent only) | non-urgent notices `dispatched` on the local day `>= daily_quota` (default 3) | `Deferred{DailyQuota, deliver_after = next local 00:00 outside quiet hours}` |
+| 6 | Channel | no notice_channels configured (the Phase 20 default) | Inbox{NoChannel}; the Intent stays in the Inbox for manual reading |
+
+- Urgent signals skip cooldown, threshold, quiet hours and quota (`delta = 100` already exceeds the
+  threshold) but are **always** subject to strict dedup.
+- Passing the threshold "consumes" salience: creating the Intent resets the topic's `salience` to 0
+  and sets `last_notice_at = now`, whether the Intent is finally delivered or deferred; a deferred
+  Intent is never accumulated or re-gated.
+- Threshold boundaries: 59 -> `BelowThreshold`; 60 -> passes; 61 -> passes. Cooldown boundary:
+  `23:59:59.999` fails, `24:00:00.000` passes.
+
+## 3. Local time, quiet hours and day rollover
+
+``toml
+[quiet_gate]
+normal_delta = 35
+urgent_delta = 100
+ignore_penalty = 15
+min_delta = 5
+threshold = 60
+cooldown_secs = 86400
+daily_quota = 3
+
+[quiet_gate.quiet_hours]
+start = "23:00"
+end = "08:00"
+utc_offset = "+08:00"
+``
+
+- Phase 20 **adds no time-zone database**. Local time = `epoch_millis + utc_offset`, where
+  `utc_offset` is a fixed offset in `-14:00..=+14:00` written as `HH:MM`. IANA names (such as
+  `Asia/Shanghai`) and any DST semantics are rejected explicitly (`InvalidConfig`) rather than
+  approximated silently. DST-aware zones are a future possibility needing a new dependency and a
+  separate RFC.
+- `start == end` means no quiet hours; `start < end` is a same-day interval; `start > end` is a
+  cross-midnight interval (23:00–08:00). Both are judged on the local clock only; the day rolls over
+  at local 00:00.
+- Fail-closed startup validation: `min_delta <= normal_delta`, `min_delta <= urgent_delta`,
+  `threshold >= 1`, `cooldown_secs >= 1`, `daily_quota >= 1` (zero or negative rejected),
+  `ignore_penalty >= 1`, `quiet_hours` time format, `utc_offset` range and format,
+  `salience_cap >= urgent_delta`. Any failure prevents the SignalWatcher from starting.
+- The daily quota count is the number of `notice_operations` rows joined through `intent_id` to
+  `notice_intents.urgency = normal` whose `dispatched_at_millis` falls on the current local day,
+  regardless of final status (`Succeeded` / `Failed` / `Unknown` all consume one slot). It is
+  computed by a SQLite query, so it is consistent across restarts and never depends on an in-memory
+  counter.
+
+## 4. Persistence model
+
+All write transactions use `BEGIN IMMEDIATE` (spec §11.1).
+
+``sql
+CREATE TABLE notice_topics (
+    topic_id            TEXT PRIMARY KEY,
+    source_id           TEXT NOT NULL,
+    urgency             TEXT NOT NULL CHECK (urgency IN ('normal','urgent')),
+    salience            INTEGER NOT NULL,
+    ignore_count        INTEGER NOT NULL,
+    last_notice_at_millis INTEGER,
+    updated_at_millis   INTEGER NOT NULL
+);
+
+CREATE TABLE notice_intents (
+    intent_id           TEXT PRIMARY KEY,
+    topic_id            TEXT NOT NULL REFERENCES notice_topics(topic_id),
+    urgency             TEXT NOT NULL CHECK (urgency IN ('normal','urgent')),
+    dedupe_key          TEXT NOT NULL UNIQUE,   -- triggering signal identity: SHA-256(Canonical JSON {source_id, key, content_digest})
+    headline            TEXT NOT NULL,          -- DLP-processed (§6)
+    state               TEXT NOT NULL CHECK (state IN ('inbox','deferred','queued','closed')),
+    reason              TEXT NOT NULL,          -- quiet_hours / daily_quota / no_channel
+    deliver_after_millis INTEGER,
+    created_at_millis   INTEGER NOT NULL,
+    updated_at_millis   INTEGER NOT NULL
+);
+
+CREATE TABLE notice_operations (
+    operation_id        TEXT PRIMARY KEY,
+    intent_id           TEXT NOT NULL REFERENCES notice_intents(intent_id),
+    channel             TEXT NOT NULL,          -- always "" in Phase 20 (no channel)
+    attempt             INTEGER NOT NULL,
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    status              TEXT NOT NULL CHECK (status IN ('Pending','Executing','Succeeded','Failed','Unknown')),
+    review_status       TEXT NOT NULL CHECK (review_status IN ('Unreviewed','ConfirmedSuccess','ConfirmedFailure','ManuallyClosed')),
+    created_at_millis   INTEGER NOT NULL,
+    started_at_millis   INTEGER,
+    dispatched_at_millis INTEGER,
+    finished_at_millis  INTEGER,
+    result_summary      TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE status IN ('Pending','Executing');
+``
+
+- `inbox`: a user-visible fact that is never delivered; `deferred`: waiting for `deliver_after`;
+  `queued`: handed to the dispatcher; `closed`: closed manually by the user.
+- At most one `Pending`/`Executing` Operation exists per Intent at a time (partial unique index),
+  which prevents concurrent resends at the storage layer.
+
+## 5. Notice ledger and the Operations Ledger
+
+Spec §12 declares `operations.task_id` as `NOT NULL REFERENCES tasks(id)`, but notice delivery has
+no Task. Decision: **reuse the Operations Ledger state machine, the `Executing -> Unknown`
+recovery semantics, the manual-review vocabulary and audit requirements, but in a dedicated
+`notice_operations` table**; `operations.task_id` is not relaxed and no synthetic Task is created.
+Spec §12 and §16 Phase 20 gain this clarification in the same PR.
+
+Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no Operation is created):
+
+1. The dispatcher takes a `queued` Intent and, inside one `BEGIN IMMEDIATE` transaction, inserts a
+   `Pending` Operation and conditionally updates it to `Executing` (`WHERE status = 'Pending'`); the
+   `NoticeDeliveryPort` is called only after that commit.
+2. On return it records `Succeeded` / `Failed`; an unconfirmable result (timeout, broken connection,
+   killed process) is recorded as `Unknown`.
+3. Startup reconciliation: every `Executing` -> `Unknown` with `review_status = Unreviewed` plus a
+   recovery event; automatic `Executing -> Pending` and `Unknown -> Succeeded` transitions are
+   **forbidden**.
+4. Manual resolution reuses the Phase 8 outcomes `ConfirmedSuccess` / `ConfirmedFailure` /
+   `ManuallyClosed`, stored in a dedicated `notice_operation_reviews` table with the same columns as
+   `operation_reviews`. Only after `ConfirmedFailure` or `ManuallyClosed` may a **new** attempt be
+   created for the same Intent; an Intent whose Operation is `Unreviewed` or `ConfirmedSuccess`
+   must not get another attempt.
+
+## 6. DLP
+
+- Notices, events, logs and audits carry only `intent_id`, `topic_id`, `urgency`, state and lengths.
+  `headline` goes through the Phase 19 `sanitise_headline` and then notice-specific rules: strip
+  paths (including Windows drive letters and UNC), strip credential patterns such as `token=`,
+  `Bearer `, `AKIA`, `-----BEGIN`, and replace anything still longer than 512 bytes with
+  `[redacted]`.
+- Logs (`tracing`) **never** print `headline`, even sanitised; events only print `intent_id`.
+- Tests feed credentials, absolute paths and an oversized line and prove none of the three outputs
+  contains the original text.
+
+## 7. Inbox API and manual actions
+
+- Add a read-only `GET /inbox` (paginated, `created_at_millis` descending) on the main-service Task HTTP API (the Phase 13 Axum router), plus
+  `POST /inbox/{intent_id}/close` and `POST /inbox/{intent_id}/ignore` to the existing trusted-host
+  HTTP API; `ignore` increments the topic's `ignore_count`, closes the Intent and creates no
+  Operation.
+- Phase 20 adds no notice-review endpoint; writes to `notice_operation_reviews` reuse the existing
+  review API shape and ship with the first channel RFC.
+
+## 8. Wiring and observability
+
+- `runtime/quiet_gate.rs`: pure evaluation, no I/O; `runtime/notice_dispatcher.rs`: ledger state
+  transitions only, with no adapter to call in Phase 20; `contracts/notices.rs`: the
+  `NoticeDeliveryPort` and domain errors; `adapters/storage/sqlite/notices.rs`: the §4 tables and
+  queries; wiring only in `composition_root.rs`.
+- The Quiet Gate runs after each SignalWatcher poll commit, in the same task, in its own
+  transaction; cancellation propagates through the `CancellationToken` and shutdown leaves no
+  `Executing` behind.
+- Metrics: `quiet_gate_decisions_total{decision}`, `notice_operations_unknown_total`.
+
+## 9. Test mapping (spec §17.20)
+
+| §17.20 item | Tests |
+| --- | --- |
+| Salience 59/60/61 | `threshold_59_is_below_60_passes_61_passes` |
+| Ignore 0/1/many, floor 5 | `ignore_penalty_0_1_many_min_delta_5`, `effective_delta_overflow_is_rejected` |
+| 22:59/23:00/07:59/08:00, cross-midnight, explicit time zone | `quiet_hours_boundaries`, `quiet_hours_cross_midnight`, `quiet_hours_fixed_offset_day_rollover`, `iana_timezone_is_invalid_config` |
+| Quota 2/3/4, urgent events, cooldown boundary, restart consistency | `daily_quota_2_3_4_normal`, `urgent_bypasses_quota_and_quiet_hours`, `cooldown_boundary_24h`, `quota_survives_restart` |
+| Failed gates only write Inbox/deferred | `failed_gates_never_call_delivery_port` (probe Port asserts zero calls) |
+| `Executing` recovers to `Unknown`, no resend, new attempt after manual resolution | `executing_becomes_unknown_on_restart`, `unknown_is_not_replayed`, `manual_resolution_allows_new_attempt` |
+| DLP | `dlp_strips_credentials_paths_and_long_lines`, `logs_never_contain_headline` |
+| Fail-closed configuration | `invalid_config_rejected_at_startup` (table-driven: time zone, interval, zero/negative quota, overflow) |
+
+# Drawbacks
+
+- A fixed UTC offset cannot express DST; users must change the configuration when DST switches.
+- The "consume on threshold" semantics mean changes during a cooldown accumulate again and may fire
+  once more after the cooldown ends. This is deliberate: cooldown limits frequency, not facts.
+
+# Rationale and alternatives
+
+- **Dedicated `notice_operations` vs relaxing `operations.task_id`**: relaxing would touch the
+  Phase 8 Task closing guards and every `idx_operations_task` query, far beyond Phase 20; a
+  dedicated table reuses the semantics without changing the invariant.
+- **Fixed offset vs IANA zones**: the latter needs a new dependency and allowlist change, which #220
+  does not allow; a fixed offset is deterministically testable and fail-closed, DST is left to a
+  later RFC.
+- **Fixed gate order vs configurable order**: the order changes observable behaviour and tests; a
+  fixed order is simpler and more auditable.
+
+# Prior art
+
+- Spec §12 Operations Ledger and the manual review model of RFC 0093; signal keys and DLP
+  sanitisation of RFC 0229.
+
+# Unresolved questions
+
+- The first real channel (authentication, rate limiting, idempotency-key mapping) is decided by that
+  channel's RFC; this document only pins the ledger-side contract.
+
+# Future possibilities
+
+- DST support based on an IANA time-zone database (new dependency, RFC + allowlist required).
+- Deterministic topic clustering (still rule-based, never model-based).
+
+# Amendments
+
+- v1 (2026-12-18): initial proposal.

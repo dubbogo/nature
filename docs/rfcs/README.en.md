@@ -82,6 +82,7 @@ above without an RFC, maintainers may require one before review continues.
 - [0126-phase11-retention-execution-outcome-boundary.en.md](0126-phase11-retention-execution-outcome-boundary.en.md): Phase 11 erasure execution outcome boundary.
 - [0205-phase17-trusted-host-audit-http-transport.en.md](0205-phase17-trusted-host-audit-http-transport.en.md): Phase 17 trusted-host audit HTTP transport boundary.
 - [0229-phase19-zero-token-signal-ingestion.en.md](0229-phase19-zero-token-signal-ingestion.en.md): Phase 19 zero-token directory and feed signal-ingestion contract.
+- [246-phase20-quiet-proactivity-notice-delivery.en.md](246-phase20-quiet-proactivity-notice-delivery.en.md): Phase 20 quiet-by-default salience gating and crash-safe notice delivery contract.
 
 ## Public content and references
 
