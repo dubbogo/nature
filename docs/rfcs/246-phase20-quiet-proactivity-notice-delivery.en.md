@@ -53,7 +53,7 @@ each interpreting "salience", "quiet" and "quota".
 
 ## 1. Topics and salience
 
-```rust
+``rust
 pub struct TopicId(String);        // "{source_id}/{topic_path}"
 pub enum Urgency { Normal, Urgent }
 
@@ -65,7 +65,7 @@ pub struct TopicState {
 
 pub fn effective_delta(delta: u32, ignore_count: u32, floor: u32) -> Option<u32>
 pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Option<TopicState>
-```
+``
 
 - `topic_path`: for a directory source it is the parent directory of `ExternalSignal.key` (empty
   string for the root, `/` as separator); for a feed source it is always empty (the whole feed is
@@ -78,18 +78,18 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Opti
   `TooLarge` and neither wraps around nor saturates silently.
 - `ignore_count` is increased by the user's "ignore" action on the Inbox (§7); `+1` per action, and
   the action is refused on `u32` overflow.
-- Every identity hash (`dedupe_key`, `idempotency_key`) follows the ``args_hash`` rule: it is computed by the existing ``kernel::json_digest::canonical_sha256`` (the Canonical JSON + SHA-256 implementation of spec section 10); raw string concatenation is forbidden so that (``ab``, ``c``) and (``a``, ``bc``) never share a hash.
+- Every identity hash (`dedupe_key`, `idempotency_key`) follows the `args_hash` rule: it is computed by the existing `kernel::json_digest::canonical_sha256` (the Canonical JSON + SHA-256 implementation of spec section 10); raw string concatenation is forbidden so that (`ab`, `c`) and (`a`, `bc`) never share a hash.
 
 ## 2. Gate order and decisions
 
-```rust
+``rust
 pub enum GateDecision {
     Duplicate,                                      // the same signal was already processed
     Inbox { reason: InboxReason },                  // cooldown / threshold / no channel
     Deferred { reason: DeferReason, deliver_after_millis: i64 }, // quiet hours / quota
     Notice,                                         // delivery allowed
 }
-```
+``
 
 | Order | Gate | Rule | On failure |
 | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ pub enum GateDecision {
 
 ## 3. Local time, quiet hours and day rollover
 
-```toml
+``toml
 [quiet_gate]
 normal_delta = 35
 urgent_delta = 100
@@ -124,7 +124,7 @@ daily_quota = 3
 start = "23:00"
 end = "08:00"
 utc_offset = "+08:00"
-```
+``
 
 - Phase 20 **adds no time-zone database**. Local time = `epoch_millis + utc_offset`, where
   `utc_offset` is a fixed offset in `-14:00..=+14:00` written as `HH:MM`. IANA names (such as
@@ -148,7 +148,7 @@ utc_offset = "+08:00"
 
 All write transactions use `BEGIN IMMEDIATE` (spec §11.1).
 
-```sql
+``sql
 CREATE TABLE notice_topics (
     topic_id            TEXT PRIMARY KEY,
     source_id           TEXT NOT NULL,
@@ -187,7 +187,7 @@ CREATE TABLE notice_operations (
     result_summary      TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE status IN ('Pending','Executing');
-```
+``
 
 - `inbox`: a user-visible fact that is never delivered; `deferred`: waiting for `deliver_after`;
   `queued`: handed to the dispatcher; `closed`: closed manually by the user.
