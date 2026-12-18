@@ -48,9 +48,10 @@ next timer only starts after a poll completes, so a slow request can never re-en
 Seeing the same entry again (restart, a rewound cursor, two sources pointing at one file) does
 not produce a second signal: the signal's unique key is source, entry identity and content digest.
 
-On shutdown the cancellation token interrupts both the sleep and a poll in flight; an uncommitted
-batch is discarded as a whole and the next start resumes from the last committed cursor, so no
-half-applied state exists.
+On shutdown the cancellation token interrupts both the sleep and an in-flight HTTP request; an
+uncommitted batch is discarded as a whole and the next start resumes from the last committed
+cursor, so no half-applied state exists. Synchronous directory reads cannot be interrupted by the
+token; the service only guarantees that it stops waiting at its existing shutdown deadline, see §4.
 
 # Reference-level explanation
 
@@ -129,6 +130,9 @@ guarantees that "which content changed" is identified without duplicates.
   it, instead of spending the budget on the head of the manifest every time.
   The continuation processes only the entries after that point and then clears `resume_after`;
   **the poll after the continuation is always a full scan from the beginning**.
+- Enumeration has its own limits: at most 100,000 directory entries and a depth of 16 per poll,
+  both configurable. Beyond them the poll ends with `TooLarge` and commits no state; otherwise a
+  directory filled with empty files would make "bounded" true for reading but false for listing.
 - Cursor: `value` is the SHA-256 of the current file manifest (sorted relative paths); SQLite
   additionally stores `(rel_path, mtime_millis, len, digest)` per file. One full scan recomputes
   the digest of every file it reads instead of trusting mtime + length, so "same mtime,
@@ -213,10 +217,17 @@ loop {
     select! { _ = token.cancelled() => break, _ = sleep(interval) => {} }
     select! {
         _ = token.cancelled() => break,          // discard the uncommitted batch
-        outcome = source.poll(cursor) => persist(outcome),
+        outcome = source.poll(cursor) => {
+            if token.is_cancelled() { break }    // cancellation wins when both are ready
+            persist(outcome)
+        }
     }
 }
 ```
+
+The `select!` uses `biased;` with the cancellation branch first; together with the check before
+persisting this guarantees that whenever cancellation is observed before the commit, the batch is
+discarded. There is no ambiguity when a poll completes at the same moment cancellation arrives.
 
 One task per source. The timer starts only after a poll completes, so one source never re-enters.
 On cancellation an in-flight HTTP request is dropped with its future. Directory reads and hashing
@@ -348,9 +359,9 @@ The 0-Token proof has two parts:
 
 # Drawbacks
 
-- Every poll re-hashes every file in the directory: at the 10,000 × 1 MiB limits that is about
-  64 MiB of reads in the worst case (bounded by the total budget). The price buys determinism that
-  does not depend on mtime.
+- One full scan eventually re-hashes every eligible file; when a scan exceeds the per-poll budget
+  it continues across polls, and the bytes read per poll are bounded by the total budget. The
+  price buys determinism that does not depend on mtime.
 - JSON Feed only: most existing feeds are RSS / Atom, so the first version can subscribe to a
   limited set.
 - Opening by handle gives the directory adapter platform-specific branches (Unix `openat` /
