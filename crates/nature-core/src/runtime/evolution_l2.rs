@@ -47,8 +47,9 @@
 //! - Startup reconciliation of an interrupted registry/ledger handoff (process stopped between
 //!   the registry rename and the ledger commit) is a non-goal of this module. A live caller is
 //!   compensated and, when that fails, receives [`L2Error::RecoveryRequired`]; after a restart
-//!   the disagreement (entry without `Applied`, or `Applied` without entry) must be reconciled
-//!   by hand through the same RFC operator procedure. Nothing here executes an orphaned entry.
+//!   the disagreement (entry without `Applied`, or `Applied` without entry) must be
+//!   reconciled by hand through the RFC 0268 appendix on reconciling the registry and the
+//!   ledger (human steps, no automatic replay). Nothing here executes an orphaned entry.
 //! - One validator instance owns one registry. The composition root builds exactly one per
 //!   data directory; instances sharing a registry file are not serialized across processes.
 //! - The Docker adapter buffers tool output on the host without a byte limit; bounding that
@@ -372,6 +373,9 @@ impl L2ToolValidator {
         request_id: &RequestId,
         token: &CancellationToken,
     ) -> Result<L2Outcome, L2Error> {
+        // The registry location is validated before anything runs, so a misconfigured override
+        // is refused without a sandbox round-trip.
+        self.contained_registry_path()?;
         let record = self.repository.get(request_id).await?;
         let (directory_rel, entry_point) = l2_target(&record)?;
         self.repository
@@ -500,7 +504,15 @@ impl L2ToolValidator {
 
         if let Some(created) = handle.as_ref() {
             let remaining = budget.saturating_sub(started.elapsed());
-            let stop_budget = remaining.min(self.limits.stop_budget());
+            // On the timeout/cancellation branch the deadline is already spent, so `stop` gets
+            // its own budget: `docker rm` refuses a running container, and a skipped stop would
+            // leave it running. Otherwise `stop` shares what is left of the deadline.
+            let stop_budget = if matches!(result, Err(RunFailure::Timeout | RunFailure::Cancelled))
+            {
+                self.limits.stop_budget()
+            } else {
+                remaining.min(self.limits.stop_budget())
+            };
             if self.cleanup(created, stop_budget).await == CleanupOutcome::Unresolved {
                 // The container may still exist; the RFC 0268 leftover-container procedure
                 // applies. The request is recorded as failed, not left in `Validating`.
@@ -510,8 +522,7 @@ impl L2ToolValidator {
 
         // The entry point may have run (a handle existed), so the directory is re-digested
         // before the run is classified: a changed directory is uncertain, never merely failed.
-        let ran = handle.is_some();
-        let tampered = ran && digest_directory(&directory).ok().as_deref() != Some(before.as_str());
+        let tampered = digest_directory(&directory).ok().as_deref() != Some(before.as_str());
         if tampered {
             return self
                 .finish(
@@ -1165,8 +1176,25 @@ fn write_registry(
     if let Some(parent) = registry_path.parent() {
         fs::create_dir_all(parent).map_err(|_| io_error("create registry directory"))?;
     }
+    // A link at the temporary path is never followed: the write below would land on its
+    // target. A plain leftover from an interrupted write is removed first.
+    match fs::symlink_metadata(&temp_path) {
+        Ok(metadata) if is_link(&metadata) => {
+            return Err(io_error("temporary registry path is a link"));
+        }
+        Ok(_) => {
+            fs::remove_file(&temp_path).map_err(|_| io_error("remove stale temporary registry"))?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(io_error("inspect temporary registry path")),
+    }
     let write = (|| -> io::Result<()> {
-        fs::write(&temp_path, body.as_bytes())?;
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(body.as_bytes())?;
         fs::rename(&temp_path, registry_path)
     })();
     if write.is_err() {

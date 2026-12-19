@@ -40,6 +40,8 @@ enum Behavior {
     HangStop,
     HangExecuteAndStop,
     HangCleanup,
+    /// `docker rm` refuses a running container unless `stop` completed first.
+    CleanupNeedsStop,
     MutateWorkspace,
     MutateThenHang,
     CancelTokenThenPass,
@@ -67,6 +69,8 @@ struct SandboxState {
     cleanup_calls: usize,
     /// Lifecycle calls in order, for example `["create", "start", "execute", "stop", "cleanup"]`.
     log: Vec<&'static str>,
+    /// Whether the fake container is running; only a completed `stop` clears it.
+    running: bool,
 }
 
 #[derive(Clone, Default)]
@@ -141,6 +145,7 @@ impl Sandbox for FakeSandbox {
 
     async fn start(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
         self.record("start");
+        self.state.lock().unwrap().running = true;
         Ok(())
     }
 
@@ -160,7 +165,7 @@ impl Sandbox for FakeSandbox {
             )
         };
         match behavior {
-            Behavior::Hang | Behavior::HangExecuteAndStop => {
+            Behavior::Hang | Behavior::HangExecuteAndStop | Behavior::CleanupNeedsStop => {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(exit(0))
             }
@@ -184,6 +189,9 @@ impl Sandbox for FakeSandbox {
     }
 
     async fn stop(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
+        // Like the real `docker stop`, the call completes only after an await, so a zero
+        // budget never lets it run.
+        tokio::task::yield_now().await;
         self.record("stop");
         if matches!(
             self.with_state().behavior,
@@ -191,6 +199,7 @@ impl Sandbox for FakeSandbox {
         ) {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
+        self.state.lock().unwrap().running = false;
         Ok(SandboxCleanupResult::Completed)
     }
 
@@ -198,6 +207,13 @@ impl Sandbox for FakeSandbox {
         self.record("cleanup");
         if self.with_state().behavior == Behavior::HangCleanup {
             tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        if self.with_state().behavior == Behavior::CleanupNeedsStop
+            && self.state.lock().unwrap().running
+        {
+            return Err(SandboxError::Failed {
+                reason: "cannot remove a running container".to_string(),
+            });
         }
         Ok(SandboxCleanupResult::Completed)
     }
@@ -1064,7 +1080,6 @@ async fn composition_assembles_l2_only_when_evolution_is_configured() {
 
 #[tokio::test]
 async fn l2_pending_stop_still_removes_the_container_and_fails() {
-    let started = std::time::Instant::now();
     let fixture = new_fixture(Behavior::HangExecuteAndStop, 50).await;
     let request_id = requested(&fixture, "req-hangstop").await;
 
@@ -1083,12 +1098,28 @@ async fn l2_pending_stop_still_removes_the_container_and_fails() {
         fixture.repository.status(&request_id),
         EvolutionStatus::Failed
     );
-    // The hanging `stop` was bounded and never delayed the record or the return.
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+    // The spent validation deadline did not starve `stop`: it ran with its own budget.
+    assert_eq!(state.stop_calls, 1);
+}
+
+#[tokio::test]
+async fn l2_timeout_stops_the_container_before_removal() {
+    // Like Docker, the fake refuses `rm` on a running container unless `stop` completed.
+    let fixture = new_fixture(Behavior::CleanupNeedsStop, 50).await;
+    let request_id = requested(&fixture, "req-stop-before-rm").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "timeout".to_string()
+        },
+        "a stopped container must be removed, so the cleanup is resolved"
     );
+    let state = fixture.sandbox.with_state();
+    assert_eq!(state.stop_calls, 1);
+    assert_eq!(state.log, ["create", "start", "execute", "stop", "cleanup"]);
 }
 
 #[tokio::test]
@@ -1666,8 +1697,58 @@ fn source_scan_helpers_catch_negative_fixtures() {
     );
 }
 
-/// Source-level isolation test (spec section 17.6): across every product source file, the Docker
-/// Sandbox adapter is constructed exactly once, inside the `[evolution]`-guarded L2 block of the
+#[tokio::test]
+async fn l2_registry_override_is_refused_before_any_sandbox_run() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-override-early").await;
+    let validator = Arc::new(
+        L2ToolValidator::new(
+            Arc::new(fixture.repository.clone()),
+            Arc::new(fixture.sandbox.clone()),
+            fixture.data_dir.clone(),
+            limits(60_000),
+        )
+        .with_registry_path("tools/../registry.json"),
+    );
+
+    let error = validator
+        .validate(&request_id, &CancellationToken::new())
+        .await;
+
+    assert_eq!(error, Err(L2Error::RegistryOutsideDataDir));
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Requested
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l2_temporary_registry_link_is_never_followed() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-tmp-link").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("victim.json");
+    std::fs::write(&target, b"untouched").unwrap();
+    std::fs::create_dir_all(fixture.registry.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, format!("{}.tmp", fixture.registry.display())).unwrap();
+
+    let error = fixture.validator.register(&request_id, &digest).await;
+
+    assert!(matches!(error, Err(L2Error::Io { .. })), "{error:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    assert!(!fixture.registry.exists());
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+}
+
+/// Source-level isolation test (spec section 17.6): across every product source file, the Docker/// Sandbox adapter is constructed exactly once, inside the `[evolution]`-guarded L2 block of the
 /// composition root, no public signature (sync or async) hands out a `Sandbox`, and `main.rs`
 /// never touches it.
 #[test]
