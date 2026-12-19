@@ -570,18 +570,23 @@ fn source_state(source: &Path) -> SourceState {
             // RFC 0268 section 4: Git may add the evolution ref, its reflog, the
             // allocated `.git/worktrees/<name>` entry and the commit's own objects (the
             // object store is shared by every Worktree; new objects are additive and
-            // immutable); nothing else may change.
+            // immutable). `packed-refs` is only Git's packed representation of the refs,
+            // whose values are compared separately; nothing else may change.
             !name.starts_with("worktrees/")
+                && name != "packed-refs"
                 && !name.starts_with("objects/")
                 && !name.starts_with("refs/heads/evolution/")
                 && !name.starts_with("logs/refs/heads/evolution/")
         })
         .collect();
-    let refs = git(source, &["for-each-ref", "--format=%(refname)"])
-        .lines()
-        .filter(|reference| !reference.starts_with("refs/heads/evolution/"))
-        .map(str::to_string)
-        .collect();
+    let refs = git(
+        source,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    )
+    .lines()
+    .filter(|reference| !reference.starts_with("refs/heads/evolution/"))
+    .map(str::to_string)
+    .collect();
     let work_tree = tree(source)
         .into_iter()
         .filter(|(name, _)| name != ".git" && !name.starts_with(".git/"))
