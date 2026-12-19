@@ -114,7 +114,8 @@ pub struct EvolutionRequest {
   - 容器参数：镜像为 `SandboxConfig` 的默认值 `nature-sandbox-image`（不设配置键）；待验证目录以读写
     方式挂载为 `/workspace`，根文件系统只读、`no-new-privileges`、`--network none`；入口按扩展名固定
     解释器（`.py` → `/usr/bin/python3`、`.sh` → `/bin/sh`、`.ps1` → `/usr/bin/pwsh`、`.js` → `/usr/bin/node`）。
-    镜像由运维提供，必须包含上述四个解释器；缺少解释器表现为非零退出码，请求 `Failed`。
+    镜像由运维提供，必须包含上述四个解释器并支持既有 Adapter 的启动命令 `/bin/sh -c "sleep infinity"`；
+    缺少解释器表现为非零退出码，请求 `Failed`。
     目录可写是既有 Port 的能力，验证后的摘要一致性是对它的补偿控制。
   - 挂载边界：待验证目录必须位于 `data_dir` 内；Runtime 在 `create` 之前对请求给出的目录做规范化路径
     校验，不在 `data_dir` 内 → `Rejected`，不创建容器。威胁模型是误操作与非恶意脚本的越界写入，不是
@@ -202,7 +203,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L1 目标文件 | 数据目录 | 由回滚恢复；不自动删除 |
 | 审计仓库提交 | 数据目录 | 不删除；回滚追加 revert commit |
 | L2 待验证目录 | 请求方（数据目录内） | 请求终态后由调用方清理 |
-| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后先 `stop` 再 `cleanup`；Runtime 在验证期间崩溃，或 `create` 超时未返回容器 ID 时，遗留容器不做自动对账，请求停留在 `Validating`，由人工处理 |
+| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后先 `stop` 再 `cleanup`；Runtime 在验证期间崩溃，或 `create` 超时未返回容器 ID 时，遗留容器不做自动对账，请求停留在 `Validating`，由人工处理（见「遗留容器的人工识别与恢复」） |
 | L2 注册条目 | 数据目录 | 撤销删除 |
 | L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；补丁已提交到分支，因此 Worktree 是干净的；**不删除**任何未提交内容——若 Worktree 仍有未提交变更则跳过清理并记 `NeedsHumanCheck` |
 | L3 分支引用 `refs/heads/evolution/<request_id>` 与 Git 分配的 `.git/worktrees/<allocated>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后）：先 `git worktree remove`（删除 `.git/worktrees/<allocated>`），再 `git branch -D evolution/<request_id>`（删除引用及其 reflog）；不触碰其他引用 |
@@ -272,6 +273,18 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 - L1 的 Skill 发现与热加载（需要与 Phase 13 Memory 目录布局对齐，另开 RFC）。
 - L2 的多入口签名校验。
 - L2 的只读挂载与遗留容器的命名 / 启动对账（需要扩展 `Sandbox` Port）。
+
+# 遗留容器的人工识别与恢复
+
+既有 Adapter 不给容器命名或打标签，`create` 超时时 Runtime 也拿不到容器 ID，因此遗留容器只能由运维按下述步骤处理：
+
+1. 确认没有 L2 验证在进行（账本中没有状态为 `Validating` 的 L2 请求处于活动验证中，服务日志中没有正在执行的验证）。
+2. `docker ps -a --filter ancestor=nature-sandbox-image` 列出该镜像的全部容器。该镜像在生产中只被 L2 使用，
+   所以第 1 步成立时列出的每个容器都是遗留容器。
+3. 用 `docker inspect <id> --format '{{json .Mounts}}'` 读取挂载源目录，并与账本中停留在 `Validating` 的 L2 请求的
+   目标目录、`ValidationStarted` 审计时间与容器 `Created` 时间对照，确定它属于哪个请求；多个请求共用同一目录时，
+   以时间最接近者为准，无法确定则全部视为遗留。
+4. `docker rm -f <id>` 删除容器，然后在账本中把对应请求记为 `Failed`（detail = `"interrupted"`）或继续人工验证后重新请求。
 
 # Amendments
 

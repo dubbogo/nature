@@ -140,8 +140,9 @@ pub struct EvolutionRequest {
     under a fixed interpreter chosen by extension (`.py` → `/usr/bin/python3`, `.sh` → `/bin/sh`,
     `.ps1` → `/usr/bin/pwsh`, `.js` → `/usr/bin/node`). The writable mount is an existing Port
     capability; the post-validation digest consistency check is its compensating control.
-    The image is operator-supplied and must contain the four interpreters above; a missing
-    interpreter surfaces as a non-zero exit code and the request is `Failed`.
+    The image is operator-supplied, must contain the four interpreters above and must support
+    the existing Adapter's startup command `/bin/sh -c "sleep infinity"`; a missing interpreter
+    surfaces as a non-zero exit code and the request is `Failed`.
   - Mount boundary: the directory under validation must be located inside `data_dir`; the
     Runtime normalizes and checks the request-supplied path before `create`, and a path
     outside `data_dir` → `Rejected` with no container created. The threat model is accidental
@@ -241,7 +242,7 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L1 target file | data directory | restored by rollback; never deleted automatically |
 | audit repository commits | data directory | never deleted; rollback appends a revert commit |
 | L2 directory under validation | caller (inside data directory) | cleaned by the caller after the final state |
-| L2 Sandbox container | Sandbox Port | `stop` then `cleanup` on timeout/failure/completion; when the Runtime crashes during validation or `create` times out without returning a container ID, the leftover container is not reconciled automatically and the request stays in `Validating` for a human to handle |
+| L2 Sandbox container | Sandbox Port | `stop` then `cleanup` on timeout/failure/completion; when the Runtime crashes during validation or `create` times out without returning a container ID, the leftover container is not reconciled automatically and the request stays in `Validating` for a human to handle (see "Manual identification and recovery of leftover containers") |
 | L2 registry entry | data directory | deleted on revocation |
 | L3 Worktree | Runtime | kept after the final state until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; the patch is committed on the branch so the Worktree is clean; **never** deletes uncommitted content — if the Worktree still has uncommitted changes, cleanup is skipped and `NeedsHumanCheck` is recorded |
 | L3 branch ref `refs/heads/evolution/<request_id>` and the Git-allocated `.git/worktrees/<allocated>` | Runtime | removed together with the Worktree (after `worktree_retention_millis`): `git worktree remove` (removes `.git/worktrees/<allocated>`) then `git branch -D evolution/<request_id>` (removes the ref and its reflog); no other ref is touched |
@@ -318,6 +319,15 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
   layout, separate RFC).
 - Multi-entry signature verification for L2.
 - Read-only mount and naming / startup reconciliation of leftover containers for L2 (needs a `Sandbox` Port extension).
+
+# Manual identification and recovery of leftover containers
+
+The existing Adapter neither names nor labels containers, and when `create` times out the Runtime never receives a container ID, so a leftover container can only be handled by the operator:
+
+1. Confirm that no L2 validation is running (no L2 request in `Validating` with an active validation in the ledger, no validation in progress in the service log).
+2. `docker ps -a --filter ancestor=nature-sandbox-image` lists every container of that image. In production the image is used only by L2, so once step 1 holds every listed container is a leftover.
+3. Read the mount source with `docker inspect <id> --format '{{json .Mounts}}'` and match it against the target directory and `ValidationStarted` audit time of the L2 requests left in `Validating`, compared with the container's `Created` time, to determine the owning request; when several requests share a directory, pick the closest time, and if it cannot be determined treat all of them as leftovers.
+4. `docker rm -f <id>` removes the container; then record the corresponding request as `Failed` (detail = `"interrupted"`) in the ledger, or finish the human verification and request again.
 
 # Amendments
 
