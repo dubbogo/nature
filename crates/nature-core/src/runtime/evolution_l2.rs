@@ -311,10 +311,10 @@ impl L2ToolValidator {
                 Err(_) => Err(RunFailure::Timeout),
             },
         };
-        if let Some(created) = handle.as_ref() {
-            if self.cleanup(created).await.is_err() {
-                return self.fail(request_id, "sandbox cleanup failed").await;
-            }
+        if let Some(created) = handle.as_ref()
+            && self.cleanup(created).await.is_err()
+        {
+            return self.fail(request_id, "sandbox cleanup failed").await;
         }
         let execution = match result {
             Ok(execution) => execution,
@@ -722,7 +722,7 @@ fn write_registry(
         fs::write(&temp_path, body.as_bytes())?;
         fs::rename(&temp_path, registry_path)
     })();
-    if let Err(_) = write {
+    if write.is_err() {
         let _ = fs::remove_file(&temp_path);
         return Err(io_error("write tool registry"));
     }
