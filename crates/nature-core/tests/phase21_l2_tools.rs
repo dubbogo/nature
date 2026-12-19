@@ -22,7 +22,7 @@ use nature_core::contracts::sandbox::{
     Sandbox, SandboxCleanupResult, SandboxConfig, SandboxError, SandboxExecution, SandboxHandle,
 };
 use nature_core::runtime::evolution_l2::{
-    L2Error, L2Limits, L2Outcome, L2ToolValidator, TAMPERED_DETAIL,
+    L2Error, L2Limits, L2Outcome, L2ToolValidator, RegistryDrift, TAMPERED_DETAIL,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -36,8 +36,24 @@ enum Behavior {
     Pass,
     Unavailable,
     Hang,
+    HangCreate,
+    HangStop,
+    HangExecuteAndStop,
+    HangCleanup,
     MutateWorkspace,
+    MutateThenHang,
+    CancelTokenThenPass,
     ExitNonZero,
+}
+
+/// Lets a test hand a cancellation token to `execute`.
+#[derive(Clone, Default)]
+struct SharedToken(std::sync::Arc<std::sync::Mutex<Option<CancellationToken>>>);
+
+impl SharedToken {
+    fn take(&self) -> Option<CancellationToken> {
+        self.0.lock().unwrap().take()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,6 +72,7 @@ struct SandboxState {
 #[derive(Clone, Default)]
 struct FakeSandbox {
     state: Arc<Mutex<SandboxState>>,
+    token: SharedToken,
 }
 
 impl FakeSandbox {
@@ -65,6 +82,19 @@ impl FakeSandbox {
                 behavior,
                 ..SandboxState::default()
             })),
+            token: SharedToken::default(),
+        }
+    }
+
+    fn with_token(behavior: Behavior, token: &CancellationToken) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SandboxState {
+                behavior,
+                ..SandboxState::default()
+            })),
+            token: SharedToken(std::sync::Arc::new(std::sync::Mutex::new(Some(
+                token.clone(),
+            )))),
         }
     }
 
@@ -88,11 +118,17 @@ impl FakeSandbox {
 #[async_trait]
 impl Sandbox for FakeSandbox {
     async fn create(&self, config: &SandboxConfig) -> Result<SandboxHandle, SandboxError> {
-        let mut state = self.state.lock().unwrap();
-        state.create_calls += 1;
-        state.log.push("create");
-        state.configs.push(config.clone());
-        if state.behavior == Behavior::Unavailable {
+        let behavior = self.with_state().behavior;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.create_calls += 1;
+            state.log.push("create");
+            state.configs.push(config.clone());
+        }
+        if behavior == Behavior::HangCreate {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        if behavior == Behavior::Unavailable {
             return Err(SandboxError::Unavailable {
                 reason: "docker daemon is unavailable".to_string(),
             });
@@ -124,12 +160,22 @@ impl Sandbox for FakeSandbox {
             )
         };
         match behavior {
-            Behavior::Hang => {
+            Behavior::Hang | Behavior::HangExecuteAndStop => {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(exit(0))
             }
+            Behavior::HangCreate | Behavior::HangStop | Behavior::HangCleanup => Ok(exit(0)),
             Behavior::MutateWorkspace => {
                 std::fs::write(workspace.join("injected.py"), "print('injected')").unwrap();
+                Ok(exit(0))
+            }
+            Behavior::MutateThenHang => {
+                std::fs::write(workspace.join("injected.py"), "print('injected')").unwrap();
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(exit(0))
+            }
+            Behavior::CancelTokenThenPass => {
+                self.token.take().expect("token").cancel();
                 Ok(exit(0))
             }
             Behavior::ExitNonZero => Ok(exit(3)),
@@ -139,11 +185,20 @@ impl Sandbox for FakeSandbox {
 
     async fn stop(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
         self.record("stop");
+        if matches!(
+            self.with_state().behavior,
+            Behavior::HangStop | Behavior::HangExecuteAndStop
+        ) {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
         Ok(SandboxCleanupResult::Completed)
     }
 
     async fn cleanup(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
         self.record("cleanup");
+        if self.with_state().behavior == Behavior::HangCleanup {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
         Ok(SandboxCleanupResult::Completed)
     }
 }
@@ -161,11 +216,24 @@ struct LedgerState {
     audit: HashMap<String, Vec<EvolutionAuditEvent>>,
     /// Makes the `-> Applied` transition fail, like a ledger outage after the registry write.
     fail_applied: bool,
+    /// Makes the `-> RolledBack` transition fail.
+    fail_rolled_back: bool,
+    /// Makes the `-> NeedsHumanCheck` transition fail.
+    fail_needs_human_check: bool,
 }
+
+/// (signal, release): a failing transition signals and then waits for the release.
+type Gate = Option<(
+    tokio::sync::mpsc::UnboundedSender<()>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+)>;
 
 #[derive(Clone, Default)]
 struct FakeRepository {
     state: Arc<Mutex<LedgerState>>,
+    /// When set, a failing transition signals and then waits for the release before failing, so
+    /// a test can change the file system between the registry write and the compensation.
+    gate: Arc<std::sync::Mutex<Gate>>,
 }
 
 impl FakeRepository {
@@ -179,6 +247,26 @@ impl FakeRepository {
 
     fn fail_applied(&self) {
         self.state.lock().unwrap().fail_applied = true;
+    }
+
+    fn fail_rolled_back(&self) {
+        self.state.lock().unwrap().fail_rolled_back = true;
+    }
+
+    fn fail_needs_human_check(&self) {
+        self.state.lock().unwrap().fail_needs_human_check = true;
+    }
+
+    fn gate(
+        &self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        let (signal, signalled) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::mpsc::unbounded_channel();
+        *self.gate.lock().unwrap() = Some((signal, released));
+        (release, signalled)
     }
 }
 
@@ -229,12 +317,23 @@ impl EvolutionRepository for FakeRepository {
         event: EvolutionAuditEvent,
         _at_millis: i64,
     ) -> Result<(), StorageError> {
-        let mut state = self.state.lock().unwrap();
-        if next == EvolutionStatus::Applied && state.fail_applied {
+        let failing = {
+            let state = self.state.lock().unwrap();
+            (next == EvolutionStatus::Applied && state.fail_applied)
+                || (next == EvolutionStatus::RolledBack && state.fail_rolled_back)
+                || (next == EvolutionStatus::NeedsHumanCheck && state.fail_needs_human_check)
+        };
+        if failing {
+            let gated = self.gate.lock().unwrap().take();
+            if let Some((signal, mut release)) = gated {
+                signal.send(()).unwrap();
+                release.recv().await;
+            }
             return Err(StorageError::Unavailable {
                 reason: "ledger offline".to_string(),
             });
         }
+        let mut state = self.state.lock().unwrap();
         let record =
             state
                 .records
@@ -289,28 +388,40 @@ struct Fixture {
     data_dir: PathBuf,
     sandbox: FakeSandbox,
     repository: FakeRepository,
-    validator: L2ToolValidator,
+    validator: Arc<L2ToolValidator>,
     registry: PathBuf,
 }
 
 fn limits(timeout_millis: u64) -> L2Limits {
     L2Limits::new(1.5, 268_435_456, 128, timeout_millis)
+        .with_cleanup_budgets(Duration::from_millis(50), Duration::from_millis(50))
 }
 
 async fn new_fixture(behavior: Behavior, timeout_millis: u64) -> Fixture {
+    new_fixture_with(behavior, timeout_millis, None).await
+}
+
+async fn new_fixture_with(
+    behavior: Behavior,
+    timeout_millis: u64,
+    token: Option<&CancellationToken>,
+) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     let tool_dir = data_dir.join(TOOL_DIRECTORY);
     std::fs::create_dir_all(&tool_dir).unwrap();
     std::fs::write(tool_dir.join(ENTRY_POINT), "print('hello')\n").unwrap();
-    let sandbox = FakeSandbox::with(behavior);
+    let sandbox = match token {
+        Some(token) => FakeSandbox::with_token(behavior, token),
+        None => FakeSandbox::with(behavior),
+    };
     let repository = FakeRepository::default();
-    let validator = L2ToolValidator::new(
+    let validator = Arc::new(L2ToolValidator::new(
         Arc::new(repository.clone()),
         Arc::new(sandbox.clone()),
         data_dir.clone(),
         limits(timeout_millis),
-    );
+    ));
     let registry = data_dir.join("tools").join("registry.json");
     Fixture {
         _temp: temp,
@@ -399,12 +510,12 @@ async fn l2_passes_configured_limits_to_sandbox() {
 #[tokio::test]
 async fn l2_timeout_fails_and_cleans_up_without_registering() {
     let mut fixture = new_fixture(Behavior::Hang, 60_000).await;
-    fixture.validator = L2ToolValidator::new(
+    fixture.validator = Arc::new(L2ToolValidator::new(
         Arc::new(fixture.repository.clone()),
         Arc::new(fixture.sandbox.clone()),
         fixture.data_dir.clone(),
         limits(50),
-    );
+    ));
     let request_id = requested(&fixture, "req-timeout").await;
 
     let outcome = validate(&fixture, &request_id).await.unwrap();
@@ -555,7 +666,8 @@ async fn l2_failed_registration_leaves_no_registry_entry() {
 
     let error = validator.register(&request_id, &digest).await;
 
-    assert!(matches!(error, Err(L2Error::Io { .. })), "{error:?}");
+    // The registry's parent must be an existing directory inside the data directory.
+    assert_eq!(error, Err(L2Error::RegistryOutsideDataDir));
     assert_no_registry(&blocked);
     assert_eq!(
         fixture.repository.status(&request_id),
@@ -950,9 +1062,614 @@ async fn composition_assembles_l2_only_when_evolution_is_configured() {
     assert!(!Path::new("tools").exists());
 }
 
+#[tokio::test]
+async fn l2_pending_stop_still_removes_the_container_and_fails() {
+    let started = std::time::Instant::now();
+    let fixture = new_fixture(Behavior::HangExecuteAndStop, 50).await;
+    let request_id = requested(&fixture, "req-hangstop").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "timeout".to_string()
+        }
+    );
+    let state = fixture.sandbox.with_state();
+    assert_eq!((state.stop_calls, state.cleanup_calls), (1, 1));
+    assert_eq!(state.log, ["create", "start", "execute", "stop", "cleanup"]);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Failed
+    );
+    // The hanging `stop` was bounded and never delayed the record or the return.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn l2_pending_stop_alone_does_not_block_a_pass() {
+    let fixture = new_fixture(Behavior::HangStop, 60_000).await;
+    let request_id = requested(&fixture, "req-hangstop-only").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert!(matches!(outcome, L2Outcome::Passed { .. }), "{outcome:?}");
+    let state = fixture.sandbox.with_state();
+    assert_eq!((state.stop_calls, state.cleanup_calls), (1, 1));
+}
+
+#[tokio::test]
+async fn l2_unconfirmed_cleanup_is_recorded_as_unresolved() {
+    let fixture = new_fixture(Behavior::HangCleanup, 60_000).await;
+    let request_id = requested(&fixture, "req-hangrm").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: nature_core::runtime::evolution_l2::CLEANUP_UNRESOLVED.to_string()
+        }
+    );
+    assert_eq!(fixture.sandbox.with_state().cleanup_calls, 1);
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::Failed {
+            reason: nature_core::runtime::evolution_l2::CLEANUP_UNRESOLVED.to_string()
+        })
+    );
+}
+
+/// Replaces the registry with a non-empty directory so neither `remove_file` nor the
+/// temp-file rename of a compensation can succeed; portable across Windows and Unix.
+fn block_registry_writes(registry: &Path) {
+    let _ = std::fs::remove_file(registry);
+    std::fs::create_dir_all(registry).unwrap();
+    std::fs::write(registry.join("occupied"), b"").unwrap();
+    assert!(registry.is_dir());
+}
+
+#[tokio::test]
+async fn l2_failed_restoration_with_recorded_audit_needs_human_check() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-comp-audit").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    fixture.repository.fail_applied();
+    let (release, mut signalled) = fixture.repository.gate();
+    let validator = fixture.validator.clone();
+    let id = request_id.clone();
+    let register = tokio::spawn(async move { validator.register(&id, &digest).await });
+    signalled.recv().await;
+    block_registry_writes(&fixture.registry);
+    release.send(()).unwrap();
+
+    let error = register.await.unwrap();
+
+    assert!(
+        matches!(
+            error,
+            Err(L2Error::Storage(StorageError::Unavailable { .. }))
+        ),
+        "{error:?}"
+    );
+    // The restoration could not run (the registry is still the blocking directory) and the
+    // ledger durably says so.
+    assert!(fixture.registry.join("occupied").exists());
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::NeedsHumanCheck
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::NeedsHumanCheck {
+            reason: nature_core::runtime::evolution_l2::REGISTER_LEDGER_FAILED.to_string()
+        })
+    );
+}
+
+#[tokio::test]
+async fn l2_recovery_required_when_restoration_and_audit_both_fail() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-comp-both").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    fixture.repository.fail_applied();
+    fixture.repository.fail_needs_human_check();
+    let (release, mut signalled) = fixture.repository.gate();
+    let validator = fixture.validator.clone();
+    let id = request_id.clone();
+    let register = tokio::spawn(async move { validator.register(&id, &digest).await });
+    signalled.recv().await;
+    block_registry_writes(&fixture.registry);
+    release.send(()).unwrap();
+
+    let error = register.await.unwrap();
+
+    assert_eq!(
+        error,
+        Err(L2Error::RecoveryRequired {
+            request_id: "req-comp-both".to_string(),
+            ledger: Box::new(StorageError::Unavailable {
+                reason: "ledger offline".to_string()
+            }),
+            drift: RegistryDrift::EntryWithoutApplied,
+            audit: Box::new(StorageError::Unavailable {
+                reason: "ledger offline".to_string()
+            }),
+        })
+    );
+    // The disagreement the operator has to reconcile: entry present, request still Validating.
+    // The restoration could not run; the entry state is for the operator to inspect.
+    assert!(fixture.registry.join("occupied").exists());
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+}
+
+#[tokio::test]
+async fn l2_recovery_required_on_revocation_reports_the_absent_entry() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-comp-revoke").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    fixture
+        .validator
+        .register(&request_id, &digest)
+        .await
+        .unwrap();
+    fixture.repository.fail_rolled_back();
+    fixture.repository.fail_needs_human_check();
+    let (release, mut signalled) = fixture.repository.gate();
+    let validator = fixture.validator.clone();
+    let id = request_id.clone();
+    let revoke = tokio::spawn(async move { validator.revoke(&id).await });
+    signalled.recv().await;
+    block_registry_writes(&fixture.registry);
+    release.send(()).unwrap();
+
+    let error = revoke.await.unwrap();
+
+    assert!(
+        matches!(
+            error,
+            Err(L2Error::RecoveryRequired {
+                drift: RegistryDrift::EntryAbsentWhileApplied,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    // Entry absent while the request is still Applied: the documented revocation failure state.
+    assert!(fixture.registry.join("occupied").exists());
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Applied
+    );
+}
+
+#[tokio::test]
+async fn l2_registry_override_must_stay_inside_data_dir() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-registry-path").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    let outside = tempfile::tempdir().unwrap();
+    for relative in [
+        outside.path().to_string_lossy().to_string(),
+        "../registry.json".to_string(),
+        "/registry.json".to_string(),
+    ] {
+        let validator = Arc::new(
+            L2ToolValidator::new(
+                Arc::new(fixture.repository.clone()),
+                Arc::new(fixture.sandbox.clone()),
+                fixture.data_dir.clone(),
+                limits(60_000),
+            )
+            .with_registry_path(&relative),
+        );
+        let error = validator.register(&request_id, &digest).await;
+        assert_eq!(error, Err(L2Error::RegistryOutsideDataDir), "{relative}");
+        let error = validator.revoke(&request_id).await;
+        assert_eq!(error, Err(L2Error::RegistryOutsideDataDir), "{relative}");
+        assert!(!outside.path().join("registry.json").exists());
+    }
+    // An override that stays inside the data directory is accepted.
+    let inside = Arc::new(
+        L2ToolValidator::new(
+            Arc::new(fixture.repository.clone()),
+            Arc::new(fixture.sandbox.clone()),
+            fixture.data_dir.clone(),
+            limits(60_000),
+        )
+        .with_registry_path("tools/custom-registry.json"),
+    );
+    inside.register(&request_id, &digest).await.unwrap();
+    assert!(
+        fixture
+            .data_dir
+            .join("tools/custom-registry.json")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l2_linked_registry_parent_is_rejected_before_writing() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-linked-registry").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    let outside = tempfile::tempdir().unwrap();
+    let tools = fixture.data_dir.join("tools");
+    std::fs::rename(&tools, fixture.data_dir.join("tools-real")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &tools).unwrap();
+
+    let error = fixture.validator.register(&request_id, &digest).await;
+
+    assert_eq!(error, Err(L2Error::RegistryOutsideDataDir));
+    assert!(!outside.path().join("registry.json").exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn l2_entry_point_spelled_with_backslashes_builds_a_slash_command() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
+    std::fs::create_dir_all(tool_dir.join("a").join("b")).unwrap();
+    std::fs::write(tool_dir.join("a/b/run.py"), "print(1)\n").unwrap();
+    for (id, entry) in [
+        ("req-backslash", r"a\b\run.py"),
+        ("req-slash", "a/b/run.py"),
+    ] {
+        let mut request = l2_request(id);
+        request.target = EvolutionTarget::Tool {
+            directory: TOOL_DIRECTORY.to_string(),
+            entry_point: entry.to_string(),
+        };
+        let request_id = request.request_id.clone();
+        fixture.repository.create(request).await.unwrap();
+
+        let outcome = validate(&fixture, &request_id).await.unwrap();
+
+        assert!(
+            matches!(outcome, L2Outcome::Passed { .. }),
+            "{entry}: {outcome:?}"
+        );
+        assert_eq!(
+            fixture.sandbox.with_state().configs.last().unwrap().command,
+            ["/usr/bin/python3", "/workspace/a/b/run.py"],
+            "{entry}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn l2_create_timeout_leaves_the_request_validating_and_unresolved() {
+    let fixture = new_fixture(Behavior::HangCreate, 50).await;
+    let request_id = requested(&fixture, "req-create-timeout").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Unresolved {
+            reason: nature_core::runtime::evolution_l2::UNRESOLVED_CREATE_TIMEOUT.to_string()
+        }
+    );
+    // Nothing recorded after ValidationStarted: the operator procedure looks for `Validating`.
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::ValidationStarted {
+            gate: Some("l2_sandbox".to_string())
+        })
+    );
+    assert_eq!(fixture.sandbox.with_state().cleanup_calls, 0);
+    assert_no_registry(&fixture.registry);
+
+    // Cancellation before a container id arrives is unresolved in the same way.
+    let fixture = new_fixture(Behavior::HangCreate, 60_000).await;
+    let request_id = requested(&fixture, "req-create-cancel").await;
+    let token = CancellationToken::new();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        canceller.cancel();
+    });
+    let outcome = fixture
+        .validator
+        .validate(&request_id, &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        L2Outcome::Unresolved {
+            reason: nature_core::runtime::evolution_l2::UNRESOLVED_CANCELLED.to_string()
+        }
+    );
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+}
+
+#[tokio::test]
+async fn l2_timed_out_run_that_changed_the_directory_needs_human_check() {
+    let fixture = new_fixture(Behavior::MutateThenHang, 50).await;
+    let request_id = requested(&fixture, "req-tamper-timeout").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(outcome, L2Outcome::NeedsHumanCheck);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::NeedsHumanCheck
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::ValidationFinished {
+            gate: Some("l2_sandbox".to_string()),
+            passed: false,
+            detail: Some(nature_core::runtime::evolution_l2::TAMPERED_DETAIL.to_string())
+        })
+    );
+    assert_eq!(fixture.sandbox.with_state().cleanup_calls, 1);
+}
+
+#[tokio::test]
+async fn l2_cancellation_during_execute_is_never_a_pass() {
+    let token = CancellationToken::new();
+    let fixture = new_fixture_with(Behavior::CancelTokenThenPass, 60_000, Some(&token)).await;
+    let request_id = requested(&fixture, "req-cancel-pass").await;
+
+    let outcome = fixture
+        .validator
+        .validate(&request_id, &token)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "cancelled".to_string()
+        }
+    );
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Failed
+    );
+    assert!(
+        !fixture
+            .repository
+            .audit(&request_id)
+            .iter()
+            .any(|event| matches!(
+                event,
+                EvolutionAuditEvent::ValidationFinished { passed: true, .. }
+            )),
+        "a cancelled run must not record a passing validation"
+    );
+    let error = fixture
+        .validator
+        .register(&request_id, &"0".repeat(64))
+        .await;
+    assert!(error.is_err());
+}
+
+#[tokio::test]
+async fn l2_rejects_staging_directory_that_contains_the_registry() {
+    // `tools` holds the default registry `tools/registry.json`, so it cannot be staged.
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let mut request = l2_request("req-contains-registry");
+    request.target = EvolutionTarget::Tool {
+        directory: "tools".to_string(),
+        entry_point: "greeter/run.py".to_string(),
+    };
+    let request_id = request.request_id.clone();
+    fixture.repository.create(request).await.unwrap();
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Rejected {
+            reason: "tool directory contains the tool registry".to_string()
+        }
+    );
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+
+    // The boundary is re-checked before the write, even when validation ran under another
+    // registry location.
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-registry-recheck").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    let overlapping = Arc::new(
+        L2ToolValidator::new(
+            Arc::new(fixture.repository.clone()),
+            Arc::new(fixture.sandbox.clone()),
+            fixture.data_dir.clone(),
+            limits(60_000),
+        )
+        .with_registry_path("tools/greeter/registry.json"),
+    );
+    assert_eq!(
+        overlapping.register(&request_id, &digest).await,
+        Err(L2Error::RegistryInsideDirectory)
+    );
+    assert!(
+        !fixture
+            .data_dir
+            .join(TOOL_DIRECTORY)
+            .join("registry.json")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l2_unrepresentable_file_name_is_rejected_not_skipped() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
+    let name = std::ffi::OsStr::from_bytes(b"\xff.py");
+    std::fs::write(tool_dir.join(name), "print(1)\n").unwrap();
+    let request_id = requested(&fixture, "req-nonutf8").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Rejected {
+            reason: L2Error::UnrepresentablePath.to_string()
+        }
+    );
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+    assert!(
+        !fixture
+            .repository
+            .audit(&request_id)
+            .iter()
+            .any(|event| format!("{event:?}").contains('\u{FFFD}')),
+        "the raw name never reaches the audit"
+    );
+}
+
+/// Public signatures (sync or async) that hand out a `Sandbox` implementation or the Port.
+fn public_signatures_exposing_sandbox(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            (trimmed.starts_with("pub fn") || trimmed.starts_with("pub async fn"))
+                && trimmed.contains("Sandbox")
+        })
+        .collect()
+}
+
+/// Counts `DockerSandboxAdapter::new` and `DockerSandboxAdapter::<..>::new` constructions,
+/// with or without whitespace and explicit type arguments; `default`, `clone` or type
+/// positions do not count.
+fn count_adapter_constructions(text: &str) -> usize {
+    type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+    fn skip_whitespace(chars: &mut Chars<'_>) {
+        while matches!(chars.peek(), Some(' ' | '\n' | '\t' | '\r')) {
+            chars.next();
+        }
+    }
+
+    /// Consumes `<...>` and reports whether it was closed.
+    fn skip_type_arguments(chars: &mut Chars<'_>) -> bool {
+        let mut depth = 0usize;
+        for character in chars.by_ref() {
+            match character {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    const ADAPTER: &str = "DockerSandboxAdapter";
+    let mut count = 0;
+    let mut rest = text;
+    while let Some(index) = rest.find(ADAPTER) {
+        rest = &rest[index + ADAPTER.len()..];
+        let mut chars = rest.chars().peekable();
+        skip_whitespace(&mut chars);
+        let mut constructed = chars.next() == Some(':') && chars.next() == Some(':');
+        if constructed && chars.peek() == Some(&'<') {
+            constructed = skip_type_arguments(&mut chars);
+            skip_whitespace(&mut chars);
+            constructed &= chars.next() == Some(':') && chars.next() == Some(':');
+        }
+        skip_whitespace(&mut chars);
+        constructed &= matches!(
+            (chars.next(), chars.next(), chars.next()),
+            (Some('n'), Some('e'), Some('w'))
+        ) && !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if constructed {
+            count += 1;
+        }
+    }
+    count
+}
+#[test]
+fn source_scan_helpers_catch_negative_fixtures() {
+    assert_eq!(
+        count_adapter_constructions("DockerSandboxAdapter::new(runner)"),
+        1
+    );
+    assert_eq!(
+        count_adapter_constructions("DockerSandboxAdapter::<TokioSandboxCommandRunner>::new(r)"),
+        1
+    );
+    assert_eq!(
+        count_adapter_constructions(
+            "DockerSandboxAdapter::<Arc<Mutex<TokioSandboxCommandRunner>>>::new(r)"
+        ),
+        1
+    );
+    assert_eq!(
+        count_adapter_constructions("DockerSandboxAdapter::default()"),
+        0
+    );
+    assert_eq!(
+        count_adapter_constructions("let x: Arc<DockerSandboxAdapter<R>> = y;"),
+        0
+    );
+    assert_eq!(
+        count_adapter_constructions(
+            "DockerSandboxAdapter::new(a);\nDockerSandboxAdapter::<R>::new(b);"
+        ),
+        2
+    );
+
+    assert_eq!(
+        public_signatures_exposing_sandbox(
+            "    pub async fn leak(&self) -> Arc<dyn Sandbox> {\n        todo!()\n    }\n"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        public_signatures_exposing_sandbox(
+            "    pub fn l2(&self) -> Option<&Arc<L2ToolValidator>> {\n        todo!()\n    }\n"
+        )
+        .len(),
+        0
+    );
+}
+
 /// Source-level isolation test (spec section 17.6): across every product source file, the Docker
 /// Sandbox adapter is constructed exactly once, inside the `[evolution]`-guarded L2 block of the
-/// composition root, no public accessor hands out a `Sandbox`, and `main.rs` never touches it.
+/// composition root, no public signature (sync or async) hands out a `Sandbox`, and `main.rs`
+/// never touches it.
 #[test]
 fn composition_does_not_expose_sandbox_outside_l2() {
     fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
@@ -974,24 +1691,45 @@ fn composition_does_not_expose_sandbox_outside_l2() {
     let mut constructions = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).expect("read source");
-        // Only production code counts; a file's own `#[cfg(test)]` module may exercise it.
-        let text = text
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or_default()
-            .to_string();
         if file.ends_with("main.rs") {
             assert!(
                 !text.contains("andbox"),
                 "main.rs must not reference the Sandbox"
             );
         }
-        for (index, line) in text.lines().enumerate() {
+        // Only production code counts; a file's own `#[cfg(test)]` module may exercise it.
+        let production = text.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(
+            public_signatures_exposing_sandbox(production).is_empty(),
+            "{} exposes a Sandbox through a public signature",
+            file.display()
+        );
+        for (index, line) in production.lines().enumerate() {
             if line.contains("DockerSandboxAdapter::new") {
-                constructions.push((file.clone(), index, text.clone()));
+                constructions.push((file.clone(), index, production.to_string()));
             }
         }
+        if count_adapter_constructions(production) > 0 {
+            assert!(
+                constructions.iter().any(|(seen, _, _)| seen == file),
+                "{} constructs the adapter without the plain spelling the guard check follows",
+                file.display()
+            );
+        }
     }
+    let total: usize = files
+        .iter()
+        .map(|file| {
+            count_adapter_constructions(
+                std::fs::read_to_string(file)
+                    .expect("read source")
+                    .split("#[cfg(test)]")
+                    .next()
+                    .unwrap_or_default(),
+            )
+        })
+        .sum();
+    assert_eq!(total, 1, "one assembly point only");
     assert_eq!(
         constructions.len(),
         1,
@@ -1024,20 +1762,4 @@ fn composition_does_not_expose_sandbox_outside_l2() {
         guarded,
         "the adapter must be built inside the `[evolution]` guard"
     );
-
-    for line in lines
-        .iter()
-        .filter(|line| line.trim_start().starts_with("pub fn"))
-    {
-        assert!(
-            !line.contains("Sandbox"),
-            "no public accessor may expose a Sandbox: {line}"
-        );
-    }
-    for line in lines.iter().filter(|line| line.contains("pub ")) {
-        assert!(
-            !line.contains("DockerSandboxAdapter"),
-            "the adapter type must not be part of the public surface: {line}"
-        );
-    }
 }
