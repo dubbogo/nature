@@ -132,13 +132,22 @@ pub struct EvolutionRequest {
 - **validation**: executed through the existing `Sandbox` Port;
   `SandboxConfig.allow_network = false`, `cpu_count` / `memory_bytes` / `process_limit` come
   from `[evolution.l2]`, wrapped in `tokio::time::timeout(timeout_millis)`. A timeout →
-  `Failed` and the container is cleaned up.
+  `Failed` and the container is cleaned up (the case where `create` has not returned a
+  container ID is defined in §7).
   - Container parameters: the image is the `SandboxConfig` default `nature-sandbox-image` (no
     config key); the directory under validation is mounted read-write at `/workspace`, with a
     read-only root filesystem, `no-new-privileges` and `--network none`; the entry point runs
     under a fixed interpreter chosen by extension (`.py` → `/usr/bin/python3`, `.sh` → `/bin/sh`,
     `.ps1` → `/usr/bin/pwsh`, `.js` → `/usr/bin/node`). The writable mount is an existing Port
     capability; the post-validation digest consistency check is its compensating control.
+    The image is operator-supplied and must contain the four interpreters above; a missing
+    interpreter surfaces as a non-zero exit code and the request is `Failed`.
+  - Mount boundary: the directory under validation must be located inside `data_dir`; the
+    Runtime normalizes and checks the request-supplied path before `create`, and a path
+    outside `data_dir` → `Rejected` with no container created. The threat model is accidental
+    damage and out-of-bounds writes by non-malicious scripts, not adversarial code; the
+    writable mount is covered by the before/after digest check, and a mismatch means the tool
+    is never registered.
   - Audit: `ValidationStarted.gate = "l2_sandbox"`; on success `ValidationFinished.detail` records
     the digest that passed, and registration recomputes the current directory digest and compares it.
 - **unavailable**: `SandboxError::Unavailable` → `Failed`; there is **no** host fallback.
@@ -188,7 +197,7 @@ The audit ledger is append-only (the adapter has no UPDATE/DELETE path). Event t
 |---|---|---|
 | `RequestCreated` | request passes validation | request_id, tier, authorization_ref |
 | `TierEscalated` / `TierDeescalated` | human-initiated tier change | old/new tier, the **new** authorization_ref |
-| `ValidationStarted` / `ValidationFinished` | L1 write, L2 validation, L3 gates and the patch commit | result (including the failing gate) |
+| `ValidationStarted` / `ValidationFinished` | L1 write, L2 validation, L3 gates and the patch commit | result (including the failed gate name); L2 additionally records `gate = "l2_sandbox"` and, on pass, the directory digest |
 | `AwaitingApproval` / `HumanDecided` | L3 approval | decision, approver |
 | `Applied` | successful final state | digest / commit |
 | `RolledBack` | rollback complete | commit rolled back to |
@@ -266,6 +275,9 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L3 unapproved merge | `l3_has_no_runtime_path_to_merge_default_branch` |
 | L1/L2 never escalate | `l1_l2_failure_never_escalates_tier` |
 | tier change audit and re-authorization | `tier_change_requires_new_authorization_and_is_audited` |
+| L2 mount boundary | `l2_rejects_directory_outside_data_dir_before_sandbox_create` |
+| digest recomputed at registration | `l2_register_rejects_directory_changed_after_validation` |
+| Docker Sandbox Adapter assembled only when `[evolution]` is configured, unreachable elsewhere | `composition_assembles_l2_only_when_evolution_is_configured`, `composition_does_not_expose_sandbox_outside_l2` |
 | user source checkout untouched | `evolution_never_writes_user_source_checkout` (asserts: apart from `refs/heads/evolution/*`, their reflog and `.git/worktrees/*`, the source repository's index, working tree and `HEAD` are unchanged); `evolution_config_rejects_worktree_root_inside_any_git_worktree` (the §6 fail-fast rule) |
 | immutable Phase 22 boundary | `l3_rejects_supervisor_paths_even_if_configured`; archcheck fixtures `v55_phase21_allowlist` / `v56_phase21_denied` pin the gate phase |
 
@@ -310,4 +322,4 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 # Amendments
 
 - v1 (2026-12-19): initial proposal.
-- v2 (2026-12-19): the amendment required by spec §14.1 / §17.6: L2 validation is the only sanctioned production assembly of the Docker Sandbox Adapter, and only when `[evolution]` is configured; adds the container parameters, the fixed interpreters, the audit `gate` and digest binding, and the human-handling semantics for leftover containers and requests left in `Validating`.
+- v2 (2026-12-19): the amendment required by spec §14.1 / §17.6: L2 validation is the only sanctioned production assembly of the Docker Sandbox Adapter, and only when `[evolution]` is configured; adds the container parameters, the mount boundary and threat model, the fixed interpreters, the audit `gate` and digest binding, and the human-handling semantics for leftover containers and requests left in `Validating`.

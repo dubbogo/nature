@@ -2405,7 +2405,7 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 - 运行状态监控暴露 Task 状态、队列、Engine、资源与最近错误，不泄露 Prompt、模型输出、凭据或敏感路径。
 - 任务管理 API 支持创建、查询、取消和列表操作，输入校验失败返回明确错误。
 - 任务管理 API 的状态转换必须复用 Task 状态机，不得绕过 FSM 直接写字段。
-- L1 Worktree 与 L2 受限子进程不得被描述或验收为对抗恶意代码的安全沙箱。
+- L1 Worktree 与 L2 受限容器不得被描述或验收为对抗恶意代码的安全沙箱。
 - 不得默认或隐式启用 Docker Sandbox；如未来引入，必须先通过 RFC 修订本规格并进入对应阶段验收。Phase 21 的 L2 工具验证是唯一已批准的例外（RFC 0268 修订 v2，见 §14.1）。
 - Composition、配置加载和服务启动路径不得把现有 Docker Sandbox Adapter 提供给 L2 工具验证之外的任何路径，且只有在 `[evolution]` 已配置时才为 L2 装配；必须有隔离测试说明其他生产入口未引用它。
 
