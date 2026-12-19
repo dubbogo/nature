@@ -160,7 +160,7 @@ pub struct EvolutionRequest {
   matching digest. Revocation deletes the entry. A failed registration (for example a disk
   error) leaves no entry.
   Revocation removes the registry entry and records `Applied → RolledBack`
-  (`RolledBack{digest_or_commit}` carries the revoked digest).
+  (`RolledBack{commit}`; `commit` carries the revoked entry's digest).
 
 ## 4. L3: Worktree-isolated core changes
 
@@ -335,4 +335,4 @@ The existing Adapter neither names nor labels containers, and when `create` time
 
 - v1 (2026-12-19): initial proposal.
 - v2 (2026-12-19): the amendment required by spec §14.1 / §17.6: L2 validation is the only sanctioned production assembly of the Docker Sandbox Adapter, and only when `[evolution]` is configured; adds the container parameters, the mount boundary and threat model, the fixed interpreters, the audit `gate` and digest binding, and the human-handling semantics for leftover containers and requests left in `Validating`.
-- v3 (2026-12-19): L2 revocation is an audited transition: it removes the registry entry and records `Applied → RolledBack`, with `RolledBack{digest_or_commit}` carrying the revoked digest.
+- v3 (2026-12-19): L2 revocation is an audited transition: it removes the registry entry and records `Applied → RolledBack`, with `RolledBack{commit}` carrying the revoked entry's digest.
