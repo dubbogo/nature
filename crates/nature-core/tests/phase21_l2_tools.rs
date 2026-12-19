@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nature_core::bootstrap::{Config, build_persistent};
 use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionRequest, EvolutionStatus,
@@ -232,6 +233,7 @@ impl EvolutionRepository for FakeRepository {
         &self,
         _request_id: &RequestId,
         _next: EvolutionTier,
+        _stable_commit: Option<String>,
         _authorization_ref: String,
         _at_millis: i64,
     ) -> Result<(), StorageError> {
@@ -625,6 +627,78 @@ async fn l2_register_then_revoke_round_trip() {
 }
 
 #[tokio::test]
+async fn l2_rejects_directory_outside_data_dir_before_sandbox_create() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    // A real directory that exists but lies outside the data directory.
+    let outside = fixture.data_dir.parent().unwrap().join("outside-tools");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join(ENTRY_POINT), "print('hello')\n").unwrap();
+    let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
+    let relative = tool_dir
+        .strip_prefix(fixture.data_dir.parent().unwrap())
+        .unwrap();
+    let outside_relative = format!("../{}", relative.to_string_lossy().replace('\\', "/"));
+
+    for (id, directory) in [
+        ("req-parent", outside_relative.as_str()),
+        ("req-absolute", &outside.to_string_lossy()),
+        ("req-dotdot", "tools/../tools/greeter"),
+        ("req-data-dir", "."),
+    ] {
+        let mut request = l2_request(id);
+        request.target = EvolutionTarget::Tool {
+            directory: directory.to_string(),
+            entry_point: ENTRY_POINT.to_string(),
+        };
+        let request_id = request.request_id.clone();
+        fixture.repository.create(request).await.unwrap();
+
+        let outcome = validate(&fixture, &request_id).await.unwrap();
+
+        assert!(
+            matches!(outcome, L2Outcome::Rejected { .. }),
+            "{directory}: {outcome:?}"
+        );
+        assert_eq!(
+            fixture.repository.status(&request_id),
+            EvolutionStatus::Rejected
+        );
+    }
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+    assert!(
+        std::fs::read_to_string(outside.join(ENTRY_POINT))
+            .unwrap()
+            .contains("hello")
+    );
+}
+
+#[tokio::test]
+async fn l2_register_rejects_directory_changed_after_validation() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-drift").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    std::fs::write(
+        fixture.data_dir.join(TOOL_DIRECTORY).join(ENTRY_POINT),
+        "print('changed after validation')\n",
+    )
+    .unwrap();
+
+    let error = fixture
+        .validator
+        .register(&request_id, &fixture.registry, &digest)
+        .await;
+
+    assert_eq!(error, Err(L2Error::NotValidated));
+    assert_no_registry(&fixture.registry);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+}
+
+#[tokio::test]
 async fn l2_register_refuses_digest_that_was_not_validated() {
     let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-stale").await;
@@ -664,5 +738,97 @@ async fn l2_non_zero_exit_and_output_stay_out_of_the_audit() {
 fn started() -> EvolutionAuditEvent {
     EvolutionAuditEvent::ValidationStarted {
         gate: Some("l2_sandbox".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn composition_assembles_l2_only_when_evolution_is_configured() {
+    let without = tempfile::tempdir().unwrap();
+    let (composition, _publisher) = build_persistent(&Config::new(without.path()))
+        .await
+        .expect("composition without [evolution] boots");
+    assert!(composition.evolution_l2().is_none());
+    assert!(composition.evolution_repository().is_some());
+
+    let with = tempfile::tempdir().unwrap();
+    let stable_commit = "0123456789abcdef0123456789abcdef01234567";
+    let toml = format!(
+        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
+         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
+         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
+         [evolution.l2]\ncpu_count = 2\nmemory_bytes = 536870912\nprocess_limit = 64\n\
+         timeout_millis = 30000\n\
+         [evolution.l3]\nstable_commit = \"{stable_commit}\"\n\
+         allowed_paths = [\"crates/nature-core/src/runtime/\"]\n\
+         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n"
+    );
+    let config = Config::new(with.path())
+        .with_signal_sources_toml(&toml)
+        .expect("config");
+
+    let (composition, _publisher) = build_persistent(&config)
+        .await
+        .expect("composition with [evolution] boots");
+
+    let validator = composition.evolution_l2().expect("l2 validator");
+    // The configured relative registry path resolved against `data_dir`, not the cwd.
+    assert_eq!(
+        validator.registry_path(),
+        with.path().join("tools").join("registry.json")
+    );
+    assert!(!Path::new("tools").exists());
+}
+
+/// Source-level isolation test (spec section 17.6): the Docker Sandbox adapter is constructed
+/// exactly once in the composition root, inside the `[evolution]`-guarded L2 block, no public
+/// accessor hands out a `Sandbox`, and `main.rs` never touches it.
+#[test]
+fn composition_does_not_expose_sandbox_outside_l2() {
+    let composition_root = include_str!("../src/bootstrap/composition_root.rs");
+    let main = include_str!("../src/main.rs");
+    assert!(
+        !main.contains("andbox"),
+        "main.rs must not reference the Sandbox"
+    );
+
+    let constructions: Vec<&str> = composition_root
+        .lines()
+        .filter(|line| line.contains("DockerSandboxAdapter::new"))
+        .collect();
+    assert_eq!(constructions.len(), 1, "one assembly point only");
+    let construction = composition_root
+        .lines()
+        .position(|line| line.contains("DockerSandboxAdapter::new"))
+        .expect("construction line");
+    let guarded = composition_root
+        .lines()
+        .take(construction)
+        .collect::<Vec<_>>()
+        .iter()
+        .rev()
+        .take(6)
+        .any(|line| line.contains("config.evolution().map("));
+    assert!(
+        guarded,
+        "the adapter must be built inside the `[evolution]` guard"
+    );
+
+    for line in composition_root
+        .lines()
+        .filter(|line| line.trim_start().starts_with("pub fn"))
+    {
+        assert!(
+            !line.contains("Sandbox"),
+            "no public accessor may expose a Sandbox: {line}"
+        );
+    }
+    for line in composition_root
+        .lines()
+        .filter(|line| line.contains("pub "))
+    {
+        assert!(
+            !line.contains("DockerSandboxAdapter"),
+            "the adapter type must not be part of the public surface: {line}"
+        );
     }
 }

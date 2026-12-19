@@ -12,6 +12,9 @@
 //!
 //! - A disallowed file type, a symlink or a missing/escaping entry point rejects the request
 //!   without calling [`Sandbox::create`].
+//! - The tool directory must resolve inside the data directory through components that are
+//!   neither symlinks nor Windows reparse points; otherwise the request is rejected before
+//!   [`Sandbox::create`], so nothing outside the data directory is ever mounted.
 //! - The tool file is never executed on the host. An unavailable or failing Sandbox fails the
 //!   request; there is no host fallback.
 //! - A digest mismatch after validation moves the request to `NeedsHumanCheck`; nothing is
@@ -19,6 +22,11 @@
 //! - Registration requires a passed validation of the *current* directory content and is written
 //!   through a temporary file plus rename, so a failed write leaves the previous registry
 //!   untouched and no new entry behind.
+//!
+//! Lifecycle limit: when [`Sandbox::create`] exceeds the timeout, the container id never
+//! returns, so the container cannot be cleaned up and the request stays `Validating`. It is
+//! never guessed or reconciled automatically; the operator procedure in RFC 0268
+//! "遗留容器的人工识别与恢复" (leftover containers) applies.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -196,11 +204,23 @@ pub struct L2ToolValidator {
     sandbox: Arc<dyn Sandbox>,
     data_dir: PathBuf,
     limits: L2Limits,
+    registry_path: PathBuf,
     registry_write: Mutex<()>,
 }
 
+impl std::fmt::Debug for L2ToolValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L2ToolValidator")
+            .field("data_dir", &self.data_dir)
+            .field("limits", &self.limits)
+            .field("registry_path", &self.registry_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl L2ToolValidator {
-    /// Creates a validator bound to one data directory and one Sandbox.
+    /// Creates a validator bound to one data directory and one Sandbox, with the registry at
+    /// `<data_dir>/tools/registry.json` (RFC 0268 section 3).
     pub fn new(
         repository: Arc<dyn EvolutionRepository>,
         sandbox: Arc<dyn Sandbox>,
@@ -210,10 +230,22 @@ impl L2ToolValidator {
         Self {
             repository,
             sandbox,
-            data_dir: data_dir.into(),
+            data_dir: normalize_lexical(&absolute(&data_dir.into())),
             limits,
+            registry_path: PathBuf::from("tools").join("registry.json"),
             registry_write: Mutex::new(()),
         }
+    }
+
+    /// Sets the registry location to a path relative to the data directory.
+    pub fn with_registry_path(mut self, relative: impl AsRef<Path>) -> Self {
+        self.registry_path = relative.as_ref().to_path_buf();
+        self
+    }
+
+    /// Absolute registry path derived from the data directory.
+    pub fn registry_path(&self) -> PathBuf {
+        self.data_dir.join(&self.registry_path)
     }
 
     /// Validates an L2 request that is in `Requested`.
@@ -248,7 +280,7 @@ impl L2ToolValidator {
                 .finish(
                     request_id,
                     EvolutionStatus::Rejected,
-                    reject("tool directory missing"),
+                    reject("tool directory missing or outside the data directory"),
                 )
                 .await;
         };
@@ -536,23 +568,72 @@ fn l2_target(record: &EvolutionRecord) -> Result<(&str, &str), L2Error> {
     }
 }
 
-/// Resolves the directory under the data directory without following symlinks.
+/// Makes a path absolute against the current directory without touching the file system.
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_default().join(path)
+}
+
+/// Removes `.` and `..` components lexically, the same way the configuration loader does.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Whether link metadata (never followed) is a symlink or a Windows reparse point.
+fn is_link(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // `FILE_ATTRIBUTE_REPARSE_POINT`; every reparse type is rejected, not classified.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Resolves a request directory under the data directory without following links.
+///
+/// The joined path is normalized lexically and must stay strictly inside `data_dir`; then every
+/// existing component below `data_dir` must be a directory that is neither a symlink nor a
+/// reparse point. Anything else yields `None`, so nothing is mounted.
 fn resolve_directory(data_dir: &Path, relative: &str) -> Option<PathBuf> {
-    let mut current = data_dir.to_path_buf();
     if Path::new(relative).is_absolute() {
         return None;
     }
+    let target = normalize_lexical(&data_dir.join(relative));
+    if target == data_dir || !target.starts_with(data_dir) {
+        return None;
+    }
+    let mut current = data_dir.to_path_buf();
     for component in Path::new(relative).components() {
         match component {
             Component::Normal(part) => current.push(part),
             _ => return None,
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
             _ => return None,
         }
     }
-    (current != data_dir).then_some(current)
+    Some(target)
 }
 
 fn extension_of(path: &str) -> Option<String> {
