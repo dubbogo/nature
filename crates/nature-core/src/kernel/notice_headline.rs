@@ -28,12 +28,15 @@ pub const CREDENTIAL_MARKER: &str = "[credential]";
 pub const REDACTED_MARKER: &str = "[redacted]";
 
 /// Credential keys, matched case-insensitively; `=` and `:` forms share one scanner.
-const CREDENTIAL_KEYS: [&str; 13] = [
+const CREDENTIAL_KEYS: [&str; 16] = [
     "token=",
     "password=",
     "secret=",
     "api_key=",
     "apikey=",
+    "api-key=",
+    "private_key=",
+    "authorization=",
     "token:",
     "password:",
     "secret:",
@@ -256,13 +259,13 @@ fn strip_credentials(text: &str) -> String {
             } else {
                 value_end(text, value_start)
             };
-            // `Authorization: <scheme> <token>` carries two tokens; the scheme alone is not
-            // the secret, so the second token is part of the value.
+            // `Authorization: <scheme> <token>` (either separator) carries two tokens; the
+            // scheme alone is not the secret, so the second token is part of the value.
             let second_token = text[end..]
                 .chars()
                 .next()
                 .is_some_and(|character| character.is_ascii_whitespace());
-            let end = if key == "authorization:" && second_token {
+            let end = if matches!(key, "authorization:" | "authorization=") && second_token {
                 value_end(
                     text,
                     end + text[end..].chars().next().map_or(1, char::len_utf8),
@@ -420,6 +423,16 @@ mod tests {
         assert_eq!(
             strip_credentials("Authorization: Basic dXNlcjpwYXNz"),
             "[credential]"
+        );
+        assert_eq!(
+            strip_credentials(
+                "api-key=abc123 private_key=\"q v\" authorization=Bearer xyz.pqr-1234"
+            ),
+            "[credential] [credential] [credential]"
+        );
+        assert_eq!(
+            strip_credentials("authorization_level=3 tokenizer=1 x-api-key-id=1"),
+            "authorization_level=3 tokenizer=1 x-api-key-id=1"
         );
         assert_eq!(
             strip_credentials("Password:\thunter2 token=\tabc Authorization:\tBearer abc"),

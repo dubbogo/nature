@@ -208,6 +208,9 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
   UNC）、剥离 `token=`/`Bearer `/`AKIA`/`-----BEGIN` 等凭据模式、把剩余超过 512 字节的内容
   截断为 `[redacted]`。
 - 日志（`tracing`）**永不**输出 `headline`，即使已清洗；事件只输出 `intent_id`。
+- `key=value` 与 `Key: value` 两种分隔形式同等处理：`token`、`password`、`secret`、
+  `api_key`/`apikey`/`api-key`、`private_key`、`authorization` 的赋值形式都替换为 `[credential]`；
+  `authorization` 的值包含 `<scheme> <token>` 两个 token 时整体替换。
 - 测试以含凭据、绝对路径和超长行的输入证明三处输出都不含原文。
 
 ## 7. Inbox 接口与人工操作
