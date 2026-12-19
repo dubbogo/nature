@@ -16,7 +16,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Phase 8 scope cases `v43`–`v44` recorded on | 2026-12-16 (Operation Ledger review phase, spec §15.2/§16) |
 | Phase 18 scope cases `v49`–`v50` recorded on | 2026-12-17 (Runtime Closure phase, spec §15.2/§16) |
 | Phase 19 scope cases `v51`–`v52` recorded on | 2026-12-18 (0-Token Signal Ingestion phase, RFC 0229, spec §15.2/§16) |
-| Phase 21 scope cases `v55`–`v56` recorded on | 2026-12-19 (Controlled Evolution phase, RFC 0267, spec §15.2/§16) |
+| Phase 21 scope cases `v55`–`v56` recorded on | 2026-12-19 (Controlled Evolution phase, RFC 0268, spec §15.2/§16) |
 | `v30_phase_undefined` re-recorded on | 2026-12-19 (the allowed-phase list in its message now ends with `21`; same rule, same exit code) |
 | Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
 

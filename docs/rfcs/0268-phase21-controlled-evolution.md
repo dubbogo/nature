@@ -1,13 +1,13 @@
 ---
-title: "RFC 0267: Phase 21 — Controlled Evolution L1 / L2 / L3"
+title: "RFC 0268: Phase 21 — Controlled Evolution L1 / L2 / L3"
 description: "Phase 21 提案：定义不可自我扩权的 L1/L2/L3 能力进化契约——数据目录内的原子 Skill 写入、离线受限的工具验证、Worktree 隔离的核心变更与人工审批。"
 ---
 
-简体中文 | [English](0267-phase21-controlled-evolution.en.md)
+简体中文 | [English](0268-phase21-controlled-evolution.en.md)
 
 - Proposal Name: `phase21_controlled_evolution`
 - Start Date: 2026-12-19
-- RFC PR: [dubbgo/nature#267](https://github.com/dubbgo/nature/pull/267)
+- RFC PR: [dubbgo/nature#268](https://github.com/dubbgo/nature/pull/268)
 - Tracking Issue: [dubbgo/nature#221](https://github.com/dubbgo/nature/issues/221)
 
 # Summary
@@ -121,8 +121,8 @@ pub struct EvolutionRequest {
 
 - **Worktree**：由既有 `GitWorktreeAdapter` 创建，分支 `evolution/<request_id>`，
   基于 `stable_commit`。Worktree 目录为 `worktree_root/<request_id>`（位于数据目录下），不在用户源仓库的工作区内。
-  创建 Worktree 必然在源仓库 `.git` 中写入两类元数据：`refs/heads/evolution/<request_id>` 与
-  `.git/worktrees/<request_id>`；Runtime **只**允许写这两处（外加 Git 自身为新引用写的 reflog `.git/logs/refs/heads/evolution/`），绝不触碰源仓库的 index、工作区文件或 `HEAD`。
+  创建前若 `worktree_root/<request_id>` 已存在则 `Rejected`，不创建。创建 Worktree 必然在源仓库 `.git` 中写入两类元数据：`refs/heads/evolution/<request_id>` 与
+  `.git/worktrees/<allocated>`——该目录名由 Git 分配，同名冲突时可能带后缀（如 `request11`），Runtime 不得假定它等于 `<request_id>`，而必须在创建后用 `git worktree list --porcelain` 读出实际路径并记录到请求上，后续校验与清理都用这个实际路径；Runtime **只**允许写这两处（外加 Git 自身为新引用写的 reflog `.git/logs/refs/heads/evolution/`），绝不触碰源仓库的 index、工作区文件或 `HEAD`。
 - **stable commit**：创建请求时捕获，40 位十六进制；门禁与审批都绑定该值。Worktree
   `HEAD` 与 `stable_commit` 不一致 → `NeedsHumanCheck`。
 - **补丁应用**：补丁只应用在该 Worktree；应用失败 → `Failed`。
@@ -163,7 +163,7 @@ pub struct EvolutionRequest {
 skills_dir = "skills"          # 相对 data_dir；规范化后必须仍在 data_dir 内
 audit_repo_dir = "evolution-audit"
 tools_registry = "tools/registry.json"
-worktree_root = "worktrees"          # L3 Worktree 的根；规范化后必须仍在 data_dir 内
+worktree_root = "worktrees"          # L3 Worktree 的根；规范化后必须在 data_dir 内且不在任何 Git 工作区内
 
 [evolution.l2]
 cpu_count = 1.0
@@ -178,7 +178,8 @@ gate_timeout_millis = 1800000
 worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（默认 7 天）
 ```
 
-- 未知键、缺键、越界路径（解析后不在 `data_dir` 内）、非法 `stable_commit` → 启动即
+- worktree_root 必须同时满足两条：位于 data_dir 内，且不在任何 Git 仓库的工作区内（向上查找 \.git 必须落在 data_dir 之外或不存在）。当 data_dir 本身位于源仓库内（例如本地开发把 data_dir 设为仓库下的 workspace/）时，这两个条件无法同时满足，启动即 InvalidConfig；这是刻意的——§4 的 Worktree 隔离承诺优先于本地开发便利，开发者应把 data_dir 放在仓库外，或接受 L3 在该部署上不可用。
+- 未知键、缺键、越界路径（解析后不在 data_dir 内）、非法 stable_commit → 启动即
   `InvalidConfig`，不进入服务循环。
 - `allowed_paths` 不得为空；包含 Supervisor 路径 → `InvalidConfig`。
 
@@ -193,7 +194,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后 `cleanup` |
 | L2 注册条目 | 数据目录 | 撤销删除 |
 | L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；**不删除**用户未提交内容 |
-| L3 分支引用 `refs/heads/evolution/<request_id>` 与 `.git/worktrees/<request_id>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后），不触碰其他引用 |
+| L3 分支引用 `refs/heads/evolution/<request_id>` 与 Git 分配的 `.git/worktrees/<allocated>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后，用 `git worktree remove` 而不是手工删目录），不触碰其他引用 |
 | 审计行 | 数据目录 | 不删除 |
 
 ## 8. 可观测性
@@ -224,7 +225,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L3 未经批准合并 | `l3_has_no_runtime_path_to_merge_default_branch` |
 | L1/L2 不升级 | `l1_l2_failure_never_escalates_tier` |
 | 等级变化审计与重新授权 | `tier_change_requires_new_authorization_and_is_audited` |
-| 不改用户源仓库 | `evolution_never_writes_user_source_checkout`（断言：除 `refs/heads/evolution/*` 与 `.git/worktrees/*` 外，源仓库 index、工作区与 `HEAD` 无变化） |
+| 不改用户源仓库 | `evolution_never_writes_user_source_checkout`（断言：除 `refs/heads/evolution/*`、其 reflog 与 `.git/worktrees/*` 外，源仓库 index、工作区与 `HEAD` 无变化） |
 | Phase 22 不可变边界 | `l3_rejects_supervisor_paths_even_if_configured`；archcheck 语料 `v55_phase21_allowlist` / `v56_phase21_denied` 钉住门禁相位 |
 
 # Drawbacks
