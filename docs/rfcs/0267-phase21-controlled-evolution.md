@@ -120,15 +120,15 @@ pub struct EvolutionRequest {
 ## 4. L3：Worktree 隔离的核心变更
 
 - **Worktree**：由既有 `GitWorktreeAdapter` 创建，分支 `evolution/<request_id>`，
-  基于 stable_commit。Worktree 根位于数据目录下（worktree_root），不在用户源仓库的工作区内。
+  基于 `stable_commit`。Worktree 目录为 `worktree_root/<request_id>`（位于数据目录下），不在用户源仓库的工作区内。
   创建 Worktree 必然在源仓库 `.git` 中写入两类元数据：`refs/heads/evolution/<request_id>` 与
-  `.git/worktrees/<request_id>`；Runtime **只**允许写这两处，绝不触碰源仓库的 index、工作区文件或 `HEAD`。
+  `.git/worktrees/<request_id>`；Runtime **只**允许写这两处（外加 Git 自身为新引用写的 reflog `.git/logs/refs/heads/evolution/`），绝不触碰源仓库的 index、工作区文件或 `HEAD`。
 - **stable commit**：创建请求时捕获，40 位十六进制；门禁与审批都绑定该值。Worktree
   `HEAD` 与 `stable_commit` 不一致 → `NeedsHumanCheck`。
 - **补丁应用**：补丁只应用在该 Worktree；应用失败 → `Failed`。
 - **路径策略**：补丁触及的每个路径必须匹配 `[evolution.l3] allowed_paths` 之一；任何
   不匹配 → `Rejected`，**门禁不运行**。Phase 22 的 Supervisor 路径
-  （Supervisor crate 路径——由 Phase 22 的 RFC 固定，当前预留为 `crates/nature-supervisor/**`——、`tools/archcheck/tests/fixtures/v5[5-9]_*`、
+  （Supervisor crate 路径——由 Phase 22 的 RFC 固定，当前预留为 `crates/nature-supervisor/**`），以及 `tools/archcheck/tests/fixtures/v5[5-9]_*`、
   `tools/archcheck/tests/fixtures/v6*_*`）在策略层永远禁止，即使配置列出它们也拒绝。
 - **门禁**：在 Worktree 内按序执行 `cargo fmt --all -- --check`、
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
@@ -136,7 +136,7 @@ pub struct EvolutionRequest {
   每条带 `gate_timeout_millis`。任一失败 → `Rejected`，审计记录失败的门禁名。
 - **人工审批**：门禁通过后走既有 `ApprovalRepository::enter_waiting`（释放资源锁）；
   批准后重新抢锁、`WorktreeStateValidator` 校验快照、原子消费一次性票据（TTL 30 秒）。
-  拒绝或快照漂移 → `NeedsHumanCheck`（拒绝时为 `Rejected`），Worktree 保留供检查。
+  人工拒绝 → `Rejected`；快照漂移 → `NeedsHumanCheck`；两种情况 Worktree 都保留供检查。
 - **不自动合并**：Runtime 没有任何通往默认分支的合并路径。`Applied` 后由人工决定
   是否开 PR / 合并。
 
@@ -192,7 +192,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L2 待验证目录 | 请求方（数据目录内） | 请求终态后由调用方清理 |
 | L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后 `cleanup` |
 | L2 注册条目 | 数据目录 | 撤销删除 |
-| L3 Worktree | Runtime | `Applied`/`Rejected` 后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；**不删除**用户未提交内容 |
+| L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；**不删除**用户未提交内容 |
 | L3 分支引用 `refs/heads/evolution/<request_id>` 与 `.git/worktrees/<request_id>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后），不触碰其他引用 |
 | 审计行 | 数据目录 | 不删除 |
 

@@ -145,18 +145,18 @@ pub struct EvolutionRequest {
 ## 4. L3: Worktree-isolated core changes
 
 - **Worktree**: created by the existing `GitWorktreeAdapter`, branch `evolution/<request_id>`,
-  based on `stable_commit`. The Worktree root lives under the data directory (`worktree_root`), never
+  based on `stable_commit`. The Worktree directory is `worktree_root/<request_id>` (under the data directory), never
   inside the user's source checkout.
   Creating the Worktree necessarily writes two kinds of metadata into the source repository's
   `.git`: `refs/heads/evolution/<request_id>` and `.git/worktrees/<request_id>`; the Runtime may
-  write **only** those two and never touches the source repository's index, working files or `HEAD`.
+  write **only** those two (plus Git's own reflog for the new ref under `.git/logs/refs/heads/evolution/`) and never touches the source repository's index, working files or `HEAD`.
 - **stable commit**: captured at request creation, 40 hex characters; gates and approval are
   bound to it. A Worktree `HEAD` that differs from `stable_commit` → `NeedsHumanCheck`.
 - **patch application**: the patch is applied only inside that Worktree; a failure → `Failed`.
 - **path policy**: every path touched by the patch must match one of
   `[evolution.l3] allowed_paths`; any mismatch → `Rejected` and **gates do not run**. The
   Phase 22 Supervisor paths (the Supervisor crate path — to be fixed by the Phase 22 RFC,
-  currently reserved as `crates/nature-supervisor/**` — `tools/archcheck/tests/fixtures/v5[5-9]_*`,
+  currently reserved as `crates/nature-supervisor/**`), `tools/archcheck/tests/fixtures/v5[5-9]_*`,
   `tools/archcheck/tests/fixtures/v6*_*`) are
   always forbidden at the policy layer, even if configured.
 - **gates**: run inside the Worktree in order `cargo fmt --all -- --check`,
@@ -166,7 +166,7 @@ pub struct EvolutionRequest {
 - **human approval**: after the gates pass, go through the existing
   `ApprovalRepository::enter_waiting` (resource locks released); on approval re-acquire locks,
   validate the snapshot with `WorktreeStateValidator` and atomically consume a one-shot ticket
-  (30-second TTL). Rejection or snapshot drift → `NeedsHumanCheck` (`Rejected` on rejection);
+  (30-second TTL). Human rejection → `Rejected`; snapshot drift → `NeedsHumanCheck`; in both cases
   the Worktree is preserved for inspection.
 - **no automatic merge**: the Runtime has no path that merges into the default branch. After
   `Applied` a human decides whether to open a PR / merge.
@@ -224,7 +224,7 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L2 directory under validation | caller (inside data directory) | cleaned by the caller after the final state |
 | L2 Sandbox container | Sandbox Port | `cleanup` on timeout/failure/completion |
 | L2 registry entry | data directory | deleted on revocation |
-| L3 Worktree | Runtime | kept after `Applied`/`Rejected` until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; **never** deletes user uncommitted content |
+| L3 Worktree | Runtime | kept after the final state until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; **never** deletes user uncommitted content |
 | L3 branch ref `refs/heads/evolution/<request_id>` and `.git/worktrees/<request_id>` | Runtime | removed together with the Worktree (after `worktree_retention_millis`); no other ref is touched |
 | audit rows | data directory | never deleted |
 
