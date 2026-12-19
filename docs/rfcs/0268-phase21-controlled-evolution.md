@@ -7,8 +7,8 @@ description: "Phase 21 提案：定义不可自我扩权的 L1/L2/L3 能力进�
 
 - Proposal Name: `phase21_controlled_evolution`
 - Start Date: 2026-12-19
-- RFC PR: [dubbgo/nature#268](https://github.com/dubbgo/nature/pull/268)
-- Tracking Issue: [dubbgo/nature#221](https://github.com/dubbgo/nature/issues/221)
+- RFC PR: [dubbogo/nature#268](https://github.com/dubbogo/nature/pull/268)
+- Tracking Issue: [dubbogo/nature#221](https://github.com/dubbogo/nature/issues/221)
 
 # Summary
 
@@ -130,6 +130,7 @@ pub struct EvolutionRequest {
   不匹配 → `Rejected`，**门禁不运行**。Phase 22 的 Supervisor 路径
   （Supervisor crate 路径——由 Phase 22 的 RFC 固定，当前预留为 `crates/nature-supervisor/**`），以及 `tools/archcheck/tests/fixtures/v5[5-9]_*`、
   `tools/archcheck/tests/fixtures/v6*_*`）在策略层永远禁止，即使配置列出它们也拒绝。
+- **提交补丁**：门禁通过后，把补丁以单个 commit 提交到 `evolution/<request_id>`（作者为 Runtime 标识），这样 Worktree 保持干净，后续 `git worktree remove` 不会因未提交变更而失败；审批针对的就是这个 commit。
 - **门禁**：在 Worktree 内按序执行 `cargo fmt --all -- --check`、
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
   `cargo test --locked --workspace`、`cargo run --locked --quiet -p nature-archcheck`，
@@ -163,7 +164,7 @@ pub struct EvolutionRequest {
 skills_dir = "skills"          # 相对 data_dir；规范化后必须仍在 data_dir 内
 audit_repo_dir = "evolution-audit"
 tools_registry = "tools/registry.json"
-worktree_root = "worktrees"          # L3 Worktree 的根；规范化后必须在 data_dir 内且不在任何 Git 工作区内
+worktree_root = "worktrees"          # L3 Worktree 的根；规范化后必须在 `data_dir` 内且向上找不到任何 `.git`
 
 [evolution.l2]
 cpu_count = 1.0
@@ -178,8 +179,8 @@ gate_timeout_millis = 1800000
 worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（默认 7 天）
 ```
 
-- worktree_root 必须同时满足两条：位于 data_dir 内，且不在任何 Git 仓库的工作区内（向上查找 \.git 必须落在 data_dir 之外或不存在）。当 data_dir 本身位于源仓库内（例如本地开发把 data_dir 设为仓库下的 workspace/）时，这两个条件无法同时满足，启动即 InvalidConfig；这是刻意的——§4 的 Worktree 隔离承诺优先于本地开发便利，开发者应把 data_dir 放在仓库外，或接受 L3 在该部署上不可用。
-- 未知键、缺键、越界路径（解析后不在 data_dir 内）、非法 stable_commit → 启动即
+- `worktree_root` 必须同时满足两条：位于 `data_dir` 内，且从它向上查找 `.git` 必须找不到任何 `.git`（即不在任何 Git 工作区内）。当 `data_dir` 本身位于源仓库内（例如本地开发把 `data_dir` 设为仓库下的 `workspace/`）时，这两个条件无法同时满足，启动即 `InvalidConfig`，服务不进入主循环；这是刻意的 fail-fast——§4 的 Worktree 隔离承诺优先于本地开发便利，开发者必须把 `data_dir` 放在仓库外。
+- 未知键、缺键、越界路径（解析后不在 `data_dir` 内）、非法 `stable_commit` → 启动即
   `InvalidConfig`，不进入服务循环。
 - `allowed_paths` 不得为空；包含 Supervisor 路径 → `InvalidConfig`。
 
@@ -193,8 +194,8 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L2 待验证目录 | 请求方（数据目录内） | 请求终态后由调用方清理 |
 | L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后 `cleanup` |
 | L2 注册条目 | 数据目录 | 撤销删除 |
-| L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；**不删除**用户未提交内容 |
-| L3 分支引用 `refs/heads/evolution/<request_id>` 与 Git 分配的 `.git/worktrees/<allocated>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后，用 `git worktree remove` 而不是手工删目录），不触碰其他引用 |
+| L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；补丁已提交到分支，因此 Worktree 是干净的；**不删除**任何未提交内容——若 Worktree 仍有未提交变更则跳过清理并记 `NeedsHumanCheck` |
+| L3 分支引用 `refs/heads/evolution/<request_id>` 与 Git 分配的 `.git/worktrees/<allocated>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后）：先 `git worktree remove`（删除 `.git/worktrees/<allocated>`），再 `git branch -D evolution/<request_id>`（删除引用及其 reflog）；不触碰其他引用 |
 | 审计行 | 数据目录 | 不删除 |
 
 ## 8. 可观测性
@@ -225,13 +226,14 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L3 未经批准合并 | `l3_has_no_runtime_path_to_merge_default_branch` |
 | L1/L2 不升级 | `l1_l2_failure_never_escalates_tier` |
 | 等级变化审计与重新授权 | `tier_change_requires_new_authorization_and_is_audited` |
-| 不改用户源仓库 | `evolution_never_writes_user_source_checkout`（断言：除 `refs/heads/evolution/*`、其 reflog 与 `.git/worktrees/*` 外，源仓库 index、工作区与 `HEAD` 无变化） |
+| 不改用户源仓库 | `evolution_never_writes_user_source_checkout`（断言：除 `refs/heads/evolution/*`、其 reflog 与 `.git/worktrees/*` 外，源仓库 index、工作区与 `HEAD` 无变化）；`evolution_config_rejects_worktree_root_inside_any_git_worktree`（§6 的 fail-fast 规则） |
 | Phase 22 不可变边界 | `l3_rejects_supervisor_paths_even_if_configured`；archcheck 语料 `v55_phase21_allowlist` / `v56_phase21_denied` 钉住门禁相位 |
 
 # Drawbacks
 
 - L3 仍然需要人合并；这是刻意的，自动化合并会抹掉"人工审批"的意义。
 - 审计仓库与注册表都是数据目录内的新持久化构件，需要备份策略覆盖。
+- `worktree_root` 不得位于任何 Git 工作区内，因此把 `data_dir` 放在源仓库内（如 `workspace/`）的本地开发部署将无法启动；这是刻意的 fail-fast，见 §6。
 - Windows 上 reparse point 判断依赖 `file_attributes()`，不使用 `unsafe`，但无法区分
   所有 reparse 类型；本 RFC 选择"一律拒绝"而不是精确分类。
 

@@ -7,8 +7,8 @@ description: "Phase 21 proposal: capability-evolution contracts that cannot gran
 
 - Proposal Name: `phase21_controlled_evolution`
 - Start Date: 2026-12-19
-- RFC PR: [dubbgo/nature#268](https://github.com/dubbgo/nature/pull/268)
-- Tracking Issue: [dubbgo/nature#221](https://github.com/dubbgo/nature/issues/221)
+- RFC PR: [dubbogo/nature#268](https://github.com/dubbogo/nature/pull/268)
+- Tracking Issue: [dubbogo/nature#221](https://github.com/dubbogo/nature/issues/221)
 
 # Summary
 
@@ -159,6 +159,7 @@ pub struct EvolutionRequest {
   currently reserved as `crates/nature-supervisor/**`), `tools/archcheck/tests/fixtures/v5[5-9]_*`,
   `tools/archcheck/tests/fixtures/v6*_*`) are
   always forbidden at the policy layer, even if configured.
+- **commit the patch**: after the gates pass, commit the patch as a single commit on `evolution/<request_id>` (author = the Runtime identity) so the Worktree stays clean and a later `git worktree remove` cannot fail on uncommitted changes; the approval targets exactly that commit.
 - **gates**: run inside the Worktree in order `cargo fmt --all -- --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings`,
   `cargo test --locked --workspace`, `cargo run --locked --quiet -p nature-archcheck`, each
@@ -195,7 +196,7 @@ only as data-directory-relative paths.
 skills_dir = "skills"          # relative to data_dir; must resolve inside data_dir
 audit_repo_dir = "evolution-audit"
 tools_registry = "tools/registry.json"
-worktree_root = "worktrees"          # root of L3 Worktrees; must resolve inside data_dir and outside any Git work tree
+worktree_root = "worktrees"          # root of L3 Worktrees; must resolve inside `data_dir` with no `.git` found walking up
 
 [evolution.l2]
 cpu_count = 1.0
@@ -210,7 +211,7 @@ gate_timeout_millis = 1800000
 worktree_retention_millis = 604800000   # how long a final-state Worktree is kept (default 7 days)
 ```
 
-- `worktree_root` must satisfy two conditions at once: it is inside `data_dir`, and it is not inside any Git repository's work tree (walking up for `.git` must find none, or find one outside `data_dir`). When `data_dir` itself lives inside a source checkout (for example a local development setup pointing `data_dir` at `workspace/` inside the repository), the two conditions cannot both hold and startup fails with `InvalidConfig`; this is deliberate — the §4 Worktree isolation promise outranks local convenience, so either put `data_dir` outside the repository or accept that L3 is unavailable on that deployment.
+- `worktree_root` must satisfy two conditions at once: it is inside `data_dir`, and walking up from it must find no `.git` at all (so it is not inside any Git work tree). When `data_dir` itself lives inside a source checkout (for example a local development setup pointing `data_dir` at `workspace/` inside the repository), the two conditions cannot both hold and startup fails with `InvalidConfig` before the service loop is entered; this is a deliberate fail-fast — the §4 Worktree isolation promise outranks local convenience, so `data_dir` must live outside the repository.
 - Unknown keys, missing keys, paths that resolve outside `data_dir`, or an invalid
   `stable_commit` → `InvalidConfig` at startup; the service loop is not entered.
 - `allowed_paths` must not be empty; containing Supervisor paths → `InvalidConfig`.
@@ -225,8 +226,8 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L2 directory under validation | caller (inside data directory) | cleaned by the caller after the final state |
 | L2 Sandbox container | Sandbox Port | `cleanup` on timeout/failure/completion |
 | L2 registry entry | data directory | deleted on revocation |
-| L3 Worktree | Runtime | kept after the final state until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; **never** deletes user uncommitted content |
-| L3 branch ref `refs/heads/evolution/<request_id>` and the Git-allocated `.git/worktrees/<allocated>` | Runtime | removed together with the Worktree (after `worktree_retention_millis`, via `git worktree remove`, never by deleting the directory by hand); no other ref is touched |
+| L3 Worktree | Runtime | kept after the final state until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; the patch is committed on the branch so the Worktree is clean; **never** deletes uncommitted content — if the Worktree still has uncommitted changes, cleanup is skipped and `NeedsHumanCheck` is recorded |
+| L3 branch ref `refs/heads/evolution/<request_id>` and the Git-allocated `.git/worktrees/<allocated>` | Runtime | removed together with the Worktree (after `worktree_retention_millis`): `git worktree remove` (removes `.git/worktrees/<allocated>`) then `git branch -D evolution/<request_id>` (removes the ref and its reflog); no other ref is touched |
 | audit rows | data directory | never deleted |
 
 ## 8. Observability
@@ -257,7 +258,7 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L3 unapproved merge | `l3_has_no_runtime_path_to_merge_default_branch` |
 | L1/L2 never escalate | `l1_l2_failure_never_escalates_tier` |
 | tier change audit and re-authorization | `tier_change_requires_new_authorization_and_is_audited` |
-| user source checkout untouched | `evolution_never_writes_user_source_checkout` (asserts: apart from `refs/heads/evolution/*`, their reflog and `.git/worktrees/*`, the source repository's index, working tree and `HEAD` are unchanged) |
+| user source checkout untouched | `evolution_never_writes_user_source_checkout` (asserts: apart from `refs/heads/evolution/*`, their reflog and `.git/worktrees/*`, the source repository's index, working tree and `HEAD` are unchanged); `evolution_config_rejects_worktree_root_inside_any_git_worktree` (the §6 fail-fast rule) |
 | immutable Phase 22 boundary | `l3_rejects_supervisor_paths_even_if_configured`; archcheck fixtures `v55_phase21_allowlist` / `v56_phase21_denied` pin the gate phase |
 
 # Drawbacks
@@ -266,6 +267,7 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
   meaning of "human approval".
 - The audit repository and the registry are new persistent artifacts in the data directory and
   must be covered by the backup policy.
+- `worktree_root` must not sit inside any Git work tree, so a local development deployment that keeps `data_dir` inside the source checkout (such as `workspace/`) will not start; this is the deliberate fail-fast described in §6.
 - On Windows the reparse-point check relies on `file_attributes()` without `unsafe` and cannot
   distinguish every reparse kind; this RFC chooses "reject all" over precise classification.
 
