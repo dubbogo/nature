@@ -588,19 +588,18 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
 
 /// Lists the regular files below `directory`, rejecting symlinks and non-regular files.
 fn walk(directory: &Path) -> Result<Vec<(String, PathBuf)>, L2Error> {
-    fn visit(root: &Path, current: &Path, files: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+    fn visit(current: &Path, files: &mut Vec<(PathBuf, fs::FileType)>) -> io::Result<()> {
         let mut children = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
-            let path = child.path();
-            files.push((path, child.file_type()?));
+            files.push((child.path(), child.file_type()?));
         }
         Ok(())
     }
 
     let mut files = Vec::new();
     let mut entries = Vec::new();
-    visit(directory, directory, &mut entries).map_err(|_| L2Error::Io {
+    visit(directory, &mut entries).map_err(|_| L2Error::Io {
         operation: "read tool directory",
     })?;
     for (path, file_type) in entries {
