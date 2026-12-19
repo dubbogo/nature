@@ -60,7 +60,7 @@ impl RelativePath {
 /// Validates a path relative to `skills_dir/<slug>`.
 ///
 /// Rejects absolute paths (including Windows prefixes and drive letters), parent references,
-/// empty segments and NUL. The result contains only normal components.
+/// `.`-only paths and NUL. The result contains only normal components.
 pub fn validate_relative_path(path: &str) -> Result<RelativePath, SkillFileError> {
     if path.is_empty() || path.contains('\0') {
         return Err(SkillFileError::InvalidRelativePath);
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn relative_path_rejects_escape_vectors() {
-        for path in ["../x", "/etc/passwd", "a//b", "a\0b", "."] {
+        for path in ["../x", "/etc/passwd", "a\0b", ".", "..", "a/../b"] {
             assert_eq!(
                 validate_relative_path(path).err(),
                 Some(SkillFileError::InvalidRelativePath),

@@ -283,7 +283,7 @@ async fn l1_rename_failure_removes_temp_and_leaves_target_untouched() {
     let error = write_atomic(&target, b"new", "req-rename");
     assert!(error.is_err(), "{error:?}");
     assert_eq!(fs::read(target.join("keep")).expect("keep"), b"keep");
-    assert!(temp_files(&target.parent().expect("parent")).is_empty());
+    assert!(temp_files(target.parent().expect("parent")).is_empty());
 }
 
 #[tokio::test]

@@ -201,11 +201,21 @@ impl AuditRepo {
 }
 
 /// Whether `candidate` is a strict component-wise descendant of `base`.
+///
+/// Both paths are made absolute and compared component by component; any `..` in `candidate`
+/// is rejected because `std::path::absolute` does not normalize it on Unix.
 fn is_strict_descendant(base: &Path, candidate: &Path) -> bool {
-    match (std::path::absolute(base), std::path::absolute(candidate)) {
-        (Ok(base), Ok(candidate)) => candidate.starts_with(&base) && candidate != base,
-        _ => false,
-    }
+    let (Ok(base), Ok(candidate)) = (std::path::absolute(base), std::path::absolute(candidate))
+    else {
+        return false;
+    };
+    let plain = candidate.components().all(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(_) | std::path::Component::RootDir
+        )
+    });
+    plain && candidate.starts_with(&base) && candidate != base
 }
 
 fn validate_commit(commit: &str) -> Result<(), SkillFileError> {
@@ -313,7 +323,8 @@ mod tests {
             "SKILL.md",
             "skill",
             "skill/../x",
-            "skill/a:b",
+            "skill//x",
+            "-x/y",
             "/skill/x",
             "Bad/x",
         ] {
