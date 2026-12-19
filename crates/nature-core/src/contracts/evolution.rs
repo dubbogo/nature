@@ -94,6 +94,12 @@ impl EvolutionStatus {
             _ => return None,
         })
     }
+
+    /// Whether the request has reached a terminal status (`Applied`, `Rejected`, `RolledBack`)
+    /// from which its tier can no longer change.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Applied | Self::Rejected | Self::RolledBack)
+    }
 }
 
 /// Identifier of one evolution request.
@@ -347,14 +353,25 @@ pub trait EvolutionRepository: Send + Sync {
 
     /// Changes the tier on human authority and moves the request to `AwaitingApproval`.
     ///
-    /// Enforcement point: an empty or blank `authorization_ref`, or `next` equal to the stored
-    /// tier, returns `StorageError::PreconditionFailed` before any write; otherwise the tier,
-    /// status and authorization are updated and one `TierEscalated` or `TierDeescalated` audit
-    /// row is written in the same transaction.
+    /// Enforcement point: every rejection below returns `StorageError::PreconditionFailed` before
+    /// anything is written; otherwise the tier, `stable_commit`, status and authorization are
+    /// updated and one `TierEscalated` or `TierDeescalated` audit row is written in the same
+    /// transaction.
+    ///
+    /// Failure semantics:
+    ///
+    /// - An empty or blank `authorization_ref` is rejected.
+    /// - `next` equal to the stored tier is rejected.
+    /// - A request in a terminal status (`Applied`, `Rejected`, `RolledBack`) cannot change tier.
+    /// - Escalation to L3 requires a `stable_commit` of exactly 40 lowercase hex characters
+    ///   (RFC 0268 section 1); it is stored on the row.
+    /// - Any other tier must be called with `None`; the stored `stable_commit` is cleared, since
+    /// only L3 requests may carry one.
     async fn change_tier(
         &self,
         request_id: &RequestId,
         next: EvolutionTier,
+        stable_commit: Option<String>,
         authorization_ref: String,
         at_millis: i64,
     ) -> Result<(), StorageError>;
@@ -364,4 +381,112 @@ pub trait EvolutionRepository: Send + Sync {
         &self,
         request_id: &RequestId,
     ) -> Result<Vec<EvolutionAuditEvent>, StorageError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn target(tier: EvolutionTier) -> EvolutionTarget {
+        match tier {
+            EvolutionTier::L1 => EvolutionTarget::Skill {
+                slug: "demo".to_string(),
+                relative_path: "SKILL.md".to_string(),
+                content_sha256: "a".repeat(64),
+            },
+            EvolutionTier::L2 => EvolutionTarget::Tool {
+                directory: "tools/demo".to_string(),
+                entry_point: "run.py".to_string(),
+            },
+            EvolutionTier::L3 => EvolutionTarget::CorePatch {
+                paths: vec!["crates/nature-core/src/runtime/".to_string()],
+            },
+        }
+    }
+
+    fn request(
+        tier: EvolutionTier,
+        target_tier: EvolutionTier,
+        stable_commit: Option<&str>,
+    ) -> EvolutionRequest {
+        EvolutionRequest {
+            request_id: RequestId::new("request"),
+            tier,
+            target: target(target_tier),
+            stable_commit: stable_commit.map(str::to_string),
+            authorization_ref: "approval-1".to_string(),
+            created_at_millis: 10,
+        }
+    }
+
+    #[test]
+    fn creation_violation_covers_every_branch() {
+        let cases: Vec<(EvolutionRequest, Option<&'static str>)> = vec![
+            (request(EvolutionTier::L1, EvolutionTier::L1, None), None),
+            (request(EvolutionTier::L2, EvolutionTier::L2, None), None),
+            (
+                request(EvolutionTier::L3, EvolutionTier::L3, Some(COMMIT)),
+                None,
+            ),
+            (
+                EvolutionRequest {
+                    request_id: RequestId::new("  "),
+                    ..request(EvolutionTier::L1, EvolutionTier::L1, None)
+                },
+                Some("request_id must not be empty"),
+            ),
+            (
+                EvolutionRequest {
+                    authorization_ref: " \t".to_string(),
+                    ..request(EvolutionTier::L1, EvolutionTier::L1, None)
+                },
+                Some("authorization_ref must not be empty"),
+            ),
+            (
+                request(EvolutionTier::L1, EvolutionTier::L3, None),
+                Some("target does not match the request tier"),
+            ),
+            (
+                request(EvolutionTier::L3, EvolutionTier::L1, Some(COMMIT)),
+                Some("target does not match the request tier"),
+            ),
+            (
+                request(EvolutionTier::L3, EvolutionTier::L3, None),
+                Some("L3 requests require stable_commit"),
+            ),
+            (
+                request(EvolutionTier::L1, EvolutionTier::L1, Some(COMMIT)),
+                Some("stable_commit is only allowed for L3 requests"),
+            ),
+            (
+                request(EvolutionTier::L2, EvolutionTier::L2, Some(COMMIT)),
+                Some("stable_commit is only allowed for L3 requests"),
+            ),
+            (
+                request(
+                    EvolutionTier::L3,
+                    EvolutionTier::L3,
+                    Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+                ),
+                Some("stable_commit must be 40 hex characters"),
+            ),
+            (
+                request(
+                    EvolutionTier::L3,
+                    EvolutionTier::L3,
+                    Some("0123456789ABCDEF0123456789ABCDEF01234567"),
+                ),
+                Some("stable_commit must be 40 hex characters"),
+            ),
+            (
+                request(EvolutionTier::L3, EvolutionTier::L3, Some("abc")),
+                Some("stable_commit must be 40 hex characters"),
+            ),
+        ];
+        for (index, (candidate, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(candidate.creation_violation(), expected, "case {index}");
+        }
+    }
 }

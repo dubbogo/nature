@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use crate::contracts::errors::StorageError;
 use crate::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionRequest, EvolutionStatus,
-    EvolutionTarget, EvolutionTier, RequestId,
+    EvolutionTarget, EvolutionTier, RequestId, is_sha256_hex,
 };
 use crate::kernel::json_digest::canonical_json;
 
@@ -122,25 +122,13 @@ impl EvolutionRepository for SqliteEvolutionRepository {
         }
         let request_id = request.request_id.clone();
         let mut tx = begin_immediate(&self.pool).await?;
-        let existing = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM evolution_requests WHERE request_id = ?",
-        )
-        .bind(request_id.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(busy_as_conflict)?;
-        if existing != 0 {
-            tx.rollback().await.map_err(busy_as_conflict)?;
-            return Err(StorageError::Conflict {
-                resource: "evolution request id".to_string(),
-            });
-        }
         let target_payload = canonical_payload(&request.target)?;
         let event = EvolutionAuditEvent::RequestCreated {
             tier: request.tier,
             authorization_ref: request.authorization_ref.clone(),
         };
-        // The audit row goes first so a failed request insert must roll it back.
+        // The audit row goes first so a failed request insert must roll it back; a duplicate id
+        // surfaces as the request PRIMARY KEY violation mapped by `write_error`.
         insert_audit(&mut tx, &request_id, &event, request.created_at_millis).await?;
         sqlx::query(
             "INSERT INTO evolution_requests
@@ -250,15 +238,28 @@ impl EvolutionRepository for SqliteEvolutionRepository {
         &self,
         request_id: &RequestId,
         next: EvolutionTier,
+        stable_commit: Option<String>,
         authorization_ref: String,
         at_millis: i64,
     ) -> Result<(), StorageError> {
         if authorization_ref.trim().is_empty() {
             return Err(precondition("tier change requires a new authorization_ref"));
         }
+        let stable_commit = match (next, stable_commit) {
+            (EvolutionTier::L3, Some(commit)) if is_sha256_hex(&commit) => Some(commit),
+            (EvolutionTier::L3, _) => {
+                return Err(precondition(
+                    "escalation to L3 requires a stable_commit of 40 lowercase hex characters",
+                ));
+            }
+            (_, None) => None,
+            (_, Some(_)) => {
+                return Err(precondition("only L3 requests may carry a stable_commit"));
+            }
+        };
         let mut tx = begin_immediate(&self.pool).await?;
-        let stored = sqlx::query_scalar::<_, String>(
-            "SELECT tier FROM evolution_requests WHERE request_id = ?",
+        let stored = sqlx::query_as::<_, (String, String)>(
+            "SELECT tier, status FROM evolution_requests WHERE request_id = ?",
         )
         .bind(request_id.as_str())
         .fetch_optional(&mut *tx)
@@ -268,10 +269,18 @@ impl EvolutionRepository for SqliteEvolutionRepository {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(not_found(request_id));
         };
-        let from = parse_tier(stored)?;
+        let from = parse_tier(stored.0)?;
+        let status = parse_status(stored.1)?;
         if from == next {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(precondition("tier change must select a different tier"));
+        }
+        if status.is_terminal() {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(precondition(format!(
+                "a request in status {} cannot change tier",
+                status.as_str()
+            )));
         }
         let event = match next.cmp(&from) {
             std::cmp::Ordering::Greater => EvolutionAuditEvent::TierEscalated {
@@ -287,10 +296,12 @@ impl EvolutionRepository for SqliteEvolutionRepository {
         };
         sqlx::query(
             "UPDATE evolution_requests
-             SET tier = ?, status = 'AwaitingApproval', authorization_ref = ?, updated_at_millis = ?
+             SET tier = ?, stable_commit = ?, status = 'AwaitingApproval', authorization_ref = ?,
+                 updated_at_millis = ?
              WHERE request_id = ?",
         )
         .bind(next.as_str())
+        .bind(stable_commit.as_deref())
         .bind(authorization_ref.as_str())
         .bind(at_millis)
         .bind(request_id.as_str())
@@ -327,10 +338,12 @@ impl EvolutionRepository for SqliteEvolutionRepository {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{migration_delta_after_second_run, open};
+    use super::super::{begin_immediate, migration_delta_after_second_run, open};
     use super::*;
     use crate::contracts::evolution::EvolutionAuditEvent;
     use tempfile::TempDir;
+
+    const L3_COMMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     async fn pool() -> (TempDir, SqlitePool) {
         let temp = TempDir::new().expect("create temporary directory");
@@ -375,6 +388,31 @@ mod tests {
             .expect("count audit")
     }
 
+    async fn request_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM evolution_requests")
+            .fetch_one(pool)
+            .await
+            .expect("count requests")
+    }
+
+    async fn block_inserts(pool: &SqlitePool, table: &str) {
+        let statement = match table {
+            "evolution_requests" => {
+                "CREATE TRIGGER block_insert BEFORE INSERT ON evolution_requests
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            }
+            "evolution_audit" => {
+                "CREATE TRIGGER block_insert BEFORE INSERT ON evolution_audit
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            }
+            _ => unreachable!("only the two evolution tables are blocked in tests"),
+        };
+        sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect("create blocking trigger");
+    }
+
     #[tokio::test]
     async fn create_and_get_round_trip() {
         let (_temp, pool) = pool().await;
@@ -409,13 +447,7 @@ mod tests {
     #[tokio::test]
     async fn create_rolls_back_audit_when_request_insert_fails() {
         let (_temp, pool) = pool().await;
-        sqlx::query(
-            "CREATE TRIGGER block_request BEFORE INSERT ON evolution_requests
-             BEGIN SELECT RAISE(ABORT, 'blocked'); END",
-        )
-        .execute(&pool)
-        .await
-        .expect("create blocking trigger");
+        block_inserts(&pool, "evolution_requests").await;
         let repository = SqliteEvolutionRepository::new(pool.clone());
         let error = repository
             .create(request("request", EvolutionTier::L1, "approval-1"))
@@ -426,16 +458,51 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(audit_count(&pool).await, 0);
+        assert_eq!(request_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn create_rolls_back_request_when_audit_insert_fails() {
+        let (_temp, pool) = pool().await;
+        block_inserts(&pool, "evolution_audit").await;
+        let repository = SqliteEvolutionRepository::new(pool.clone());
+        let error = repository
+            .create(request("request", EvolutionTier::L1, "approval-1"))
+            .await
+            .expect_err("audit insert is blocked");
+        assert!(
+            matches!(error, StorageError::Unavailable { .. }),
+            "{error:?}"
+        );
+        assert_eq!(request_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn deferred_fk_violation_fails_at_commit() {
+        let (_temp, pool) = pool().await;
+        let mut tx = begin_immediate(&pool).await.expect("begin immediate");
+        insert_audit(
+            &mut tx,
+            &RequestId::new("unknown"),
+            &EvolutionAuditEvent::ValidationStarted { gate: None },
+            10,
+        )
+        .await
+        .expect("the deferred foreign key lets the audit insert succeed");
+        tx.commit()
+            .await
+            .expect_err("the foreign key is checked at commit");
+        assert_eq!(audit_count(&pool).await, 0);
     }
 
     #[tokio::test]
     async fn create_rejects_invalid_requests_and_duplicate_ids_without_writing() {
         let (_temp, pool) = pool().await;
         let repository = SqliteEvolutionRepository::new(pool.clone());
-        let mut mismatched = request("mismatch", EvolutionTier::L1, "approval-1");
-        mismatched.stable_commit = Some("b".repeat(40));
+        let mut l1_with_commit = request("l1-with-commit", EvolutionTier::L1, "approval-1");
+        l1_with_commit.stable_commit = Some(L3_COMMIT.to_string());
         assert!(matches!(
-            repository.create(mismatched).await,
+            repository.create(l1_with_commit).await,
             Err(StorageError::PreconditionFailed { .. })
         ));
         let unauthorized = request("unauthorized", EvolutionTier::L1, "  ");
@@ -540,6 +607,7 @@ mod tests {
                 .change_tier(
                     &created.request_id,
                     EvolutionTier::L3,
+                    Some(L3_COMMIT.to_string()),
                     blank.to_string(),
                     20,
                 )
@@ -554,6 +622,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L1,
+                None,
                 "approval-2".to_string(),
                 20,
             )
@@ -568,6 +637,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn escalation_to_l3_requires_stable_commit() {
+        let (_temp, pool) = pool().await;
+        let repository = SqliteEvolutionRepository::new(pool.clone());
+        let created = request("request", EvolutionTier::L1, "approval-1");
+        repository.create(created.clone()).await.expect("create");
+        let error = repository
+            .change_tier(
+                &created.request_id,
+                EvolutionTier::L3,
+                None,
+                "approval-2".to_string(),
+                20,
+            )
+            .await
+            .expect_err("escalation without a stable commit");
+        assert!(
+            matches!(error, StorageError::PreconditionFailed { .. }),
+            "{error:?}"
+        );
+        let record = repository.get(&created.request_id).await.expect("get");
+        assert_eq!(record.request.tier, EvolutionTier::L1);
+        assert_eq!(record.request.stable_commit, None);
+        assert_eq!(record.status, EvolutionStatus::Requested);
+        assert_eq!(audit_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn deescalation_clears_stable_commit() {
+        let (_temp, pool) = pool().await;
+        let repository = SqliteEvolutionRepository::new(pool.clone());
+        let created = request("request", EvolutionTier::L3, "approval-1");
+        repository.create(created.clone()).await.expect("create");
+        let error = repository
+            .change_tier(
+                &created.request_id,
+                EvolutionTier::L2,
+                Some(L3_COMMIT.to_string()),
+                "approval-2".to_string(),
+                20,
+            )
+            .await
+            .expect_err("a de-escalation must not carry a stable commit");
+        assert!(
+            matches!(error, StorageError::PreconditionFailed { .. }),
+            "{error:?}"
+        );
+        repository
+            .change_tier(
+                &created.request_id,
+                EvolutionTier::L2,
+                None,
+                "approval-2".to_string(),
+                30,
+            )
+            .await
+            .expect("de-escalate");
+        let record = repository.get(&created.request_id).await.expect("get");
+        assert_eq!(record.request.tier, EvolutionTier::L2);
+        assert_eq!(record.request.stable_commit, None);
+        assert_eq!(record.status, EvolutionStatus::AwaitingApproval);
+        assert_eq!(audit_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn tier_change_from_terminal_status_is_rejected() {
+        let (_temp, pool) = pool().await;
+        let repository = SqliteEvolutionRepository::new(pool.clone());
+        let created = request("request", EvolutionTier::L1, "approval-1");
+        repository.create(created.clone()).await.expect("create");
+        for status in [
+            EvolutionStatus::Applied,
+            EvolutionStatus::Rejected,
+            EvolutionStatus::RolledBack,
+        ] {
+            // The pipeline that reaches a terminal status is not wired yet; only the stored
+            // status matters for the guard, so the row is moved directly.
+            sqlx::query("UPDATE evolution_requests SET status = ? WHERE request_id = ?")
+                .bind(status.as_str())
+                .bind(created.request_id.as_str())
+                .execute(&pool)
+                .await
+                .expect("force terminal status");
+            for (next, stable_commit) in [
+                (EvolutionTier::L3, Some(L3_COMMIT.to_string())),
+                (EvolutionTier::L2, None),
+            ] {
+                let error = repository
+                    .change_tier(
+                        &created.request_id,
+                        next,
+                        stable_commit,
+                        "approval-2".to_string(),
+                        20,
+                    )
+                    .await
+                    .expect_err("terminal requests cannot change tier");
+                assert!(
+                    matches!(error, StorageError::PreconditionFailed { .. }),
+                    "{status:?} -> {next:?}: {error:?}"
+                );
+            }
+            let record = repository.get(&created.request_id).await.expect("get");
+            assert_eq!(record.status, status);
+            assert_eq!(record.request.tier, EvolutionTier::L1);
+            assert_eq!(record.request.authorization_ref, "approval-1");
+            assert_eq!(audit_count(&pool).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_change_with_malformed_stable_commit_is_rejected() {
+        let (_temp, pool) = pool().await;
+        let repository = SqliteEvolutionRepository::new(pool.clone());
+        let created = request("request", EvolutionTier::L2, "approval-1");
+        repository.create(created.clone()).await.expect("create");
+        for commit in [
+            "".to_string(),
+            "abc".to_string(),
+            "B".repeat(40),
+            format!("{}0", "b".repeat(40)),
+        ] {
+            let error = repository
+                .change_tier(
+                    &created.request_id,
+                    EvolutionTier::L3,
+                    Some(commit.clone()),
+                    "approval-2".to_string(),
+                    20,
+                )
+                .await
+                .expect_err("malformed stable commit");
+            assert!(
+                matches!(error, StorageError::PreconditionFailed { .. }),
+                "{commit}: {error:?}"
+            );
+        }
+        let record = repository.get(&created.request_id).await.expect("get");
+        assert_eq!(record.request.tier, EvolutionTier::L2);
+        assert_eq!(record.status, EvolutionStatus::Requested);
+        assert_eq!(audit_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
     async fn change_tier_escalates_and_deescalates_with_audit() {
         let (_temp, pool) = pool().await;
         let repository = SqliteEvolutionRepository::new(pool.clone());
@@ -577,6 +789,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L3,
+                Some(L3_COMMIT.to_string()),
                 "approval-2".to_string(),
                 20,
             )
@@ -584,17 +797,22 @@ mod tests {
             .expect("escalate");
         let escalated = repository.get(&created.request_id).await.expect("get");
         assert_eq!(escalated.request.tier, EvolutionTier::L3);
+        assert_eq!(escalated.request.stable_commit.as_deref(), Some(L3_COMMIT));
         assert_eq!(escalated.request.authorization_ref, "approval-2");
         assert_eq!(escalated.status, EvolutionStatus::AwaitingApproval);
         repository
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L2,
+                None,
                 "approval-3".to_string(),
                 30,
             )
             .await
             .expect("deescalate");
+        let deescalated = repository.get(&created.request_id).await.expect("get");
+        assert_eq!(deescalated.status, EvolutionStatus::AwaitingApproval);
+        assert_eq!(deescalated.request.stable_commit, None);
         assert_eq!(
             repository
                 .get(&created.request_id)
