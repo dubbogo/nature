@@ -415,7 +415,7 @@ async fn l2_rejects_disallowed_file_type_or_missing_entry_before_spawn() {
     let request_id = requested(&fixture, "req-exe").await;
     std::fs::write(
         fixture.data_dir.join(TOOL_DIRECTORY).join("helper.exe"),
-        &[0u8, 1],
+        [0u8, 1],
     )
     .unwrap();
 
