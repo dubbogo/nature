@@ -72,8 +72,8 @@ pub struct SourceCursor {
 }
 
 pub enum SourcePoll {
-    Unchanged { cursor: SourceCursor },
-    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool },
+    Unchanged { cursor: SourceCursor, files: Vec<SignalFileState> },
+    Changed { cursor: SourceCursor, entries: Vec<ExternalSignal>, budget_exhausted: bool, files: Vec<SignalFileState> },
 }
 
 #[async_trait]
@@ -251,9 +251,10 @@ CREATE TABLE signal_source_files (
 ) WITHOUT ROWID;
 ```
 
-Port `SignalRepository::commit_poll(source_id, signals, cursor_state)` 在一个
+Port `SignalRepository::commit_poll(source_id, signals, &SignalCommit)` 在一个
 `BEGIN IMMEDIATE` 事务内插入信号（`ON CONFLICT DO NOTHING`）并替换源状态与文件状态，
 返回新插入条数。`resume_after` 随游标在同一事务里写入与清空，所以重启后续扫位置不丢。
+每次提交只负责一个 leg：`(previous resume point, new resume point]`；续扫游标必须严格前进，或以 `None` 表示扫描完成。文件状态仅替换该 leg，多个轮询后仍会收敛到完整文件表。
 信号与游标同事务提交：重启后要么都生效，要么都不生效，不会重复生成
 已确认信号，也不会丢失已写入的信号。查询全部为运行期查询，`.sqlx/` 保持为空，与
 Phase 4 以来的做法一致。
@@ -476,3 +477,5 @@ Phase 20 在本契约之上定义显著度、静默与 Inbox；后续 RFC 可以
   触发的 `workflow_dispatch`（输入 `runner = macos-latest`）并在验收记录里注明运行链接；
   Windows 不在 CI 中，证据来自本机运行并注明。未运行的平台写 `NOT_RUN`，不得写成 PASS。
 - **A12（§6）** “不新增 crate”仅被 A3 的 Windows 例外打破。
+ - **A12（§6）** “不新增 crate”仅被 A3 的 Windows 例外打破。
+ - **A13（§1、§2、§5）** `SourcePoll` 两个变体均携带 `files`；文件表按每次轮询的 leg 替换，续扫游标必须严格前进；提交契约固定为 `SignalCommit` 与 `commit_poll(source_id, signals, &SignalCommit)`。
