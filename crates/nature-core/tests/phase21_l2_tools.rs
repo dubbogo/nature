@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 const TOOL_DIRECTORY: &str = "tools/greeter";
 const ENTRY_POINT: &str = "run.py";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Behavior {
     #[default]
     Pass,
@@ -39,7 +39,7 @@ enum Behavior {
     ExitNonZero,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct SandboxState {
     behavior: Behavior,
     configs: Vec<SandboxConfig>,
@@ -401,7 +401,7 @@ async fn l2_timeout_fails_and_cleans_up_without_registering() {
     assert!(
         fixture
             .validator
-            .register(&request_id, &fixture.registry, "0".repeat(64))
+            .register(&request_id, &fixture.registry, &"0".repeat(64))
             .await
             .is_err()
     );
