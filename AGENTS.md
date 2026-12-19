@@ -50,7 +50,8 @@
 `[workspace.metadata.nature] phase` 为准；本文件不另维护一份清单，避免两处打架。
 
 - Phase 20 已按 #247 → #248 → #249 交付 Quiet Gate、Notice 账本/Dispatcher、Inbox API 与通知 DLP；
-  默认不配置外部通知通道。Phase 21 的契约由 RFC 0268 固定（#221 → PR #268，#262 跟踪）；Phase 22 尚未启动。
+  默认不配置外部通知通道。Phase 21 的契约由 RFC 0268 固定（#221 → PR #268，#262 跟踪）；L2 验证是
+  Docker Sandbox Adapter 唯一允许的生产装配，且仅在 `[evolution]` 已配置时装配（RFC 0268 v2，规格 §14.1 / §17.6）；Phase 22 尚未启动。
 - 当前依赖门禁范围为 Phase 21：根 `Cargo.toml` 的 `phase = 21`、`PHASE_SCOPES` 的 Phase 21 行
   （累计清单与 Phase 19 相同——Phase 21 不新增依赖；Phase 19 行在 Phase 18 之上增加 RFC 0229 A3
   唯一允许的 Windows-only `cap-primitives`）、`PHASE_TARGET_SCOPES` 的 Windows-only 约束、

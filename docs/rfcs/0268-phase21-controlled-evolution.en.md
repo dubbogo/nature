@@ -133,6 +133,14 @@ pub struct EvolutionRequest {
   `SandboxConfig.allow_network = false`, `cpu_count` / `memory_bytes` / `process_limit` come
   from `[evolution.l2]`, wrapped in `tokio::time::timeout(timeout_millis)`. A timeout →
   `Failed` and the container is cleaned up.
+  - Container parameters: the image is the `SandboxConfig` default `nature-sandbox-image` (no
+    config key); the directory under validation is mounted read-write at `/workspace`, with a
+    read-only root filesystem, `no-new-privileges` and `--network none`; the entry point runs
+    under a fixed interpreter chosen by extension (`.py` → `/usr/bin/python3`, `.sh` → `/bin/sh`,
+    `.ps1` → `/usr/bin/pwsh`, `.js` → `/usr/bin/node`). The writable mount is an existing Port
+    capability; the post-validation digest consistency check is its compensating control.
+  - Audit: `ValidationStarted.gate = "l2_sandbox"`; on success `ValidationFinished.detail` records
+    the digest that passed, and registration recomputes the current directory digest and compares it.
 - **unavailable**: `SandboxError::Unavailable` → `Failed`; there is **no** host fallback.
 - **digest consistency**: compute a canonical digest of the directory before validation
   (sorted relative paths + per-file content digest) and again after; a mismatch → `ValidationFinished` records `detail = "tampered"`, the
@@ -224,7 +232,7 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L1 target file | data directory | restored by rollback; never deleted automatically |
 | audit repository commits | data directory | never deleted; rollback appends a revert commit |
 | L2 directory under validation | caller (inside data directory) | cleaned by the caller after the final state |
-| L2 Sandbox container | Sandbox Port | `cleanup` on timeout/failure/completion |
+| L2 Sandbox container | Sandbox Port | `stop` then `cleanup` on timeout/failure/completion; when the Runtime crashes during validation or `create` times out without returning a container ID, the leftover container is not reconciled automatically and the request stays in `Validating` for a human to handle |
 | L2 registry entry | data directory | deleted on revocation |
 | L3 Worktree | Runtime | kept after the final state until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; the patch is committed on the branch so the Worktree is clean; **never** deletes uncommitted content — if the Worktree still has uncommitted changes, cleanup is skipped and `NeedsHumanCheck` is recorded |
 | L3 branch ref `refs/heads/evolution/<request_id>` and the Git-allocated `.git/worktrees/<allocated>` | Runtime | removed together with the Worktree (after `worktree_retention_millis`): `git worktree remove` (removes `.git/worktrees/<allocated>`) then `git branch -D evolution/<request_id>` (removes the ref and its reflog); no other ref is touched |
@@ -297,7 +305,9 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 - Skill discovery and hot-reload for L1 (needs alignment with the Phase 13 memory directory
   layout, separate RFC).
 - Multi-entry signature verification for L2.
+- Read-only mount and naming / startup reconciliation of leftover containers for L2 (needs a `Sandbox` Port extension).
 
 # Amendments
 
 - v1 (2026-12-19): initial proposal.
+- v2 (2026-12-19): the amendment required by spec §14.1 / §17.6: L2 validation is the only sanctioned production assembly of the Docker Sandbox Adapter, and only when `[evolution]` is configured; adds the container parameters, the fixed interpreters, the audit `gate` and digest binding, and the human-handling semantics for leftover containers and requests left in `Validating`.

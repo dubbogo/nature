@@ -111,6 +111,12 @@ pub struct EvolutionRequest {
 - **验证**：通过既有 `Sandbox` Port 执行；`SandboxConfig.allow_network = false`，
   `cpu_count` / `memory_bytes` / `process_limit` 来自 `[evolution.l2]`，外层
   `tokio::time::timeout(timeout_millis)`。超时 → `Failed` 并清理容器。
+  - 容器参数：镜像为 `SandboxConfig` 的默认值 `nature-sandbox-image`（不设配置键）；待验证目录以读写
+    方式挂载为 `/workspace`，根文件系统只读、`no-new-privileges`、`--network none`；入口按扩展名固定
+    解释器（`.py` → `/usr/bin/python3`、`.sh` → `/bin/sh`、`.ps1` → `/usr/bin/pwsh`、`.js` → `/usr/bin/node`）。
+    目录可写是既有 Port 的能力，验证后的摘要一致性是对它的补偿控制。
+  - 审计：`ValidationStarted.gate = "l2_sandbox"`；通过时 `ValidationFinished.detail` 记录通过的目录摘要，
+    注册时重新计算当前目录摘要并与它比较。
 - **不可用**：`SandboxError::Unavailable` → `Failed`；**没有**宿主回退。
 - **摘要一致**：验证前对待验证目录做规范化摘要（相对路径排序 + 每文件内容摘要），
   验证后再算一次；不一致 → `ValidationFinished` 记录 `detail = "tampered"`，请求进入 `NeedsHumanCheck`，不注册。
@@ -192,7 +198,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L1 目标文件 | 数据目录 | 由回滚恢复；不自动删除 |
 | 审计仓库提交 | 数据目录 | 不删除；回滚追加 revert commit |
 | L2 待验证目录 | 请求方（数据目录内） | 请求终态后由调用方清理 |
-| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后 `cleanup` |
+| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后先 `stop` 再 `cleanup`；Runtime 在验证期间崩溃，或 `create` 超时未返回容器 ID 时，遗留容器不做自动对账，请求停留在 `Validating`，由人工处理 |
 | L2 注册条目 | 数据目录 | 撤销删除 |
 | L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；补丁已提交到分支，因此 Worktree 是干净的；**不删除**任何未提交内容——若 Worktree 仍有未提交变更则跳过清理并记 `NeedsHumanCheck` |
 | L3 分支引用 `refs/heads/evolution/<request_id>` 与 Git 分配的 `.git/worktrees/<allocated>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后）：先 `git worktree remove`（删除 `.git/worktrees/<allocated>`），再 `git branch -D evolution/<request_id>`（删除引用及其 reflog）；不触碰其他引用 |
@@ -258,7 +264,9 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 
 - L1 的 Skill 发现与热加载（需要与 Phase 13 Memory 目录布局对齐，另开 RFC）。
 - L2 的多入口签名校验。
+- L2 的只读挂载与遗留容器的命名 / 启动对账（需要扩展 `Sandbox` Port）。
 
 # Amendments
 
 - v1（2026-12-19）：初始提案。
+- v2（2026-12-19）：作为规格 §14.1 / §17.6 所要求的修订，明确 L2 验证是 Docker Sandbox Adapter 唯一允许的生产装配，且以 `[evolution]` 已配置为前提；补充容器参数、固定解释器、审计 `gate` 与摘要绑定、遗留容器与 `Validating` 请求的人工处理语义。
