@@ -8,6 +8,7 @@ pub mod chat_lane;
 pub mod chat_pool;
 pub mod context_manager;
 pub mod evolution_l1;
+pub mod evolution_l3;
 pub mod memory_manager;
 pub mod notice_dispatcher;
 
