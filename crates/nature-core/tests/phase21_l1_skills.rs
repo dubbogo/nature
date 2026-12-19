@@ -77,7 +77,9 @@ async fn new_harness(clock: Arc<TestClock>) -> Harness {
     let repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let skills_dir = data_dir.join("skills");
     let audit = AuditRepo::new(&data_dir, &data_dir.join("evolution-audit")).expect("audit repo");
-    let files = Arc::new(`n        LocalSkillFiles::new(skills_dir.clone(), audit.clone()).expect("skill files"),`n    );
+    let files = Arc::new(
+        LocalSkillFiles::new(skills_dir.clone(), audit.clone()).expect("skill files"),
+    );
     let pipeline = L1SkillPipeline::with_clock(repository.clone(), files, clock.closure());
     Harness {
         _temp: temp,
