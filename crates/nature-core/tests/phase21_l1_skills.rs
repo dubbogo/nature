@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use nature_core::adapters::skills::audit_repo::AuditRepo;
 use nature_core::adapters::skills::l1::{digest_bytes, write_atomic};
+use nature_core::adapters::skills::store::LocalSkillFiles;
 use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::contracts::errors::StorageError;
@@ -46,10 +47,10 @@ impl TestClock {
         Arc::new(move || {
             let call = clock.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let trigger = clock.cancel_on_call.lock().expect("clock trigger").clone();
-            if let Some((at, token)) = trigger {
-                if call == at {
-                    token.cancel();
-                }
+            if let Some((at, token)) = trigger
+                && call == at
+            {
+                token.cancel();
             }
             clock.now.fetch_add(1, Ordering::SeqCst)
         })
@@ -75,12 +76,8 @@ async fn new_harness(clock: Arc<TestClock>) -> Harness {
     let repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let skills_dir = data_dir.join("skills");
     let audit = AuditRepo::new(&data_dir, &data_dir.join("evolution-audit")).expect("audit repo");
-    let pipeline = L1SkillPipeline::with_clock(
-        repository.clone(),
-        skills_dir.clone(),
-        audit.clone(),
-        clock.closure(),
-    );
+    let files = Arc::new(LocalSkillFiles::new(skills_dir.clone(), audit.clone()));
+    let pipeline = L1SkillPipeline::with_clock(repository.clone(), files, clock.closure());
     Harness {
         _temp: temp,
         repository,
@@ -306,7 +303,7 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
         .apply(&RequestId::new("req-1"), first, &CancellationToken::new())
         .await
         .expect("apply");
-    let L1Outcome::Applied { digest, commit } = &applied else {
+    let L1Outcome::Applied { digest, commit } = applied else {
         panic!("{applied:?}")
     };
     assert_eq!(digest, &digest_bytes(first));
@@ -329,7 +326,7 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
         log.lines()
             .next()
             .expect("head line")
-            .ends_with(&format!("l1: skill"))
+            .ends_with("l1: skill")
     );
     assert!(log.lines().next().expect("head line").starts_with(commit));
     let body = git(repo, &["log", "-1", "--format=%b"]);

@@ -27,6 +27,7 @@ use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
 use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
 use crate::adapters::skills::audit_repo::AuditRepo;
+use crate::adapters::skills::store::LocalSkillFiles;
 use crate::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
@@ -300,10 +301,10 @@ async fn build_persistent_with_registry(
                         reason: error.to_string(),
                     },
                 )?;
+            let files = LocalSkillFiles::new(evolution.skills_dir().to_path_buf(), audit_repo);
             Some(Arc::new(L1SkillPipeline::new(
                 evolution_repository.clone(),
-                evolution.skills_dir().to_path_buf(),
-                audit_repo,
+                Arc::new(files),
             )))
         }
         None => None,

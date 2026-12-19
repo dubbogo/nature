@@ -11,8 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::l1::{L1Error, validate_relative_path, validate_slug};
+use super::l1::{write_atomic, validate_relative_path, validate_slug};
 use crate::contracts::evolution::is_sha256_hex;
+use crate::contracts::evolution_l1::SkillFileError;
 
 /// Author recorded on audit commits.
 const AUDIT_AUTHOR_NAME: &str = "nature";
@@ -32,9 +33,9 @@ impl AuditRepo {
     ///
     /// Enforcement point: `repo_dir` must lexically be a strict descendant of `data_dir`,
     /// compared component by component; otherwise no Git command is ever constructed.
-    pub fn new(data_dir: &Path, repo_dir: &Path) -> Result<Self, L1Error> {
+    pub fn new(data_dir: &Path, repo_dir: &Path) -> Result<Self, SkillFileError> {
         if !is_strict_descendant(data_dir, repo_dir) {
-            return Err(L1Error::AuditRepoOutsideDataDir);
+            return Err(SkillFileError::AuditRepoOutsideDataDir);
         }
         Ok(Self {
             repo_dir: repo_dir.to_path_buf(),
@@ -50,12 +51,11 @@ impl AuditRepo {
     ///
     /// The root commit guarantees every L1 commit has a parent, so rollback can always read
     /// the previous content of a Skill file from `<commit>^`.
-    pub fn init(&self) -> Result<(), L1Error> {
+    pub fn init(&self) -> Result<(), SkillFileError> {
         if self.repo_dir.join(".git").exists() {
             return Ok(());
         }
-        fs::create_dir_all(&self.repo_dir)
-            .map_err(|error| L1Error::Write(format!("{:?}", error.kind())))?;
+        fs::create_dir_all(&self.repo_dir).map_err(|error| io_error(&error))?;
         self.git(&["init", "-q"])?;
         self.git(&[
             "-c",
@@ -82,22 +82,16 @@ impl AuditRepo {
         content: &[u8],
         request_id: &str,
         digest: &str,
-    ) -> Result<String, L1Error> {
+    ) -> Result<String, SkillFileError> {
         validate_slug(slug)?;
         let relative = validate_relative_path(relative_path)?;
         let mut file = self.repo_dir.join(slug);
         for component in relative.components() {
             file.push(component);
         }
-        let parent = file
-            .parent()
-            .ok_or(L1Error::InvalidRelativePath)?
-            .to_path_buf();
-        fs::create_dir_all(&parent)
-            .map_err(|error| L1Error::Write(format!("{:?}", error.kind())))?;
         let relative_file = format!("{slug}/{}", relative.to_forward_slash_string());
         // Reuse the atomic writer so a crash never leaves a half-written audit file.
-        super::l1::write_atomic(&file, content, request_id)?;
+        write_atomic(&file, content, request_id)?;
         self.git(&["add", "--", &relative_file])?;
         self.git(&[
             "-c",
@@ -116,15 +110,24 @@ impl AuditRepo {
     }
 
     /// The current `HEAD` commit identifier.
-    pub fn head(&self) -> Result<String, L1Error> {
+    pub fn head(&self) -> Result<String, SkillFileError> {
         let commit = self.git(&["rev-parse", "HEAD"])?;
         let commit = commit.trim().to_string();
         if is_sha256_hex(&commit) {
             Ok(commit)
         } else {
-            Err(L1Error::Write(
+            Err(SkillFileError::Io(
                 "audit repository HEAD is not a commit".to_string(),
             ))
+        }
+    }
+
+    /// The parent of `commit`; the root commit has none.
+    pub fn parent_of(&self, commit: &str) -> Result<Option<String>, SkillFileError> {
+        validate_commit(commit)?;
+        match self.git(&["rev-parse", "--verify", "--quiet", &format!("{commit}^")]) {
+            Ok(parent) => Ok(Some(parent.trim().to_string())),
+            Err(_) => Ok(None),
         }
     }
 
@@ -133,7 +136,7 @@ impl AuditRepo {
         &self,
         commit: &str,
         relative_file: &str,
-    ) -> Result<Option<Vec<u8>>, L1Error> {
+    ) -> Result<Option<Vec<u8>>, SkillFileError> {
         validate_commit(commit)?;
         validate_audit_relative_file(relative_file)?;
         let spec = format!("{commit}:{relative_file}");
@@ -145,20 +148,11 @@ impl AuditRepo {
         self.git_bytes(&["show", &spec]).map(Some)
     }
 
-    /// The parent of `commit`; the root commit has none.
-    pub fn parent_of(&self, commit: &str) -> Result<Option<String>, L1Error> {
-        validate_commit(commit)?;
-        match self.git(&["rev-parse", "--verify", "--quiet", &format!("{commit}^")]) {
-            Ok(parent) => Ok(Some(parent.trim().to_string())),
-            Err(_) => Ok(None),
-        }
-    }
-
     /// Reverts `commit` with `git revert --no-edit` and returns the new `HEAD`.
     ///
     /// Enforcement point: only full 40-hex identifiers are accepted, so no revision range,
     /// option-like string or branch name can reach Git.
-    pub fn revert(&self, commit: &str) -> Result<String, L1Error> {
+    pub fn revert(&self, commit: &str) -> Result<String, SkillFileError> {
         validate_commit(commit)?;
         self.git(&[
             "-c",
@@ -172,12 +166,12 @@ impl AuditRepo {
         self.head()
     }
 
-    fn git(&self, arguments: &[&str]) -> Result<String, L1Error> {
+    fn git(&self, arguments: &[&str]) -> Result<String, SkillFileError> {
         let output = self.git_bytes(arguments)?;
         Ok(String::from_utf8_lossy(&output).to_string())
     }
 
-    fn git_bytes(&self, arguments: &[&str]) -> Result<Vec<u8>, L1Error> {
+    fn git_bytes(&self, arguments: &[&str]) -> Result<Vec<u8>, SkillFileError> {
         let output = Command::new("git")
             .arg("-C")
             .arg(&self.repo_dir)
@@ -194,11 +188,11 @@ impl AuditRepo {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", empty_git_config()?)
             .output()
-            .map_err(|error| L1Error::Write(format!("git unavailable: {:?}", error.kind())))?;
+            .map_err(|error| SkillFileError::Io(format!("git unavailable: {:?}", error.kind())))?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
-            Err(L1Error::Write(sanitize_git_stderr(
+            Err(SkillFileError::Io(sanitize_git_stderr(
                 arguments,
                 &output.stderr,
             )))
@@ -214,21 +208,21 @@ fn is_strict_descendant(base: &Path, candidate: &Path) -> bool {
     }
 }
 
-fn validate_commit(commit: &str) -> Result<(), L1Error> {
+fn validate_commit(commit: &str) -> Result<(), SkillFileError> {
     if is_sha256_hex(commit) {
         Ok(())
     } else {
-        Err(L1Error::Write(
+        Err(SkillFileError::Io(
             "audit commit is not a full identifier".to_string(),
         ))
     }
 }
 
 /// Accepts only `<slug>/<normal segments>` so no revision spec can be smuggled in.
-fn validate_audit_relative_file(relative_file: &str) -> Result<(), L1Error> {
+fn validate_audit_relative_file(relative_file: &str) -> Result<(), SkillFileError> {
     let (slug, rest) = relative_file
         .split_once('/')
-        .ok_or(L1Error::InvalidRelativePath)?;
+        .ok_or(SkillFileError::InvalidRelativePath)?;
     validate_slug(slug)?;
     if validate_relative_path(rest)
         .map(|path| path.to_forward_slash_string() == rest)
@@ -236,7 +230,7 @@ fn validate_audit_relative_file(relative_file: &str) -> Result<(), L1Error> {
     {
         Ok(())
     } else {
-        Err(L1Error::InvalidRelativePath)
+        Err(SkillFileError::InvalidRelativePath)
     }
 }
 
@@ -258,21 +252,65 @@ fn sanitize_git_stderr(arguments: &[&str], stderr: &[u8]) -> String {
     } else {
         "git command failed"
     };
-    format!(
-        "git {} failed: {}",
-        arguments.first().copied().unwrap_or(""),
-        reason
-    )
+    let command = arguments
+        .iter()
+        .copied()
+        .find(|argument| !argument.starts_with('-') && !argument.contains('='))
+        .unwrap_or("");
+    format!("git {command} failed: {reason}")
 }
 
-fn empty_hooks_dir() -> Result<PathBuf, L1Error> {
+fn empty_hooks_dir() -> Result<PathBuf, SkillFileError> {
     let path = std::env::temp_dir().join(format!("nature-audit-hooks-{}", std::process::id()));
-    fs::create_dir_all(&path).map_err(|error| L1Error::Write(format!("{:?}", error.kind())))?;
+    fs::create_dir_all(&path).map_err(|error| io_error(&error))?;
     Ok(path)
 }
 
-fn empty_git_config() -> Result<PathBuf, L1Error> {
+fn empty_git_config() -> Result<PathBuf, SkillFileError> {
     let path = std::env::temp_dir().join(format!("nature-audit-config-{}", std::process::id()));
-    fs::write(&path, []).map_err(|error| L1Error::Write(format!("{:?}", error.kind())))?;
+    fs::write(&path, []).map_err(|error| io_error(&error))?;
     Ok(path)
+}
+
+fn io_error(error: &std::io::Error) -> SkillFileError {
+    SkillFileError::Io(format!("{:?}", error.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_repo_must_be_inside_the_data_dir() {
+        assert!(AuditRepo::new(Path::new("/data"), Path::new("/data/audit")).is_ok());
+        assert_eq!(
+            AuditRepo::new(Path::new("/data"), Path::new("/data")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+        assert_eq!(
+            AuditRepo::new(Path::new("/data"), Path::new("/data-other/audit")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+        assert_eq!(
+            AuditRepo::new(Path::new("/data"), Path::new("/data/../audit")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+    }
+
+    #[test]
+    fn git_stderr_is_reduced_to_a_path_free_code() {
+        let message = sanitize_git_stderr(
+            &["-c", "user.name=nature", "show", "abc:path"],
+            b"fatal: path 'x' exists on disk, but not in 'abc'",
+        );
+        assert_eq!(message, "git show failed: not found");
+    }
+
+    #[test]
+    fn audit_tree_paths_cannot_carry_revision_syntax() {
+        assert_eq!(validate_audit_relative_file("skill/SKILL.md"), Ok(()));
+        for bad in ["SKILL.md", "skill", "skill/../x", "skill/a:b", "/skill/x", "Bad/x"] {
+            assert!(validate_audit_relative_file(bad).is_err(), "{bad}");
+        }
+    }
 }

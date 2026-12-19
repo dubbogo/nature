@@ -9,23 +9,18 @@
 //! changed here. Cancellation is honoured only at checkpoints where nothing has been written,
 //! so a cancelled request never leaves a half-applied Skill or a temporary file behind.
 
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::skills::audit_repo::AuditRepo;
-use crate::adapters::skills::l1::{
-    digest_bytes, digest_file, reject_symlinked_components, resolve_target, validate_relative_path,
-    write_atomic,
-};
 use crate::contracts::errors::StorageError;
 use crate::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRepository, EvolutionStatus, EvolutionTarget, EvolutionTier,
     RequestId,
 };
+use crate::contracts::evolution_l1::{SkillFileError, SkillFilePort};
 
 /// Gate name recorded on every L1 `ValidationStarted` / `ValidationFinished` event.
 pub const L1_GATE: &str = "l1_write";
@@ -42,9 +37,9 @@ pub enum EvolutionL1Error {
     /// The request is not an L1 `Skill` request.
     #[error("request is not an L1 skill request")]
     NotL1SkillRequest,
-    /// The audit repository could not be used.
-    #[error("audit repository: {0}")]
-    Audit(#[from] crate::adapters::skills::l1::L1Error),
+    /// The Skill files or audit repository could not be used.
+    #[error("skill files: {0}")]
+    Files(#[from] SkillFileError),
     /// No `Applied` audit event names the commit to roll back.
     #[error("no applied commit recorded for rollback")]
     MissingAppliedCommit,
@@ -82,11 +77,10 @@ pub enum L1Outcome {
     Cancelled,
 }
 
-/// Runs L1 Skill requests against the evolution ledger and the audit repository.
+/// Runs L1 Skill requests against the evolution ledger and the Skill file Port.
 pub struct L1SkillPipeline {
     repository: Arc<dyn EvolutionRepository>,
-    skills_dir: PathBuf,
-    audit: AuditRepo,
+    files: Arc<dyn SkillFilePort>,
     clock: Clock,
 }
 
@@ -94,32 +88,25 @@ impl std::fmt::Debug for L1SkillPipeline {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("L1SkillPipeline")
-            .field("audit", &self.audit)
             .finish_non_exhaustive()
     }
 }
 
 impl L1SkillPipeline {
     /// Uses the system clock for audit timestamps.
-    pub fn new(
-        repository: Arc<dyn EvolutionRepository>,
-        skills_dir: PathBuf,
-        audit: AuditRepo,
-    ) -> Self {
-        Self::with_clock(repository, skills_dir, audit, Arc::new(system_epoch_millis))
+    pub fn new(repository: Arc<dyn EvolutionRepository>, files: Arc<dyn SkillFilePort>) -> Self {
+        Self::with_clock(repository, files, Arc::new(system_epoch_millis))
     }
 
     /// Builds the pipeline with an injected clock.
     pub fn with_clock(
         repository: Arc<dyn EvolutionRepository>,
-        skills_dir: PathBuf,
-        audit: AuditRepo,
+        files: Arc<dyn SkillFilePort>,
         clock: Clock,
     ) -> Self {
         Self {
             repository,
-            skills_dir,
-            audit,
+            files,
             clock,
         }
     }
@@ -157,48 +144,52 @@ impl L1SkillPipeline {
         )
         .await?;
 
-        let target = match self.validate(&slug, &relative_path, content, &declared_digest) {
-            Ok(target) => target,
-            Err(reason) => {
-                self.reject(request_id, &reason).await?;
-                return Ok(L1Outcome::Rejected { reason });
-            }
-        };
+        let expected = digest_bytes(content);
+        let validation = self
+            .files
+            .validate(&slug, &relative_path)
+            .map_err(|error| error.audit_reason().to_string())
+            .and_then(|()| {
+                if expected == declared_digest {
+                    Ok(())
+                } else {
+                    Err("content digest mismatch".to_string())
+                }
+            });
+        if let Err(reason) = validation {
+            self.reject(request_id, &reason).await?;
+            return Ok(L1Outcome::Rejected { reason });
+        }
         if cancellation.is_cancelled() {
             self.cancel_from(request_id, EvolutionStatus::Validating)
                 .await?;
             return Ok(L1Outcome::Cancelled);
         }
-        if write_atomic(&target, content, request_id.as_str()).is_err() {
-            self.fail(request_id, "atomic write failed").await?;
-            return Ok(L1Outcome::Failed {
-                reason: "atomic write failed".to_string(),
-            });
-        }
-
-        let expected = digest_bytes(content);
-        let written = match digest_file(&target) {
-            Ok(digest) if digest == expected => digest,
-            outcome => {
-                let reason = if outcome.is_ok() {
-                    "tampered"
-                } else {
-                    "unreadable after write"
-                };
-                self.record(
-                    request_id,
-                    EvolutionStatus::Validating,
-                    EvolutionStatus::NeedsHumanCheck,
-                    EvolutionAuditEvent::NeedsHumanCheck {
-                        reason: reason.to_string(),
-                    },
-                )
-                .await?;
-                return Ok(L1Outcome::NeedsHumanCheck {
-                    reason: reason.to_string(),
+        let written = match self.files.write(&slug, &relative_path, content, request_id.as_str())
+        {
+            Ok(written) => written,
+            Err(_) => {
+                self.fail(request_id, "atomic write failed").await?;
+                return Ok(L1Outcome::Failed {
+                    reason: "atomic write failed".to_string(),
                 });
             }
         };
+        if written != expected {
+            let reason = "tampered";
+            self.record(
+                request_id,
+                EvolutionStatus::Validating,
+                EvolutionStatus::NeedsHumanCheck,
+                EvolutionAuditEvent::NeedsHumanCheck {
+                    reason: reason.to_string(),
+                },
+            )
+            .await?;
+            return Ok(L1Outcome::NeedsHumanCheck {
+                reason: reason.to_string(),
+            });
+        }
         self.record(
             request_id,
             EvolutionStatus::Validating,
@@ -211,8 +202,7 @@ impl L1SkillPipeline {
         )
         .await?;
 
-        self.audit.init()?;
-        let commit = match self.audit.commit_skill_change(
+        let commit = match self.files.audit_commit(
             &slug,
             &relative_path,
             content,
@@ -278,31 +268,21 @@ impl L1SkillPipeline {
             .into_iter()
             .rev()
             .find_map(|event| match event {
-                EvolutionAuditEvent::Applied { digest_or_commit } => Some(digest_or_commit),
+                EvolutionAuditEvent::Applied {
+                    digest_or_commit,
+                } => Some(digest_or_commit),
                 _ => None,
             })
             .ok_or(EvolutionL1Error::MissingAppliedCommit)?;
-        let audit_file = format!(
-            "{slug}/{}",
-            validate_relative_path(&relative_path)
-                .map_err(EvolutionL1Error::Audit)?
-                .to_forward_slash_string()
-        );
-        let previous = match self.audit.parent_of(&applied_commit)? {
-            Some(parent) => self.audit.read_file_at(&parent, &audit_file)?,
-            None => None,
-        };
-        let revert_commit = self.audit.revert(&applied_commit)?;
-        let (target, _) = resolve_target(&self.skills_dir, &slug, &relative_path)
-            .map_err(EvolutionL1Error::Audit)?;
-        let restored = match previous {
-            Some(content) => write_atomic(&target, &content, request_id.as_str()).is_ok(),
-            None => match fs::remove_file(&target) {
-                Ok(()) => true,
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            },
-        };
-        if !restored {
+        let previous = self
+            .files
+            .previous_content(&applied_commit, &slug, &relative_path)?;
+        let revert_commit = self.files.audit_revert(&applied_commit)?;
+        if self
+            .files
+            .restore(&slug, &relative_path, previous.as_deref(), request_id.as_str())
+            .is_err()
+        {
             self.record(
                 request_id,
                 EvolutionStatus::Applied,
@@ -312,9 +292,9 @@ impl L1SkillPipeline {
                 },
             )
             .await?;
-            return Err(EvolutionL1Error::Audit(
-                crate::adapters::skills::l1::L1Error::Write("rollback restore failed".to_string()),
-            ));
+            return Err(EvolutionL1Error::Files(SkillFileError::Io(
+                "rollback restore failed".to_string(),
+            )));
         }
         self.record(
             request_id,
@@ -326,24 +306,6 @@ impl L1SkillPipeline {
         )
         .await?;
         Ok(revert_commit)
-    }
-
-    /// Validates slug, path, link components and the declared digest without writing.
-    fn validate(
-        &self,
-        slug: &str,
-        relative_path: &str,
-        content: &[u8],
-        declared_digest: &str,
-    ) -> Result<PathBuf, String> {
-        let (target, _) = resolve_target(&self.skills_dir, slug, relative_path)
-            .map_err(|error| error.audit_reason().to_string())?;
-        reject_symlinked_components(&self.skills_dir, &target)
-            .map_err(|error| error.audit_reason().to_string())?;
-        if digest_bytes(content) != declared_digest {
-            return Err("content digest mismatch".to_string());
-        }
-        Ok(target)
     }
 
     async fn reject(&self, request_id: &RequestId, reason: &str) -> Result<(), EvolutionL1Error> {
@@ -400,6 +362,13 @@ impl L1SkillPipeline {
             .await?;
         Ok(())
     }
+}
+
+fn digest_bytes(content: &[u8]) -> String {
+    Sha256::digest(content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn system_epoch_millis() -> i64 {
