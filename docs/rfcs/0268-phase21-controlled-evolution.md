@@ -285,8 +285,19 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 3. 用 `docker inspect <id> --format '{{json .Mounts}}' 读取挂载源目录，与账本中停留在 `Validating` 的 L2 请求的目标目录对照，只用于圈定"可能受影响的请求"；多个请求共用同一目录时，无法断言某个容器属于哪个请求，不要按时间就近猜测。
 4. 第 1 步成立时列出的容器全部按遗留容器处理：`docker rm -f <id>` 删除；随后把所有可能受影响的请求记为 `NeedsHumanCheck`（detail = `"interrupted"`），由人工确认目录内容后决定重新请求或 `Rejected`。
 
+# 注册表与账本不一致的人工对账
+
+注册条目与审计账本在一次中断的注册/撤销之后可能不一致（Runtime 在补偿失败时返回
+`RecoveryRequired`；进程在 rename 与账本提交之间停止时不会返回任何值）。Runtime 不自动重放、
+不自动执行孤立条目；由人工按下列步骤处理，每一步都留下审计：
+
+1. 条目存在而请求不是 `Applied`：从 `tools/registry.json` 删除该条目，并把请求记为 `Rejected`。
+2. 请求是 `Applied` 而条目不存在：把请求记为 `NeedsHumanCheck`，由人决定重新注册（重新验证后再
+   注册）或撤销。
+
 # Amendments
 
 - v1（2026-12-19）：初始提案。
 - v2（2026-12-19）：作为规格 §14.1 / §17.6 所要求的修订，明确 L2 验证是 Docker Sandbox Adapter 唯一允许的生产装配，且以 `[evolution]` 已配置为前提；补充容器参数、挂载边界与威胁模型、固定解释器、审计 `gate` 与摘要绑定、遗留容器与 `Validating` 请求的人工处理语义。
 - v3（2026-12-19）：L2 撤销是带审计的状态迁移：删除注册条目并记录 `Applied → RolledBack`，`RolledBack{commit}` 的 `commit` 为被撤销条目的摘要。
+- v4（2026-12-19）：补充「注册表与账本不一致的人工对账」附录：条目无 `Applied` → 删除条目并记 `Rejected`；`Applied` 无条目 → 记 `NeedsHumanCheck` 后重新注册或撤销；不自动重放。

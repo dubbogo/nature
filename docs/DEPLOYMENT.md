@@ -56,7 +56,7 @@ $env:NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 | trusted-host Schema | `GET /api/schema/trusted-host/retention-orchestration` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | 真实认证 / 授权提供方 | — | 否 | 否 | 否 | `NOT_RUN` |
 | TLS 终止、反向代理、公网暴露 | — | 否 | 否 | 否 | `NOT_RUN` |
-| Docker Sandbox | — | 是（RFC 0268 v2） | 是 | 否（仅装配：`[evolution]` 已配置时 Composition 为 `L2ToolValidator` 装配，经 `Composition::evolution_l2()` 访问；无 HTTP 入口、无调用方） | 真实 Docker 集成 `NOT_RUN` |
+| Docker Sandbox | — | 是（RFC 0268 v3） | 是 | 否（仅装配：`[evolution]` 已配置时 Composition 为 `L2ToolValidator` 装配，经 `Composition::evolution_l2()` 访问；无 HTTP 入口、无调用方） | 真实 Docker 集成 `NOT_RUN` |
 
 需要如实说明的边界：
 
