@@ -506,14 +506,17 @@ async fn l2_tampered_after_validation_needs_human_check_and_does_not_register() 
 
 #[tokio::test]
 async fn l2_failed_registration_leaves_no_registry_entry() {
-    // The registry's parent is a regular file: the write cannot succeed.
+    // The registry's parent would be a regular file: the write cannot succeed.
     let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-regfail").await;
     let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
         panic!("validation must pass");
     };
-    std::fs::write(fixture.data_dir.join("tools"), "not a directory").unwrap();
-    let blocked = fixture.data_dir.join("tools").join("registry.json");
+    let blocked = fixture
+        .data_dir
+        .join(TOOL_DIRECTORY)
+        .join(ENTRY_POINT)
+        .join("registry.json");
 
     let error = fixture
         .validator
