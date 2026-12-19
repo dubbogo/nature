@@ -203,7 +203,14 @@ impl AuditRepo {
 /// Git needs `PATH` to resolve its own helpers; Windows additionally needs the profile and
 /// temp variables that `env_clear()` would otherwise remove.
 #[cfg(windows)]
-pub const FORWARDED_ENV_NAMES: [&str; 6] = ["PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"];
+pub const FORWARDED_ENV_NAMES: [&str; 6] = [
+    "PATH",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
 
 /// Parent variables forwarded to Git after `env_clear()` (AGENTS.md invariant 8).
 #[cfg(not(windows))]
@@ -353,12 +360,18 @@ mod tests {
             names,
             [
                 &FORWARDED_ENV_NAMES[..],
-                &["GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"]
+                &[
+                    "GIT_TERMINAL_PROMPT",
+                    "GIT_CONFIG_NOSYSTEM",
+                    "GIT_CONFIG_GLOBAL"
+                ]
             ]
             .concat()
         );
         assert_eq!(
-            environment.iter().find(|(name, _)| name == "GIT_CONFIG_GLOBAL"),
+            environment
+                .iter()
+                .find(|(name, _)| name == "GIT_CONFIG_GLOBAL"),
             Some(&(
                 "GIT_CONFIG_GLOBAL".to_string(),
                 "/repo/.nature/gitconfig".into()

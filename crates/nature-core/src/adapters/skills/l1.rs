@@ -105,7 +105,9 @@ pub fn is_valid_segment(segment: &str) -> bool {
     }
     let base = segment.split('.').next().unwrap_or(segment);
     let base = base.trim_end_matches(' ');
-    let reserved = RESERVED_DEVICE_NAMES.iter().any(|name| base.eq_ignore_ascii_case(name));
+    let reserved = RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|name| base.eq_ignore_ascii_case(name));
     let console = base.eq_ignore_ascii_case("CONIN$") || base.eq_ignore_ascii_case("CONOUT$");
     !reserved && !console
 }

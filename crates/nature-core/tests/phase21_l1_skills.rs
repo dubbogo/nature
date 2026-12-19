@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use nature_core::adapters::skills::audit_repo::AuditRepo;
 use nature_core::adapters::skills::l1::{digest_bytes, write_atomic};
-use nature_core::bootstrap::{Config, build_persistent};
 use nature_core::adapters::skills::store::LocalSkillFiles;
 use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use nature_core::bootstrap::{Config, build_persistent};
 use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRepository, EvolutionRequest, EvolutionStatus, EvolutionTarget,
@@ -77,9 +77,8 @@ async fn new_harness(clock: Arc<TestClock>) -> Harness {
     let repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let skills_dir = data_dir.join("skills");
     let audit = AuditRepo::new(&data_dir, &data_dir.join("evolution-audit")).expect("audit repo");
-    let files = Arc::new(
-        LocalSkillFiles::new(skills_dir.clone(), audit.clone()).expect("skill files"),
-    );
+    let files =
+        Arc::new(LocalSkillFiles::new(skills_dir.clone(), audit.clone()).expect("skill files"));
     let pipeline = L1SkillPipeline::with_clock(repository.clone(), files, clock.closure());
     Harness {
         _temp: temp,
@@ -543,7 +542,11 @@ async fn l1_declared_digest_mismatch_is_rejected_without_write() {
         .expect("create");
     let outcome = harness
         .pipeline
-        .apply(&RequestId::new("digest-mismatch"), content, &CancellationToken::new())
+        .apply(
+            &RequestId::new("digest-mismatch"),
+            content,
+            &CancellationToken::new(),
+        )
         .await
         .expect("apply");
     assert_eq!(
@@ -559,14 +562,13 @@ async fn l1_declared_digest_mismatch_is_rejected_without_write() {
     let events = audit(&harness, "digest-mismatch").await;
     assert!(matches!(
         events.last(),
-        Some(EvolutionAuditEvent::ValidationFinished {
-            passed: false,
-            ..
-        })
+        Some(EvolutionAuditEvent::ValidationFinished { passed: false, .. })
     ));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, EvolutionAuditEvent::Applied { .. })));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, EvolutionAuditEvent::Applied { .. }))
+    );
     assert!(!harness.skills_dir.exists(), "nothing may be written");
     assert!(!harness.audit.repo_dir().exists(), "no audit commit");
 }
@@ -588,7 +590,11 @@ async fn l1_audit_commit_failure_restores_previous_content() {
         .expect("create");
     let outcome = harness
         .pipeline
-        .apply(&RequestId::new("audit-fail"), content, &CancellationToken::new())
+        .apply(
+            &RequestId::new("audit-fail"),
+            content,
+            &CancellationToken::new(),
+        )
         .await
         .expect("apply");
     assert_eq!(
@@ -598,7 +604,10 @@ async fn l1_audit_commit_failure_restores_previous_content() {
         }
     );
     assert_eq!(fs::read(&target).expect("restored"), previous);
-    assert_eq!(status(&harness, "audit-fail").await, EvolutionStatus::Failed);
+    assert_eq!(
+        status(&harness, "audit-fail").await,
+        EvolutionStatus::Failed
+    );
     assert!(matches!(
         audit(&harness, "audit-fail").await.last(),
         Some(EvolutionAuditEvent::Failed { reason }) if reason == "skill written but audit commit failed"
@@ -628,7 +637,10 @@ async fn l1_rollback_with_drifted_content_needs_human_check() {
         .pipeline
         .rollback(&RequestId::new("drift"), &CancellationToken::new())
         .await;
-    assert!(matches!(refused, Err(EvolutionL1Error::ContentDrift)), "{refused:?}");
+    assert!(
+        matches!(refused, Err(EvolutionL1Error::ContentDrift)),
+        "{refused:?}"
+    );
     assert_eq!(
         status(&harness, "drift").await,
         EvolutionStatus::NeedsHumanCheck
@@ -639,7 +651,10 @@ async fn l1_rollback_with_drifted_content_needs_human_check() {
             if reason == "skill content drifted since apply"
     ));
     // Nothing was reverted or overwritten: the drifted file and the audit HEAD stay as is.
-    assert_eq!(fs::read(&target).expect("drifted"), b"edited outside the runtime");
+    assert_eq!(
+        fs::read(&target).expect("drifted"),
+        b"edited outside the runtime"
+    );
     assert_eq!(
         git(harness.audit.repo_dir(), &["rev-parse", "HEAD"]),
         head_before
@@ -670,10 +685,7 @@ async fn composition_with_evolution_boots_and_resolves_paths_under_data_dir() {
     let (composition, _publisher) = build_persistent(&config)
         .await
         .expect("composition with [evolution] must boot");
-    let pipeline = composition
-        .evolution_l1()
-        .expect("l1 pipeline")
-        .clone();
+    let pipeline = composition.evolution_l1().expect("l1 pipeline").clone();
     let repository = composition
         .evolution_repository()
         .expect("evolution repository")

@@ -201,7 +201,12 @@ impl L1SkillPipeline {
             // No audit commit exists yet, so undoing the write keeps disk and ledger consistent.
             if self
                 .files
-                .restore(&slug, &relative_path, previous.as_deref(), request_id.as_str())
+                .restore(
+                    &slug,
+                    &relative_path,
+                    previous.as_deref(),
+                    request_id.as_str(),
+                )
                 .is_err()
             {
                 self.record(
@@ -209,7 +214,8 @@ impl L1SkillPipeline {
                     EvolutionStatus::Validating,
                     EvolutionStatus::NeedsHumanCheck,
                     EvolutionAuditEvent::NeedsHumanCheck {
-                        reason: "ledger write failed and the skill could not be restored".to_string(),
+                        reason: "ledger write failed and the skill could not be restored"
+                            .to_string(),
                     },
                 )
                 .await?;
