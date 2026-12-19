@@ -251,12 +251,18 @@ impl EvolutionRepository for SqliteEvolutionRepository {
         &self,
         request_id: &RequestId,
         next: EvolutionTier,
+        target: EvolutionTarget,
         stable_commit: Option<String>,
         authorization_ref: String,
         at_millis: i64,
     ) -> Result<(), StorageError> {
         if authorization_ref.trim().is_empty() {
             return Err(precondition("tier change requires a new authorization_ref"));
+        }
+        if target.tier() != next {
+            return Err(precondition(
+                "tier change requires a target of the new tier",
+            ));
         }
         let stable_commit = match (next, stable_commit) {
             (EvolutionTier::L3, Some(commit)) if is_sha256_hex(&commit) => Some(commit),
@@ -313,11 +319,13 @@ impl EvolutionRepository for SqliteEvolutionRepository {
         };
         sqlx::query(
             "UPDATE evolution_requests
-             SET tier = ?, stable_commit = ?, status = 'AwaitingApproval', authorization_ref = ?,
-                 updated_at_millis = ?
+             SET tier = ?, target_kind = ?, target_payload = ?, stable_commit = ?,
+                 status = 'AwaitingApproval', authorization_ref = ?, updated_at_millis = ?
              WHERE request_id = ?",
         )
         .bind(next.as_str())
+        .bind(target.kind())
+        .bind(canonical_payload(&target)?)
         .bind(stable_commit.as_deref())
         .bind(authorization_ref.as_str())
         .bind(at_millis)
@@ -373,8 +381,8 @@ mod tests {
         (temp, pool)
     }
 
-    fn request(id: &str, tier: EvolutionTier, authorization_ref: &str) -> EvolutionRequest {
-        let target = match tier {
+    fn target(tier: EvolutionTier) -> EvolutionTarget {
+        match tier {
             EvolutionTier::L1 => EvolutionTarget::Skill {
                 slug: "slug".to_string(),
                 relative_path: "SKILL.md".to_string(),
@@ -387,11 +395,14 @@ mod tests {
             EvolutionTier::L3 => EvolutionTarget::CorePatch {
                 paths: vec!["crates/nature-core/src/runtime/mod.rs".to_string()],
             },
-        };
+        }
+    }
+
+    fn request(id: &str, tier: EvolutionTier, authorization_ref: &str) -> EvolutionRequest {
         EvolutionRequest {
             request_id: RequestId::new(id),
             tier,
-            target,
+            target: target(tier),
             stable_commit: (tier == EvolutionTier::L3).then(|| "b".repeat(40)),
             authorization_ref: authorization_ref.to_string(),
             created_at_millis: 10,
@@ -624,6 +635,7 @@ mod tests {
                 .change_tier(
                     &created.request_id,
                     EvolutionTier::L3,
+                    target(EvolutionTier::L3),
                     Some(L3_COMMIT.to_string()),
                     blank.to_string(),
                     20,
@@ -639,6 +651,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L1,
+                target(EvolutionTier::L1),
                 None,
                 "approval-2".to_string(),
                 20,
@@ -650,6 +663,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L3,
+                target(EvolutionTier::L3),
                 Some(L3_COMMIT.to_string()),
                 "approval-1".to_string(),
                 20,
@@ -675,6 +689,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L3,
+                target(EvolutionTier::L3),
                 None,
                 "approval-2".to_string(),
                 20,
@@ -702,6 +717,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L2,
+                target(EvolutionTier::L2),
                 Some(L3_COMMIT.to_string()),
                 "approval-2".to_string(),
                 20,
@@ -716,6 +732,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L2,
+                target(EvolutionTier::L2),
                 None,
                 "approval-2".to_string(),
                 30,
@@ -756,6 +773,7 @@ mod tests {
                     .change_tier(
                         &created.request_id,
                         next,
+                        target(next),
                         stable_commit,
                         "approval-2".to_string(),
                         20,
@@ -791,6 +809,7 @@ mod tests {
                 .change_tier(
                     &created.request_id,
                     EvolutionTier::L3,
+                    target(EvolutionTier::L3),
                     Some(commit.clone()),
                     "approval-2".to_string(),
                     20,
@@ -818,6 +837,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L3,
+                target(EvolutionTier::L3),
                 Some(L3_COMMIT.to_string()),
                 "approval-2".to_string(),
                 20,
@@ -833,6 +853,7 @@ mod tests {
             .change_tier(
                 &created.request_id,
                 EvolutionTier::L2,
+                target(EvolutionTier::L2),
                 None,
                 "approval-3".to_string(),
                 30,
@@ -872,6 +893,30 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn change_tier_with_a_foreign_target_is_rejected_before_writing() {
+        let (_temp, pool) = pool().await;
+        let repository = SqliteEvolutionRepository::new(pool.clone());
+        let created = request("request", EvolutionTier::L1, "approval-1");
+        repository.create(created.clone()).await.expect("create");
+        let error = repository
+            .change_tier(
+                &created.request_id,
+                EvolutionTier::L3,
+                target(EvolutionTier::L1),
+                Some(L3_COMMIT.to_string()),
+                "approval-2".to_string(),
+                20,
+            )
+            .await
+            .expect_err("foreign target");
+        assert!(matches!(error, StorageError::PreconditionFailed { .. }));
+        let record = repository.get(&created.request_id).await.expect("get");
+        assert_eq!(record.request.tier, EvolutionTier::L1);
+        assert_eq!(record.status, EvolutionStatus::Requested);
+        assert_eq!(audit_count(&pool).await, 1);
     }
 
     #[tokio::test]

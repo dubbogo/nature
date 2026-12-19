@@ -369,12 +369,15 @@ pub trait EvolutionRepository: Send + Sync {
     /// - A request in a terminal status (`Applied`, `Rejected`, `RolledBack`) cannot change tier.
     /// - Escalation to L3 requires a `stable_commit` of exactly 40 lowercase hex characters
     ///   (RFC 0268 section 1); it is stored on the row.
+    /// - `target` must belong to `next`; it replaces the stored payload, because a request
+    ///   promoted to L3 has to carry the `CorePatch` its pipeline applies.
     /// - Any other tier must be called with `None`; the stored `stable_commit` is cleared, since
     /// only L3 requests may carry one.
     async fn change_tier(
         &self,
         request_id: &RequestId,
         next: EvolutionTier,
+        target: EvolutionTarget,
         stable_commit: Option<String>,
         authorization_ref: String,
         at_millis: i64,
