@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- **Phase 0～19 已完成；Phase 20 已实施并验收，验收以 #249 关闭评论为准**。仓库不保留阶段报告文件，
+- **Phase 0～19 已完成；Phase 20 已实施并验收，验收以 #249 关闭评论为准；Phase 21 按 #221 → #262 → #263 → #264/#265 → #266 推进，状态以各 Issue 关闭评论为准**。仓库不保留阶段报告文件，
   验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
   阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
   `docs/PROJECT_SPEC.md` §16～§17 为准。
@@ -44,18 +44,19 @@
 9. **权限强制点**：任何高风险工具调用都必须经过 Permission Handler；不得有绕过路径。Prompt、manifest、单独进程都不是安全边界。
 10. **取消传播**：从 Phase 1 起统一使用 `CancellationToken`，传播到所有长生命周期异步流程（ACP 子进程、ModelProvider 请求与流式响应、Tool Loop、Session 生命周期），并定义取消时的资源清理顺序。Phase 0 不要求实现该机制。
 
-## 阶段边界（Phase 20 已验收，Phase 21 待授权）
+## 阶段边界（Phase 20 已验收，Phase 21 进行中）
 
 阶段目标与交付物以规格 §16 为准，依赖允许清单以根 `Cargo.toml` 的
 `[workspace.metadata.nature] phase` 为准；本文件不另维护一份清单，避免两处打架。
 
 - Phase 20 已按 #247 → #248 → #249 交付 Quiet Gate、Notice 账本/Dispatcher、Inbox API 与通知 DLP；
-  默认不配置外部通知通道，未启动 Phase 21～22。Phase 21 必须先由 #221 固定契约并获得单独授权。
-- 当前依赖门禁范围保持 Phase 19：根 `Cargo.toml` 的 `phase = 19`、`PHASE_SCOPES` 的 Phase 19 行
-  （在 Phase 18 累计清单上增加 RFC 0229 A3 唯一允许的 Windows-only `cap-primitives`）、
-  `PHASE_TARGET_SCOPES` 的 Windows-only 约束、`v51_phase19_allowlist` /
-  `v52_phase19_denied` / `v53_phase19_windows_only_denied` / `v54_phase19_cap_std_denied`
-  语料与规格 §15.2/§16 已对齐。Phase 20 未新增依赖，因此不提升该相位；后续阶段引入新依赖时同理按规扩展。
+  默认不配置外部通知通道。Phase 21 的契约由 RFC 0268 固定（#221 → PR #268，#262 跟踪）；Phase 22 尚未启动。
+- 当前依赖门禁范围为 Phase 21：根 `Cargo.toml` 的 `phase = 21`、`PHASE_SCOPES` 的 Phase 21 行
+  （累计清单与 Phase 19 相同——Phase 21 不新增依赖；Phase 19 行在 Phase 18 之上增加 RFC 0229 A3
+  唯一允许的 Windows-only `cap-primitives`）、`PHASE_TARGET_SCOPES` 的 Windows-only 约束、
+  `v51_phase19_allowlist` / `v52_phase19_denied` / `v53_phase19_windows_only_denied` /
+  `v54_phase19_cap_std_denied` / `v55_phase21_allowlist` / `v56_phase21_denied`
+  语料与规格 §15.2/§16 已对齐。后续阶段引入新依赖时同理按规扩展。
 - `uuid` 仅当领域 ID 类型、接口签名或测试确实需要生成/表示 UUID 时引入，不得为预占位而添加；各阶段的完整允许清单在 `tools/archcheck` 的 `PHASE_SCOPES` 表，与规格 §15.2、§16 一一对应。
 - 不为了实现方便修改规格里的状态机、锁、审批、账本不变量。
 - 前一阶段验收未通过，不得进入下一阶段；验收证据以对应 Issue 的关闭评论为准。
@@ -95,8 +96,8 @@
 
 - 唯一阶段事实来源是根 `Cargo.toml` 的 `[workspace.metadata.nature] phase`；`tools/archcheck` 的 `PHASE_SCOPES` 表按阶段给出**累积**的依赖与 dev-dependency 清单。
 - 缺键 = Phase 0（最严的那一行）：漏写或写回退只会让门禁更严，不会放行后续阶段的依赖。
-- 当前门禁实现的取值范围只到 Phase 19；后续阶段引入该阶段依赖时，必须在同一前置 PR 中扩展
-  允许范围和累计清单。Phase 20 无新依赖，故保持 Phase 19。非整数或超出已实现范围都以 `exit 1` 失败，并打印允许集合。
+- 当前门禁实现的取值范围只到 Phase 21；后续阶段引入该阶段依赖时，必须在同一前置 PR 中扩展
+  允许范围和累计清单。非整数或超出已实现范围都以 `exit 1` 失败，并打印允许集合。
 - 引入新依赖的动作固定为三处同 PR：根 `Cargo.toml` 的 `phase`、`PHASE_SCOPES` 的对应行、规格 §15.2「引入阶段」列/§16 交付物。
 - 现有语料 `v28_phase1_allowlist`、`v29_phase1_denied`、`v30_phase_undefined`、`v31_phase_not_integer` 分别钉住「放行」「拒绝」「越界阶段」「非整数阶段」四种行为；`v32_target_dep_denied`、`v33_target_dev_dep_denied`、`v34_build_dep_denied` 钉住三类非顶层依赖表的拒绝，`v35_phase_undeclared` 钉住「未声明阶段回退到 Phase 0」。
 

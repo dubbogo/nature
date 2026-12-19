@@ -64,6 +64,7 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 - [0205-phase17-trusted-host-audit-http-transport.md](0205-phase17-trusted-host-audit-http-transport.md)：Phase 17 可信宿主审计 HTTP 传输边界。
 - [0229-phase19-zero-token-signal-ingestion.md](0229-phase19-zero-token-signal-ingestion.md)：Phase 19 0-Token 目录与 Feed 信号感知契约。
 - [246-phase20-quiet-proactivity-notice-delivery.md](246-phase20-quiet-proactivity-notice-delivery.md)：Phase 20 静默优先显著度门控与崩溃安全 Notice 投递契约。
+- [0268-phase21-controlled-evolution.md](0268-phase21-controlled-evolution.md)：Phase 21 受控能力进化 L1/L2/L3 契约。
 
 ## 公开内容与引用
 

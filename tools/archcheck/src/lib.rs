@@ -821,6 +821,47 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "cargo-nextest",
         ],
     },
+    PhaseScope {
+        phase: 21,
+        // Phase 21 (Controlled Evolution) introduces no dependency: it reuses the Worktree,
+        // Sandbox and approval contracts already allowed above. The row exists so that
+        // `phase = 21` is a declared phase; its cumulative set is identical to Phase 19, and the
+        // Windows-only restriction on `cap-primitives` still comes from `PHASE_TARGET_SCOPES`.
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+            "getrandom",
+            "sqlx",
+            "sha2",
+            "axum",
+            "futures-util",
+            "tokio-stream",
+            "cargo-nextest",
+            "cap-primitives",
+        ],
+        dev_deps: &[
+            "serde_json",
+            "tempfile",
+            "tokio",
+            "async-trait",
+            "http-body-util",
+            "tower",
+            "futures-util",
+            "tokio-stream",
+            "cargo-nextest",
+        ],
+    },
 ];
 
 /// Phase declared in `[workspace.metadata.nature] phase`, or Phase 0 when the key is absent.

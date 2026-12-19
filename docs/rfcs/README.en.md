@@ -83,6 +83,7 @@ above without an RFC, maintainers may require one before review continues.
 - [0205-phase17-trusted-host-audit-http-transport.en.md](0205-phase17-trusted-host-audit-http-transport.en.md): Phase 17 trusted-host audit HTTP transport boundary.
 - [0229-phase19-zero-token-signal-ingestion.en.md](0229-phase19-zero-token-signal-ingestion.en.md): Phase 19 zero-token directory and feed signal-ingestion contract.
 - [246-phase20-quiet-proactivity-notice-delivery.en.md](246-phase20-quiet-proactivity-notice-delivery.en.md): Phase 20 quiet-by-default salience gating and crash-safe notice delivery contract.
+- [0268-phase21-controlled-evolution.en.md](0268-phase21-controlled-evolution.en.md): Phase 21 controlled L1/L2/L3 capability evolution contract.
 
 ## Public content and references
 

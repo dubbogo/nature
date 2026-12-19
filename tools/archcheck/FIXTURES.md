@@ -16,6 +16,8 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Phase 8 scope cases `v43`–`v44` recorded on | 2026-12-16 (Operation Ledger review phase, spec §15.2/§16) |
 | Phase 18 scope cases `v49`–`v50` recorded on | 2026-12-17 (Runtime Closure phase, spec §15.2/§16) |
 | Phase 19 scope cases `v51`–`v52` recorded on | 2026-12-18 (0-Token Signal Ingestion phase, RFC 0229, spec §15.2/§16) |
+| Phase 21 scope cases `v55`–`v56` recorded on | 2026-12-19 (Controlled Evolution phase, RFC 0268, spec §15.2/§16) |
+| `v30_phase_undefined` re-recorded on | 2026-12-19 (the allowed-phase list in its message now ends with `21`; same rule, same exit code) |
 | Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
 
 A case's `expected/` files come from one of two sources, marked in the table below:
@@ -110,6 +112,8 @@ tests/fixtures/<case>/
 | `v52_phase19_denied` | spec | `phase = 19` with `tracing-subscriber`: rejected as outside the cumulative Phase 19 allowlist |
 | `v53_phase19_windows_only_denied` | spec | `phase = 19` with `cap-primitives` in unconditional, Unix-target and build-dependency tables: only `[target.'cfg(windows)'.dependencies]` is allowed |
 | `v54_phase19_cap_std_denied` | spec | `phase = 19` with `cap-std`: rejected because A3 selects only `cap-primitives` as the audited Windows abstraction |
+| `v55_phase21_allowlist` | spec | Root manifest declares `phase = 21`: Phase 21 introduces no dependency, so the cumulative set is identical to Phase 19 (including the Windows-only `cap-primitives`) |
+| `v56_phase21_denied` | spec | `phase = 21` with `tracing-subscriber`: rejected as outside the cumulative Phase 21 allowlist |
 
 ## Deltas from the oracle
 
@@ -241,6 +245,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Add `tracing-subscriber` to Phase 19 without a spec dependency entry | `v52_phase19_denied` (exit 1 → 0) |
 | Drop `cap-primitives` from Phase 19 or allow it outside the Windows normal-dependency table | `v51_phase19_allowlist` (exit 0 → 1) or `v53_phase19_windows_only_denied` (exit 1 → 0) |
 | Add `cap-std` to Phase 19 without a spec dependency entry | `v54_phase19_cap_std_denied` (exit 1 → 0) |
+| Drop the Phase 21 row, so `phase = 21` becomes an undefined phase | `v55_phase21_allowlist` (exit 0 → 1) |
+| Add `tracing-subscriber` to Phase 21 without a spec dependency entry | `v56_phase21_denied` (exit 1 → 0) |
 | Always use the newest phase's allowlist instead of the declared one | `v19_second_crate` (stderr differs: `sha2` becomes allowed; the whole corpus unravels from there) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
