@@ -15,8 +15,8 @@ use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::contracts::errors::StorageError;
 use nature_core::contracts::evolution::{
-    EvolutionAuditEvent, EvolutionRepository, EvolutionRequest, EvolutionStatus,
-    EvolutionTarget, EvolutionTier, RequestId,
+    EvolutionAuditEvent, EvolutionRepository, EvolutionRequest, EvolutionStatus, EvolutionTarget,
+    EvolutionTier, RequestId,
 };
 use nature_core::runtime::evolution_l1::{EvolutionL1Error, L1Outcome, L1SkillPipeline};
 use tempfile::TempDir;
@@ -69,7 +69,9 @@ async fn new_harness(clock: Arc<TestClock>) -> Harness {
     let temp = tempfile::tempdir_in(std::env::temp_dir()).expect("tempdir");
     let data_dir = temp.path().to_path_buf();
     let pool = open(&data_dir.join("nature.db")).await.expect("open");
-    migration_delta_after_second_run(&pool).await.expect("migrate");
+    migration_delta_after_second_run(&pool)
+        .await
+        .expect("migrate");
     let repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let skills_dir = data_dir.join("skills");
     let audit = AuditRepo::new(&data_dir, &data_dir.join("evolution-audit")).expect("audit repo");
@@ -184,7 +186,11 @@ async fn l1_rejects_parent_traversal_and_absolute_paths() {
             matches!(outcome, L1Outcome::Rejected { .. }),
             "{id}: {outcome:?}"
         );
-        assert_eq!(status(&harness, id).await, EvolutionStatus::Rejected, "{id}");
+        assert_eq!(
+            status(&harness, id).await,
+            EvolutionStatus::Rejected,
+            "{id}"
+        );
         let events = audit(&harness, id).await;
         assert!(
             matches!(
@@ -202,8 +208,14 @@ async fn l1_rejects_parent_traversal_and_absolute_paths() {
         fs::read(harness.data_dir.join("outside/secret.md")).expect("secret"),
         b"secret"
     );
-    assert!(!harness.skills_dir.exists(), "nothing may be created on rejection");
-    assert!(!harness.audit.repo_dir().exists(), "no audit repo on rejection");
+    assert!(
+        !harness.skills_dir.exists(),
+        "nothing may be created on rejection"
+    );
+    assert!(
+        !harness.audit.repo_dir().exists(),
+        "no audit repo on rejection"
+    );
 }
 
 #[cfg(unix)]
@@ -313,10 +325,18 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
     let repo = harness.audit.repo_dir();
     let log = git(repo, &["log", "--format=%H %s", "-2"]);
     assert_eq!(log.lines().count(), 2, "root commit plus one L1 commit");
-    assert!(log.lines().next().expect("head line").ends_with(&format!("l1: skill")));
+    assert!(
+        log.lines()
+            .next()
+            .expect("head line")
+            .ends_with(&format!("l1: skill"))
+    );
     assert!(log.lines().next().expect("head line").starts_with(commit));
     let body = git(repo, &["log", "-1", "--format=%b"]);
-    assert!(body.contains("req-1") && body.contains(&digest_bytes(first)), "{body}");
+    assert!(
+        body.contains("req-1") && body.contains(&digest_bytes(first)),
+        "{body}"
+    );
     assert_eq!(
         fs::read(repo.join("skill/SKILL.md")).expect("audited copy"),
         first
@@ -348,7 +368,10 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
     ));
     assert_eq!(git(repo, &["rev-parse", "HEAD"]).trim(), revert_commit);
     let subject = git(repo, &["log", "-1", "--format=%s"]);
-    assert!(subject.trim().starts_with("Revert \"l1: skill\""), "{subject}");
+    assert!(
+        subject.trim().starts_with("Revert \"l1: skill\""),
+        "{subject}"
+    );
     assert_eq!(
         fs::read(repo.join("skill/SKILL.md")).expect("audited copy"),
         first
@@ -366,7 +389,10 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
         .pipeline
         .rollback(&RequestId::new("req-1"), &CancellationToken::new())
         .await;
-    assert!(matches!(again, Err(EvolutionL1Error::Storage(StorageError::Conflict { .. }))));
+    assert!(matches!(
+        again,
+        Err(EvolutionL1Error::Storage(StorageError::Conflict { .. }))
+    ));
     assert!(temp_files(&harness.skills_dir).is_empty());
 }
 
@@ -378,10 +404,7 @@ async fn l1_never_writes_outside_skills_dir() {
     fs::create_dir_all(product.join("src")).expect("product src");
     fs::write(product.join("src/lib.rs"), b"// product source").expect("product source");
     let content = b"// overwritten".as_slice();
-    let absolute = product
-        .join("src/lib.rs")
-        .to_string_lossy()
-        .to_string();
+    let absolute = product.join("src/lib.rs").to_string_lossy().to_string();
     let attempts: Vec<(&str, &str, &str)> = vec![
         ("src-via-path", "skill", "../product-checkout/src/lib.rs"),
         ("src-via-slug", "skill/../../product-checkout/src", "lib.rs"),
@@ -414,7 +437,13 @@ async fn l1_never_writes_outside_skills_dir() {
     assert!(!harness.data_dir.join("evolution-audit").exists());
     let mut entries: Vec<String> = fs::read_dir(&harness.data_dir)
         .expect("ls")
-        .map(|entry| entry.expect("entry").file_name().to_string_lossy().to_string())
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
         .collect();
     entries.sort();
     assert_eq!(
@@ -446,7 +475,10 @@ async fn l1_cancelled_between_steps_leaves_no_temp_file() {
         .await
         .expect("apply");
     assert_eq!(outcome, L1Outcome::Cancelled);
-    assert_eq!(status(&harness, "cancel-early").await, EvolutionStatus::Failed);
+    assert_eq!(
+        status(&harness, "cancel-early").await,
+        EvolutionStatus::Failed
+    );
     assert_eq!(
         audit(&harness, "cancel-early").await.last(),
         Some(&EvolutionAuditEvent::Failed {
@@ -471,11 +503,18 @@ async fn l1_cancelled_between_steps_leaves_no_temp_file() {
         .await
         .expect("apply");
     assert_eq!(outcome, L1Outcome::Cancelled);
-    assert_eq!(status(&harness, "cancel-mid").await, EvolutionStatus::Failed);
+    assert_eq!(
+        status(&harness, "cancel-mid").await,
+        EvolutionStatus::Failed
+    );
     let events = audit(&harness, "cancel-mid").await;
     assert!(matches!(
         events.as_slice(),
-        [_, EvolutionAuditEvent::ValidationStarted { .. }, EvolutionAuditEvent::Failed { .. }]
+        [
+            _,
+            EvolutionAuditEvent::ValidationStarted { .. },
+            EvolutionAuditEvent::Failed { .. }
+        ]
     ));
     assert!(!harness.skills_dir.exists(), "no target and no temp file");
     assert!(temp_files(&harness.data_dir).is_empty());

@@ -226,9 +226,7 @@ pub fn write_atomic(target: &Path, content: &[u8], request_id: &str) -> Result<(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(L1Error::InvalidRelativePath)?;
-    let parent = target
-        .parent()
-        .ok_or(L1Error::InvalidRelativePath)?;
+    let parent = target.parent().ok_or(L1Error::InvalidRelativePath)?;
     fs::create_dir_all(parent).map_err(|error| L1Error::Write(sanitize_io(&error)))?;
     reject_symlinked_components(parent, target)?;
     let temp = parent.join(format!(".{name}.tmp-{}", temp_suffix(request_id)));
@@ -312,9 +310,7 @@ mod tests {
             Some(L1Error::InvalidRelativePath)
         );
         assert_eq!(
-            validate_relative_path("./SKILL.md")
-                .unwrap()
-                .components(),
+            validate_relative_path("./SKILL.md").unwrap().components(),
             ["SKILL.md"]
         );
     }

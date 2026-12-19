@@ -129,7 +129,11 @@ impl AuditRepo {
     }
 
     /// Reads one file as stored in `commit`, or `None` when the commit did not contain it.
-    pub fn read_file_at(&self, commit: &str, relative_file: &str) -> Result<Option<Vec<u8>>, L1Error> {
+    pub fn read_file_at(
+        &self,
+        commit: &str,
+        relative_file: &str,
+    ) -> Result<Option<Vec<u8>>, L1Error> {
         validate_commit(commit)?;
         validate_audit_relative_file(relative_file)?;
         let spec = format!("{commit}:{relative_file}");
@@ -205,9 +209,7 @@ impl AuditRepo {
 /// Whether `candidate` is a strict component-wise descendant of `base`.
 fn is_strict_descendant(base: &Path, candidate: &Path) -> bool {
     match (std::path::absolute(base), std::path::absolute(candidate)) {
-        (Ok(base), Ok(candidate)) => {
-            candidate.starts_with(&base) && candidate != base
-        }
+        (Ok(base), Ok(candidate)) => candidate.starts_with(&base) && candidate != base,
         _ => false,
     }
 }
@@ -216,7 +218,9 @@ fn validate_commit(commit: &str) -> Result<(), L1Error> {
     if is_sha256_hex(commit) {
         Ok(())
     } else {
-        Err(L1Error::Write("audit commit is not a full identifier".to_string()))
+        Err(L1Error::Write(
+            "audit commit is not a full identifier".to_string(),
+        ))
     }
 }
 
@@ -254,7 +258,11 @@ fn sanitize_git_stderr(arguments: &[&str], stderr: &[u8]) -> String {
     } else {
         "git command failed"
     };
-    format!("git {} failed: {}", arguments.first().copied().unwrap_or(""), reason)
+    format!(
+        "git {} failed: {}",
+        arguments.first().copied().unwrap_or(""),
+        reason
+    )
 }
 
 fn empty_hooks_dir() -> Result<PathBuf, L1Error> {

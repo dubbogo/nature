@@ -278,9 +278,7 @@ impl L1SkillPipeline {
             .into_iter()
             .rev()
             .find_map(|event| match event {
-                EvolutionAuditEvent::Applied {
-                    digest_or_commit,
-                } => Some(digest_or_commit),
+                EvolutionAuditEvent::Applied { digest_or_commit } => Some(digest_or_commit),
                 _ => None,
             })
             .ok_or(EvolutionL1Error::MissingAppliedCommit)?;

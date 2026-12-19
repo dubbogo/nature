@@ -43,8 +43,8 @@ use crate::contracts::ports::StartupReconciliation;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
-use crate::runtime::notice_dispatcher::{NoticeGate, NoticeMetrics};
 use crate::runtime::evolution_l1::L1SkillPipeline;
+use crate::runtime::notice_dispatcher::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
@@ -295,9 +295,11 @@ async fn build_persistent_with_registry(
     let evolution_l1 = match config.evolution() {
         Some(evolution) => {
             let audit_repo = AuditRepo::new(config.data_dir(), evolution.audit_repo_dir())
-                .map_err(|error| crate::contracts::errors::StorageError::PreconditionFailed {
-                    reason: error.to_string(),
-                })?;
+                .map_err(
+                    |error| crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: error.to_string(),
+                    },
+                )?;
             Some(Arc::new(L1SkillPipeline::new(
                 evolution_repository.clone(),
                 evolution.skills_dir().to_path_buf(),
