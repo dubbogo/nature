@@ -4,6 +4,7 @@
 //! SQLite implementation of the Phase 4 storage primitives.
 
 pub mod approvals;
+pub mod evolution;
 pub mod ledger;
 pub mod memory_fts;
 pub mod notices;

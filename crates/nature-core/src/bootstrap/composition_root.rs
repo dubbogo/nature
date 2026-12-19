@@ -26,6 +26,7 @@ use crate::adapters::http::{ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
 use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
 use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
+use crate::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
 };
@@ -81,6 +82,7 @@ pub struct Composition {
     signal_watcher: Option<Arc<SignalWatcher>>,
     notice_repository: Option<Arc<SqliteNoticeRepository>>,
     notice_metrics: Option<Arc<NoticeMetrics>>,
+    evolution_repository: Option<Arc<SqliteEvolutionRepository>>,
 }
 
 impl Composition {
@@ -183,6 +185,12 @@ impl Composition {
     pub fn notice_metrics(&self) -> Option<&Arc<NoticeMetrics>> {
         self.notice_metrics.as_ref()
     }
+
+    /// Phase 21 append-only evolution ledger, present when persistence is wired. No tier
+    /// pipeline is assembled yet; the configuration is validated at load.
+    pub fn evolution_repository(&self) -> Option<&Arc<SqliteEvolutionRepository>> {
+        self.evolution_repository.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -217,6 +225,7 @@ fn build_with_registry(config: &Config, registry: EngineRegistry) -> Composition
         signal_watcher: None,
         notice_repository: None,
         notice_metrics: None,
+        evolution_repository: None,
     }
 }
 
@@ -272,6 +281,7 @@ async fn build_persistent_with_registry(
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     reconciliation.reconcile_on_startup().await?;
     let notice_repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let recovered_notices = notice_repository
         .reconcile_executing(system_epoch_millis() as i64)
         .await?;
@@ -384,6 +394,7 @@ async fn build_persistent_with_registry(
     composition.signal_watcher = signal_watcher;
     composition.notice_repository = Some(notice_repository);
     composition.notice_metrics = Some(notice_metrics);
+    composition.evolution_repository = Some(evolution_repository);
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);
