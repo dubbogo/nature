@@ -1742,9 +1742,11 @@ L1 是版本与工作区隔离，不是安全沙箱。
 
 L2 是误操作防护边界，不是对抗恶意代码的安全沙箱。
 
-Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，必须先提交 RFC，明确威胁模型、
-生命周期归属、文件系统与网络隔离、CPU / 内存 / 进程数限制、挂载校验、崩溃对账、清理与
-失败语义，并重新评估与 L1 / L2 的关系。当前架构与验收不得默认装配或隐式启用 Docker。
+Docker Sandbox 不属于默认运行时能力，不得默认装配或隐式启用。启用前必须先提交 RFC，明确威胁模型、
+生命周期归属、文件系统与网络隔离、CPU / 内存 / 进程数限制、挂载边界、崩溃遗留处理、清理与
+失败语义，并重新评估与 L1 / L2 的关系。唯一的例外是 Phase 21 的 L2 工具验证：RFC 0268 修订 v2
+完成了上述修订，因此当且仅当 `[evolution]` 已配置时，Composition 可以为 L2 验证管道装配现有
+Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 
 ### 14.2 Worktree 生命周期
 
@@ -1801,7 +1803,7 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 | Runtime Closure | 现有 Tokio / Axum / SQLite | Phase 18（优先复用现有依赖；补齐 Outbox、审批恢复、SSE、监控与 trusted-host 路由的生产装配） |
 | 0-Token Signal Ingestion | 现有 Tokio / Reqwest / SQLite；`cap-primitives 4.0.3`（仅 Windows） | Phase 19（目录与 Feed 信号源；显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs`（Unix 目录源）；按 RFC 0229 A3 唯一新增 Windows 直接依赖 `cap-primitives = "=4.0.3"`，用于句柄相对打开、重解析点拒绝与文件身份读取，`Cargo.lock` 仅随之更新） |
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
-| Controlled Evolution | 现有 Worktree / restricted process / approval contracts | Phase 21（L1/L2/L3；不新增依赖；默认不允许 L3 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
+| Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（L1/L2/L3；不新增依赖；L2 经既有 Docker `Sandbox` Port 验证；默认不允许 L3 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
@@ -2245,7 +2247,7 @@ Phase 20 默认不配置任何外部通知通道；具体通道 Adapter 必须�
 交付：
 
 - L1 Skill：限定数据目录、slug/path 校验、拒绝符号链接、临时文件 + 原子 rename、Git 审计与回滚；不得写产品 `src/`。
-- L2 Tool：文件类型与入口白名单、受限子进程、默认断网、资源/时间上限、验证前后内容摘要一致性、显式注册与撤销。
+- L2 Tool：文件类型与入口白名单、经既有 Docker `Sandbox` Port 的受限容器验证、默认断网（Docker 不可用即 `Failed`，无宿主回退）、资源/时间上限、验证前后内容摘要一致性、显式注册与撤销。
 - L3 Core：独立 Worktree、固定 stable commit、变更路径策略、fmt/clippy/test/archcheck 多重门禁、人工审批；Runtime 无权自动合并默认分支。
 - 不可变监督边界：L3 不得修改 Phase 22 Supervisor 的策略、稳定锚点或回退记录；策略由 archcheck 语料强制。
 - 所有进化请求、验证结果、人工决定和最终状态进入审计；失败或不确定结果不得静默升级等级。
@@ -2399,9 +2401,9 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 - 运行状态监控暴露 Task 状态、队列、Engine、资源与最近错误，不泄露 Prompt、模型输出、凭据或敏感路径。
 - 任务管理 API 支持创建、查询、取消和列表操作，输入校验失败返回明确错误。
 - 任务管理 API 的状态转换必须复用 Task 状态机，不得绕过 FSM 直接写字段。
-- L1 Worktree 与 L2 受限子进程不得被描述或验收为对抗恶意代码的安全沙箱。
-- 不得默认或隐式启用 Docker Sandbox；如未来引入，必须先通过 RFC 修订本规格并进入对应阶段验收。
-- Composition、配置加载和服务启动路径不得装配或自动选择现有 Docker Sandbox Adapter；保留的 Docker 实现只允许作为非装配历史模块，并必须有隔离测试说明其未被生产入口引用。
+- L1 Worktree 与 L2 受限容器不得被描述或验收为对抗恶意代码的安全沙箱。
+- 不得默认或隐式启用 Docker Sandbox；如未来引入，必须先通过 RFC 修订本规格并进入对应阶段验收。Phase 21 的 L2 工具验证是唯一已批准的例外（RFC 0268 修订 v2，见 §14.1）。
+- Composition、配置加载和服务启动路径不得把现有 Docker Sandbox Adapter 提供给 L2 工具验证之外的任何路径，且只有在 `[evolution]` 已配置时才为 L2 装配；必须有隔离测试说明其他生产入口未引用它。
 
 ### 17.7 Phase 7（验收补充）
 
@@ -2588,6 +2590,7 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 
 - L1 路径穿越、符号链接、原子替换失败、Git 审计与回滚测试。
 - L2 默认断网、超时、资源上限、非法文件类型、验证后篡改和注册失败回滚测试。
+- Composition 仅在 `[evolution]` 已配置时为 L2 验证装配 Docker Sandbox Adapter，未配置时不装配；其他生产入口不可达（隔离测试）。
 - L3 stable commit、Worktree 隔离、禁止路径、门禁失败、人工拒绝和未经批准合并拒绝测试。
 - L1/L2 请求不得升级到 L3；等级变化必须产生显式审计并重新请求人工授权。
 - 任何进化路径都不得修改用户源仓库未提交内容或 Phase 22 不可变监督边界。

@@ -110,7 +110,18 @@ pub struct EvolutionRequest {
   白名单内；入口不存在或越界 → `Rejected`。
 - **验证**：通过既有 `Sandbox` Port 执行；`SandboxConfig.allow_network = false`，
   `cpu_count` / `memory_bytes` / `process_limit` 来自 `[evolution.l2]`，外层
-  `tokio::time::timeout(timeout_millis)`。超时 → `Failed` 并清理容器。
+  `tokio::time::timeout(timeout_millis)`。超时 → `Failed` 并清理容器（`create` 尚未返回容器 ID 的情况见 §7）。
+  - 容器参数：镜像为 `SandboxConfig` 的默认值 `nature-sandbox-image`（不设配置键）；待验证目录以读写
+    方式挂载为 `/workspace`，根文件系统只读、`no-new-privileges`、`--network none`；入口按扩展名固定
+    解释器（`.py` → `/usr/bin/python3`、`.sh` → `/bin/sh`、`.ps1` → `/usr/bin/pwsh`、`.js` → `/usr/bin/node`）。
+    镜像由运维提供，必须包含上述四个解释器并支持既有 Adapter 的启动命令 `/bin/sh -c "sleep infinity"`；
+    缺少解释器表现为非零退出码，请求 `Failed`。
+    目录可写是既有 Port 的能力，验证后的摘要一致性是对它的补偿控制。
+  - 挂载边界：待验证目录必须位于 `data_dir` 内；Runtime 在 `create` 之前对请求给出的目录做规范化路径
+    校验，不在 `data_dir` 内 → `Rejected`，不创建容器。威胁模型是误操作与非恶意脚本的越界写入，不是
+    对抗恶意代码；读写挂载的风险由验证前后摘要一致性承担，摘要不一致即不注册。
+  - 审计：`ValidationStarted.gate = "l2_sandbox"`；通过时 `ValidationFinished.detail` 记录通过的目录摘要，
+    注册时重新计算当前目录摘要并与它比较。
 - **不可用**：`SandboxError::Unavailable` → `Failed`；**没有**宿主回退。
 - **摘要一致**：验证前对待验证目录做规范化摘要（相对路径排序 + 每文件内容摘要），
   验证后再算一次；不一致 → `ValidationFinished` 记录 `detail = "tampered"`，请求进入 `NeedsHumanCheck`，不注册。
@@ -149,7 +160,7 @@ pub struct EvolutionRequest {
 |---|---|---|
 | `RequestCreated` | 请求通过校验 | request_id、tier、authorization_ref |
 | `TierEscalated` / `TierDeescalated` | 人工发起等级变化 | 旧/新 tier、**新** authorization_ref |
-| `ValidationStarted` / `ValidationFinished` | L1 写入、L2 验证、L3 门禁与补丁提交 | 结果（含失败门禁名） |
+| `ValidationStarted` / `ValidationFinished` | L1 写入、L2 验证、L3 门禁与补丁提交 | 结果（含失败门禁名）；L2 另含 `gate = "l2_sandbox"` 与通过时的目录摘要 |
 | `AwaitingApproval` / `HumanDecided` | L3 审批 | decision、approver |
 | `Applied` | 终态成功 | 摘要 / commit |
 | `RolledBack` | 回滚完成 | 回滚到的 commit |
@@ -192,7 +203,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L1 目标文件 | 数据目录 | 由回滚恢复；不自动删除 |
 | 审计仓库提交 | 数据目录 | 不删除；回滚追加 revert commit |
 | L2 待验证目录 | 请求方（数据目录内） | 请求终态后由调用方清理 |
-| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后 `cleanup` |
+| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后先 `stop` 再 `cleanup`；Runtime 在验证期间崩溃，或 `create` 超时未返回容器 ID 时，遗留容器不做自动对账，请求停留在 `Validating`，由人工处理（见「遗留容器的人工识别与恢复」） |
 | L2 注册条目 | 数据目录 | 撤销删除 |
 | L3 Worktree | Runtime | 终态后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；补丁已提交到分支，因此 Worktree 是干净的；**不删除**任何未提交内容——若 Worktree 仍有未提交变更则跳过清理并记 `NeedsHumanCheck` |
 | L3 分支引用 `refs/heads/evolution/<request_id>` 与 Git 分配的 `.git/worktrees/<allocated>` | Runtime | 与 Worktree 同步清理（`worktree_retention_millis` 到期后）：先 `git worktree remove`（删除 `.git/worktrees/<allocated>`），再 `git branch -D evolution/<request_id>`（删除引用及其 reflog）；不触碰其他引用 |
@@ -228,6 +239,9 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | 等级变化审计与重新授权 | `tier_change_requires_new_authorization_and_is_audited` |
 | 不改用户源仓库 | `evolution_never_writes_user_source_checkout`（断言：除 `refs/heads/evolution/*`、其 reflog 与 `.git/worktrees/*` 外，源仓库 index、工作区与 `HEAD` 无变化）；`evolution_config_rejects_worktree_root_inside_any_git_worktree`（§6 的 fail-fast 规则） |
 | Phase 22 不可变边界 | `l3_rejects_supervisor_paths_even_if_configured`；archcheck 语料 `v55_phase21_allowlist` / `v56_phase21_denied` 钉住门禁相位 |
+| L2 挂载边界 | `l2_rejects_directory_outside_data_dir_before_sandbox_create` |
+| 注册时重算摘要 | `l2_register_rejects_directory_changed_after_validation` |
+| 仅在 `[evolution]` 已配置时装配 Docker Sandbox Adapter，且其他生产入口不可达 | `composition_assembles_l2_only_when_evolution_is_configured`、`composition_does_not_expose_sandbox_outside_l2` |
 
 # Drawbacks
 
@@ -258,7 +272,19 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 
 - L1 的 Skill 发现与热加载（需要与 Phase 13 Memory 目录布局对齐，另开 RFC）。
 - L2 的多入口签名校验。
+- L2 的只读挂载与遗留容器的命名 / 启动对账（需要扩展 `Sandbox` Port）。
+
+# 遗留容器的人工识别与恢复
+
+既有 Adapter 不给容器命名或打标签，`create` 超时时 Runtime 也拿不到容器 ID，因此遗留容器只能由运维按下述步骤处理：
+
+1. 确认没有 L2 验证在进行（账本中没有状态为 `Validating` 的 L2 请求处于活动验证中，服务日志中没有正在执行的验证）。
+2. `docker ps -a --filter ancestor=nature-sandbox-image` 列出该镜像的全部容器。该镜像在生产中只被 L2 使用，
+   所以第 1 步成立时列出的每个容器都是遗留容器。
+3. 用 `docker inspect <id> --format '{{json .Mounts}}' 读取挂载源目录，与账本中停留在 `Validating` 的 L2 请求的目标目录对照，只用于圈定"可能受影响的请求"；多个请求共用同一目录时，无法断言某个容器属于哪个请求，不要按时间就近猜测。
+4. 第 1 步成立时列出的容器全部按遗留容器处理：`docker rm -f <id>` 删除；随后把所有可能受影响的请求记为 `NeedsHumanCheck`（detail = `"interrupted"`），由人工确认目录内容后决定重新请求或 `Rejected`。
 
 # Amendments
 
 - v1（2026-12-19）：初始提案。
+- v2（2026-12-19）：作为规格 §14.1 / §17.6 所要求的修订，明确 L2 验证是 Docker Sandbox Adapter 唯一允许的生产装配，且以 `[evolution]` 已配置为前提；补充容器参数、挂载边界与威胁模型、固定解释器、审计 `gate` 与摘要绑定、遗留容器与 `Validating` 请求的人工处理语义。
