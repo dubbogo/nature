@@ -26,6 +26,8 @@ use crate::adapters::http::{ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
 use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
 use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
+use crate::adapters::skills::audit_repo::AuditRepo;
+use crate::adapters::skills::store::LocalSkillFiles;
 use crate::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use crate::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
@@ -42,6 +44,7 @@ use crate::contracts::ports::StartupReconciliation;
 use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::runtime::evolution_l1::L1SkillPipeline;
 use crate::runtime::notice_dispatcher::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::outbox_publisher::OutboxPublisher;
@@ -83,6 +86,7 @@ pub struct Composition {
     notice_repository: Option<Arc<SqliteNoticeRepository>>,
     notice_metrics: Option<Arc<NoticeMetrics>>,
     evolution_repository: Option<Arc<SqliteEvolutionRepository>>,
+    evolution_l1: Option<Arc<L1SkillPipeline>>,
 }
 
 impl Composition {
@@ -191,6 +195,12 @@ impl Composition {
     pub fn evolution_repository(&self) -> Option<&Arc<SqliteEvolutionRepository>> {
         self.evolution_repository.as_ref()
     }
+
+    /// Phase 21 L1 Skill pipeline, present when persistence and `[evolution]` are wired.
+    /// L2 and L3 pipelines are not assembled in this phase.
+    pub fn evolution_l1(&self) -> Option<&Arc<L1SkillPipeline>> {
+        self.evolution_l1.as_ref()
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -226,6 +236,7 @@ fn build_with_registry(config: &Config, registry: EngineRegistry) -> Composition
         notice_repository: None,
         notice_metrics: None,
         evolution_repository: None,
+        evolution_l1: None,
     }
 }
 
@@ -282,6 +293,26 @@ async fn build_persistent_with_registry(
     reconciliation.reconcile_on_startup().await?;
     let notice_repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
     let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
+    let evolution_l1 = match config.evolution() {
+        Some(evolution) => {
+            let precondition = |error: crate::contracts::evolution_l1::SkillFileError| {
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: error.to_string(),
+                }
+            };
+            // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6).
+            let data_dir = config.data_dir();
+            let skills_dir = data_dir.join(evolution.skills_dir());
+            let audit_dir = data_dir.join(evolution.audit_repo_dir());
+            let audit_repo = AuditRepo::new(data_dir, &audit_dir).map_err(precondition)?;
+            let files = LocalSkillFiles::new(skills_dir, audit_repo).map_err(precondition)?;
+            Some(Arc::new(L1SkillPipeline::new(
+                evolution_repository.clone(),
+                Arc::new(files),
+            )))
+        }
+        None => None,
+    };
     let recovered_notices = notice_repository
         .reconcile_executing(system_epoch_millis() as i64)
         .await?;
@@ -395,6 +426,7 @@ async fn build_persistent_with_registry(
     composition.notice_repository = Some(notice_repository);
     composition.notice_metrics = Some(notice_metrics);
     composition.evolution_repository = Some(evolution_repository);
+    composition.evolution_l1 = evolution_l1;
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);

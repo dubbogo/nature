@@ -12,5 +12,6 @@ pub mod mcp;
 pub mod memory;
 pub mod sandbox;
 pub mod signals;
+pub mod skills;
 pub mod storage;
 pub mod worktree;
