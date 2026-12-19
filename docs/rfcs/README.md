@@ -55,16 +55,12 @@ RFC 是面向外部读者的永久设计记录，必须**同时提供中文与�
 - [0000_example.md](0000_example.md)：RFC 模板。
 - [0012-dual-engine.md](0012-dual-engine.md)：双引擎适配器。
 - [0093-operation-review.md](0093-operation-review.md)：Operations Ledger 人工核验与 fail-closed 收口。
-- [0126-phase11-retention-execution-outcome-boundary.md](0126-phase11-retention-execution-outcome-boundary.md)：Phase 11 清除执行结果边界。
-- [0127-phase12-host-integration-boundary.md](0127-phase12-host-integration-boundary.md)：Phase 12 可信宿主集成边界。
-- [0128-phase13-durable-host-repository-persistence.md](0128-phase13-durable-host-repository-persistence.md)：Phase 13 宿主仓库持久化边界。
-- [0176-phase14-trusted-host-api-boundary.md](0176-phase14-trusted-host-api-boundary.md)：Phase 14 可信宿主 API 边界。
-- [0185-phase15-trusted-host-http-transport.md](0185-phase15-trusted-host-http-transport.md)：Phase 15 可信宿主 HTTP 传输边界。
-- [0186-phase16-trusted-host-audit-projection.md](0186-phase16-trusted-host-audit-projection.md)：Phase 16 可信宿主审计投影边界。
-- [0205-phase17-trusted-host-audit-http-transport.md](0205-phase17-trusted-host-audit-http-transport.md)：Phase 17 可信宿主审计 HTTP 传输边界。
 - [0229-phase19-zero-token-signal-ingestion.md](0229-phase19-zero-token-signal-ingestion.md)：Phase 19 0-Token 目录与 Feed 信号感知契约。
 - [246-phase20-quiet-proactivity-notice-delivery.md](246-phase20-quiet-proactivity-notice-delivery.md)：Phase 20 静默优先显著度门控与崩溃安全 Notice 投递契约。
 - [0268-phase21-controlled-evolution.md](0268-phase21-controlled-evolution.md)：Phase 21 受控能力进化 L1/L2/L3 契约。
+
+Phase 9～17 的阶段边界不再单独保留 RFC：这些边界已完整落在规格 §16 的阶段交付物与源码中，
+对应的薄边界提案已移除。编号保持连续语义，不复用已删除提案的编号。
 
 ## 公开内容与引用
 

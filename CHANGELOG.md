@@ -10,6 +10,8 @@
   PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中。
 - 删除根目录 `ARCHITECTURE.md` 与 `IMPLEMENTATION_PLAN.md`；分层、门禁与阶段计划统一由
   `AGENTS.md` 与 `docs/PROJECT_SPEC.md` 承载，历史 CHANGELOG 条目中的文件名作为当时记录保留。
+- 删除 Phase 9～17 的 9 份薄边界 RFC（`0100`、`0125`、`0126`、`0127`、`0128`、`0176`、`0185`、
+  `0186`、`0205`，中英各一份）；这些边界已完整落在规格 §16 与源码中，保留的 RFC 索引同步收窄。
 
 ### Added
 

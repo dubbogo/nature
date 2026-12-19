@@ -3,7 +3,7 @@ title: "RFC 0093：Operations Ledger 人工核验与 fail-closed 收口"
 description: "RFC 定义 Phase 8 的人工核验记录、不确定副作用的收口护栏，以及资源释放的事务语义。"
 ---
 
-简体中文 | [English](0000-operation-review.en.md)
+简体中文 | [English](0093-operation-review.en.md)
 
 - Proposal Name: `operation_ledger_human_review`
 - Start Date: 2026-12-16
