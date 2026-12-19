@@ -240,9 +240,10 @@ fn validate_audit_relative_file(relative_file: &str) -> Result<(), L1Error> {
 fn sanitize_git_stderr(arguments: &[&str], stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lowered = text.to_ascii_lowercase();
-    let reason = if lowered.contains("not found") || lowered.contains("does not exist") {
-        "not found"
-    } else if lowered.contains("exists on disk, but not in") {
+    let reason = if lowered.contains("not found")
+        || lowered.contains("does not exist")
+        || lowered.contains("exists on disk, but not in")
+    {
         "not found"
     } else if lowered.contains("not a git repository") {
         "not a git repository"
