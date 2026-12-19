@@ -251,10 +251,13 @@ impl Config {
     }
 
     /// Parses the strict signal-source, quiet-gate and evolution configuration surfaces.
+    ///
+    /// The evolution parser runs first so that an unknown `[evolution…]` table is reported as an
+    /// evolution error by the parser that owns those tables, not by the signal-source parsers.
     pub fn with_signal_sources_toml(mut self, input: &str) -> Result<Self, ConfigError> {
+        self.evolution = evolution_from_toml(input)?;
         self.signal_sources = signal_sources_from_toml(input)?;
         self.quiet_gate = quiet_gate_from_toml(input)?;
-        self.evolution = evolution_from_toml(input)?;
         self.resolve_evolution_paths()?;
         Ok(self)
     }
@@ -333,10 +336,10 @@ impl Config {
             Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
             _ => default_data_dir()?,
         };
-        let (signal_sources, quiet_gate) =
-            signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let evolution =
             signal_sources_file_evolution(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
+        let (signal_sources, quiet_gate) =
+            signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
         let task = std::env::var(ENV_ENGINE_TASK).ok();
         let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
@@ -625,10 +628,15 @@ const FORBIDDEN_L3_PATHS: [&str; 7] = [
 
 /// A configured path is forbidden when it covers a Supervisor path or sits inside one.
 fn covers_forbidden_l3_path(configured: &str) -> bool {
-    let configured = configured.trim_end_matches('/');
-    FORBIDDEN_L3_PATHS
-        .iter()
-        .any(|forbidden| forbidden.starts_with(configured) || configured.contains(forbidden))
+    // Separators and letter case carry no meaning here: the Supervisor paths are compared
+    // lexically on both platforms, so `crates\Nature-Supervisor` is the same path.
+    let configured = configured
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    FORBIDDEN_L3_PATHS.iter().any(|forbidden| {
+        forbidden.starts_with(configured.as_str()) || configured.contains(forbidden)
+    })
 }
 
 /// Makes a path absolute against the current directory when it is relative.
@@ -681,11 +689,15 @@ fn evolution_error(field: &'static str, reason: &'static str) -> ConfigError {
 /// Returns `None` when no evolution table is present. Paths are returned as written and
 /// resolved against the data directory by [`Config::resolve_evolution_paths`].
 pub fn evolution_from_toml(input: &str) -> Result<Option<EvolutionSettings>, ConfigError> {
-    if !input
+    let mut evolution_tables = input
         .lines()
-        .any(|line| is_evolution_table(strip_comment(line).trim()))
-    {
+        .map(|line| strip_comment(line).trim())
+        .filter(|line| line.starts_with("[evolution"));
+    let Some(first_table) = evolution_tables.next() else {
         return Ok(None);
+    };
+    if !is_evolution_table(first_table) || evolution_tables.any(|line| !is_evolution_table(line)) {
+        return Err(evolution_error("table", "unknown evolution table"));
     }
     let mut values: BTreeMap<String, RawValue> = BTreeMap::new();
     let mut allowed_paths = None;
@@ -761,6 +773,18 @@ pub fn evolution_from_toml(input: &str) -> Result<Option<EvolutionSettings>, Con
     )?)
     .map_err(|_| evolution_error("process_limit", "value is too large"))?;
     let timeout_millis = evolution_integer(&mut values, "evolution.l2.timeout_millis")?;
+    if memory_bytes == 0 {
+        return Err(evolution_error(
+            "memory_bytes",
+            "must be a positive integer",
+        ));
+    }
+    if timeout_millis == 0 {
+        return Err(evolution_error(
+            "timeout_millis",
+            "must be a positive integer",
+        ));
+    }
     let stable_commit = evolution_string(&mut values, "evolution.l3.stable_commit")?;
     if !is_sha256_hex(&stable_commit) {
         return Err(evolution_error(
@@ -2027,6 +2051,58 @@ mod evolution_tests {
             invalid(&toml("").replace("timeout_millis = 120000", "timeout_millis = \"soon\"")),
             ConfigError::InvalidEvolutionConfig { field: "value", .. }
         ));
+        for (field, original, replacement) in [
+            (
+                "memory_bytes",
+                "memory_bytes = 268435456",
+                "memory_bytes = 0",
+            ),
+            (
+                "timeout_millis",
+                "timeout_millis = 120000",
+                "timeout_millis = 0",
+            ),
+        ] {
+            let error = invalid(&toml("").replace(original, replacement));
+            assert_eq!(
+                error,
+                ConfigError::InvalidEvolutionConfig {
+                    field,
+                    reason: "must be a positive integer",
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_evolution_subtable_rejected() {
+        for table in [
+            "[evolution.l4]",
+            "[evolution.l2.extra]",
+            "[evolution_extra]",
+        ] {
+            let error = invalid(&format!(
+                "{}\n{table}\nstable_commit = \"{STABLE_COMMIT}\"\n",
+                toml("")
+            ));
+            assert_eq!(
+                error,
+                ConfigError::InvalidEvolutionConfig {
+                    field: "table",
+                    reason: "unknown evolution table",
+                },
+                "{table}"
+            );
+            let error = invalid(&format!("{table}\nx = 1\n{}", toml("")));
+            assert_eq!(
+                error,
+                ConfigError::InvalidEvolutionConfig {
+                    field: "table",
+                    reason: "unknown evolution table",
+                },
+                "{table} first"
+            );
+        }
     }
 
     #[test]
@@ -2054,6 +2130,11 @@ mod evolution_tests {
             "tools/archcheck/tests/fixtures/v60_x",
             "tools/archcheck/tests/fixtures/",
             "x/tools/archcheck/tests/fixtures/v57_y",
+            "crates\\nature-supervisor",
+            "crates\\nature-supervisor\\src\\lib.rs",
+            "Crates/Nature-Supervisor",
+            "CRATES/NATURE-SUPERVISOR/src/lib.rs",
+            "docs/../Crates\\Nature-Supervisor",
         ] {
             let error = invalid(&toml("").replace(
                 "allowed_paths = [\"crates/nature-core/src/runtime/\", 'docs/']",
@@ -2118,6 +2199,26 @@ mod evolution_tests {
                 .expect("evolution settings")
                 .worktree_root(),
             Path::new("worktrees")
+        );
+    }
+
+    #[test]
+    fn data_dir_checkout_cannot_host_workspace_subdirectory() {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::create_dir(data_dir.path().join("workspace")).expect("create workspace dir");
+        std::fs::create_dir(data_dir.path().join(".git")).expect("mark data dir as a checkout");
+        let error = Config::new(data_dir.path())
+            .with_signal_sources_toml(&toml("").replace(
+                "worktree_root = \"worktrees\"",
+                "worktree_root = \"workspace\"",
+            ))
+            .expect_err("the ancestor checkout makes the workspace a Git work tree");
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "worktree_root",
+                reason: "must be outside every Git work tree",
+            }
         );
     }
 }
