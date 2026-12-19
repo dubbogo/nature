@@ -65,6 +65,9 @@ async fn drain<S: AsyncRead + Unpin>(stream: S) {
 #[derive(Debug, Default, Clone)]
 pub struct CargoGateRunner {
     program: Option<PathBuf>,
+    /// Test-only replacement for the gate arguments, so a pinned helper ignores cargo's.
+    #[cfg(test)]
+    arguments: Vec<String>,
 }
 
 impl CargoGateRunner {
@@ -72,6 +75,41 @@ impl CargoGateRunner {
     pub fn with_program(program: impl Into<PathBuf>) -> Self {
         Self {
             program: Some(program.into()),
+            #[cfg(test)]
+            arguments: Vec::new(),
+        }
+    }
+
+    /// Pins the executable and its arguments (tests only).
+    #[cfg(test)]
+    fn with_arguments(program: impl Into<PathBuf>, arguments: &[&str]) -> Self {
+        Self {
+            program: Some(program.into()),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).to_string())
+                .collect(),
+        }
+    }
+
+    /// The gate arguments, or the pinned ones in tests.
+    #[cfg(not(test))]
+    fn arguments(&self, command: &[&'static str]) -> Vec<String> {
+        command[1..]
+            .iter()
+            .map(|argument| (*argument).to_string())
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn arguments(&self, command: &[&'static str]) -> Vec<String> {
+        if self.arguments.is_empty() {
+            command[1..]
+                .iter()
+                .map(|argument| (*argument).to_string())
+                .collect()
+        } else {
+            self.arguments.clone()
         }
     }
 
@@ -99,7 +137,7 @@ impl GateRunner for CargoGateRunner {
             .ok_or_else(|| spawn_error("cargo is not an executable on PATH".to_string()))?;
         let mut process = Command::new(&program);
         process
-            .args(&command[1..])
+            .args(self.arguments(&command))
             .current_dir(worktree)
             .env_clear()
             .stdin(Stdio::null())
@@ -220,18 +258,25 @@ mod tests {
     }
 
     /// A real child that outlives any budget: `ping` on Windows, `sleep` elsewhere.
-    fn long_running_program() -> PathBuf {
+    fn long_running_program() -> CargoGateRunner {
         #[cfg(windows)]
         {
-            std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .expect("SystemRoot")
-                .join("System32")
-                .join("ping.exe")
+            CargoGateRunner::with_arguments(
+                std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .expect("SystemRoot")
+                    .join("System32")
+                    .join("ping.exe"),
+                &["-n", "1000", "127.0.0.1"],
+            )
         }
         #[cfg(not(windows))]
         {
-            resolve_executable("sleep").expect("sleep on PATH")
+            // coreutils `sleep` ignores no arguments, so its 30 s budget is pinned as well.
+            CargoGateRunner::with_arguments(
+                resolve_executable("sleep").expect("sleep on PATH"),
+                &["30"],
+            )
         }
     }
 
@@ -262,7 +307,7 @@ mod tests {
     #[tokio::test]
     async fn a_timed_out_gate_kills_its_child() {
         let started = std::time::Instant::now();
-        let error = CargoGateRunner::with_program(long_running_program())
+        let error = long_running_program()
             .run(
                 L3Gate::Clippy,
                 &std::env::temp_dir(),
@@ -289,7 +334,7 @@ mod tests {
     async fn a_cancelled_gate_is_cancelled_without_waiting() {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
-        let error = CargoGateRunner::with_program(long_running_program())
+        let error = long_running_program()
             .run(L3Gate::Test, &std::env::temp_dir(), 60_000, cancellation)
             .await
             .expect_err("cancelled");
