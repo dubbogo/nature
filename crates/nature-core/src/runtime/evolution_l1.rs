@@ -231,18 +231,6 @@ impl L1SkillPipeline {
                 reason: "tampered".to_string(),
             });
         }
-        self.record(
-            request_id,
-            EvolutionStatus::Validating,
-            EvolutionStatus::Validating,
-            EvolutionAuditEvent::ValidationFinished {
-                gate: Some(L1_GATE.to_string()),
-                passed: true,
-                detail: None,
-            },
-        )
-        .await?;
-
         let commit = match self.files.audit_commit(
             &slug,
             &relative_path,
