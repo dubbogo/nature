@@ -25,8 +25,6 @@ Phase 22 has not started.
 | Item | Location | Status |
 | --- | --- | --- |
 | Project specification (single source of requirements) | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | Final |
-| Architecture and mandatory rules | [ARCHITECTURE.md](ARCHITECTURE.md) | Final |
-| Phase breakdown | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Final |
 | Collaboration and execution rules | [AGENTS.md](AGENTS.md) | Final |
 | Contracts and domain logic | `crates/nature-core/src/` | Delivered in Phase 0 |
 | Engine registry and router | `crates/nature-core/src/adapters/engines/` | Delivered in Phase 1 |
@@ -105,7 +103,6 @@ cargo run --locked --quiet -p nature-archcheck
 
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md): the specification. The authoritative definitions of the state machine, locking, approval, ledger and recovery live here.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deployment, validation, and rollback steps.
-- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md): per-phase scope and current status; phase acceptance evidence is recorded in the closing comments of the corresponding GitHub issues.
 - [AGENTS.md](AGENTS.md): repository collaboration rules, shared by AI hosts and human contributors.
 - [docs/rfcs/](docs/rfcs/README.md): the process and template for substantial design proposals.
 

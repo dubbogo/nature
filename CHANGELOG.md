@@ -8,6 +8,10 @@
 
 - 删除 `docs/PHASE0_REPORT.md`～`docs/PHASE17_REPORT.md` 阶段报告文件；各阶段验收证据（精确 SHA、
   PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中。
+- 删除根目录 `ARCHITECTURE.md` 与 `IMPLEMENTATION_PLAN.md`；分层、门禁与阶段计划统一由
+  `AGENTS.md` 与 `docs/PROJECT_SPEC.md` 承载，历史 CHANGELOG 条目中的文件名作为当时记录保留。
+- 删除 Phase 9～17 的 9 份薄边界 RFC（`0100`、`0125`、`0126`、`0127`、`0128`、`0176`、`0185`、
+  `0186`、`0205`，中英各一份）；这些边界已完整落在规格 §16 与源码中，保留的 RFC 索引同步收窄。
 
 ### Added
 
@@ -329,6 +333,6 @@
 
 - Phase 0 与 Phase 1 已交付，Phase 2 待开工：契约层、Task FSM、EffortRouter、架构门禁、双引擎、
   统一装配点与取消机制已交付。持久化（SQLite）、调度器、资源锁、审批与恢复尚未实现，属于
-  Phase 3～4。阶段进度见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，需求与验收口径见
+  Phase 3～4。阶段进度见 `IMPLEMENTATION_PLAN.md`（后已移除），需求与验收口径见
   [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)，Phase 1 收口证据见
   `docs/PHASE1_REPORT.md`（后已移除）。

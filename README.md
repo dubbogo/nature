@@ -21,8 +21,6 @@ Phase 20 已交付 Quiet Gate、Notice 账本/Dispatcher、Inbox API 与通知 D
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
 | 项目规格（唯一需求事实源） | [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 已定稿 |
-| 架构与强制规则 | [ARCHITECTURE.md](ARCHITECTURE.md) | 已定稿 |
-| 阶段拆解 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | 已定稿 |
 | 协作与执行规则 | [AGENTS.md](AGENTS.md) | 已定稿 |
 | 契约层与领域逻辑 | `crates/nature-core/src/` | Phase 0 已交付 |
 | Engine 注册表与路由器 | `crates/nature-core/src/adapters/engines/` | Phase 1 已交付 |
@@ -100,7 +98,6 @@ cargo run --locked --quiet -p nature-archcheck
 
 - [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)：规格。状态机、锁、审批、账本、恢复的权威定义都在这里。
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：部署、验证与回滚步骤。
-- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)：各阶段范围与当前状态；阶段验收证据记录在对应 GitHub Issue 的关闭评论中。
 - [AGENTS.md](AGENTS.md)：仓库协作规则，AI 宿主与人类贡献者共用。
 - [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
 - [README.en.md](README.en.md)：英文版 README，与本文同步维护。

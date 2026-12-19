@@ -79,11 +79,13 @@ above without an RFC, maintainers may require one before review continues.
 - [0000_example.en.md](0000_example.en.md): RFC template.
 - [0012-dual-engine.en.md](0012-dual-engine.en.md): Dual-engine adapters.
 - [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
-- [0126-phase11-retention-execution-outcome-boundary.en.md](0126-phase11-retention-execution-outcome-boundary.en.md): Phase 11 erasure execution outcome boundary.
-- [0205-phase17-trusted-host-audit-http-transport.en.md](0205-phase17-trusted-host-audit-http-transport.en.md): Phase 17 trusted-host audit HTTP transport boundary.
 - [0229-phase19-zero-token-signal-ingestion.en.md](0229-phase19-zero-token-signal-ingestion.en.md): Phase 19 zero-token directory and feed signal-ingestion contract.
 - [246-phase20-quiet-proactivity-notice-delivery.en.md](246-phase20-quiet-proactivity-notice-delivery.en.md): Phase 20 quiet-by-default salience gating and crash-safe notice delivery contract.
 - [0268-phase21-controlled-evolution.en.md](0268-phase21-controlled-evolution.en.md): Phase 21 controlled L1/L2/L3 capability evolution contract.
+
+Phase 9–17 phase boundaries no longer keep standalone RFCs: those boundaries are fully
+captured by the Phase deliverables in spec §16 and by the source code, so the thin boundary
+proposals were removed. Numbers of removed proposals are not reused.
 
 ## Public content and references
 

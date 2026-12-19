@@ -8,8 +8,7 @@
 
 - **Phase 0～19 已完成；Phase 20 已实施并验收，验收以 #249 关闭评论为准；Phase 21 按 #221 → #262 → #263 → #264/#265 → #266 推进，状态以各 Issue 关闭评论为准**。仓库不保留阶段报告文件，
   验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论，
-  阶段状态见 `IMPLEMENTATION_PLAN.md`；Phase 19～22 的目标与顺序以
-  `docs/PROJECT_SPEC.md` §16～§17 为准。
+  阶段目标与顺序以 `docs/PROJECT_SPEC.md` §16～§17 为准。
 - Phase 19 的契约、SQLite cursor、Feed Adapter、Unix/Windows 目录 Adapter 已交付；#234 已交付
   SignalWatcher、严格 `[[signal_sources]]` 配置与服务装配。Windows 目录 Adapter 由 #239
   收口；按 RFC 0229 A11 分别核实 Linux CI、Windows 本机和 macOS 手动工作流证据。
@@ -23,7 +22,7 @@
 
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
-- 根目录分两类：**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）与**入口三件套**（`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`，与本文件一起构成「改代码前必读」的一层）。
+- 根目录只保留**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`NOTICE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）；本文件与 `docs/PROJECT_SPEC.md` 构成「改代码前必读」的一层，不再维护独立的架构与实施计划文档。
 - `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/DEPLOYMENT.md` 是部署与回滚说明；`docs/rfcs/` 存放重大设计提案。
 - `crates/nature-core/`：单 crate，内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `tools/archcheck/`：架构门禁 crate（二进制 `nature-archcheck`），Phase 0 交付，强制 §3.2 的依赖方向与 §4.6 的 Ports 纯度；扫描范围是 `crates/` 下每个产品 crate（按目录发现，新增 crate 自动纳入）；录制语料与负控在 `tools/archcheck/tests/`，来源见 `tools/archcheck/FIXTURES.md`。工具 crate 不属于产品，禁止被 `crates/` 引用。
