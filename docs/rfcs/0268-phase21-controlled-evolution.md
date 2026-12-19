@@ -127,6 +127,7 @@ pub struct EvolutionRequest {
   验证后再算一次；不一致 → `ValidationFinished` 记录 `detail = "tampered"`，请求进入 `NeedsHumanCheck`，不注册。
 - **注册与撤销**：注册条目写在数据目录内的 `tools/registry.json`（规范化 JSON），
   **只在**验证成功且摘要一致后写入。撤销删除条目。注册失败（例如磁盘错误）不留下条目。
+  撤销：删除注册条目并记录 `Applied → RolledBack`（`RolledBack{digest_or_commit}` 为被撤销的摘要）。
 
 ## 4. L3：Worktree 隔离的核心变更
 
@@ -288,3 +289,4 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 
 - v1（2026-12-19）：初始提案。
 - v2（2026-12-19）：作为规格 §14.1 / §17.6 所要求的修订，明确 L2 验证是 Docker Sandbox Adapter 唯一允许的生产装配，且以 `[evolution]` 已配置为前提；补充容器参数、挂载边界与威胁模型、固定解释器、审计 `gate` 与摘要绑定、遗留容器与 `Validating` 请求的人工处理语义。
+- v3（2026-12-19）：L2 撤销是带审计的状态迁移：删除注册条目并记录 `Applied → RolledBack`，`RolledBack{digest_or_commit}` 为被撤销的摘要。

@@ -49,6 +49,8 @@ struct SandboxState {
     execute_calls: usize,
     stop_calls: usize,
     cleanup_calls: usize,
+    /// Lifecycle calls in order, for example `["create", "start", "execute", "stop", "cleanup"]`.
+    log: Vec<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +71,18 @@ impl FakeSandbox {
     fn with_state(&self) -> SandboxState {
         (*self.state.lock().unwrap()).clone()
     }
+
+    fn record(&self, call: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        state.log.push(call);
+        match call {
+            "start" => state.start_calls += 1,
+            "execute" => state.execute_calls += 1,
+            "stop" => state.stop_calls += 1,
+            "cleanup" => state.cleanup_calls += 1,
+            _ => {}
+        }
+    }
 }
 
 #[async_trait]
@@ -76,6 +90,7 @@ impl Sandbox for FakeSandbox {
     async fn create(&self, config: &SandboxConfig) -> Result<SandboxHandle, SandboxError> {
         let mut state = self.state.lock().unwrap();
         state.create_calls += 1;
+        state.log.push("create");
         state.configs.push(config.clone());
         if state.behavior == Behavior::Unavailable {
             return Err(SandboxError::Unavailable {
@@ -89,7 +104,7 @@ impl Sandbox for FakeSandbox {
     }
 
     async fn start(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
-        self.state.lock().unwrap().start_calls += 1;
+        self.record("start");
         Ok(())
     }
 
@@ -98,6 +113,7 @@ impl Sandbox for FakeSandbox {
         let (behavior, workspace) = {
             let mut state = self.state.lock().unwrap();
             state.execute_calls += 1;
+            state.log.push("execute");
             (
                 state.behavior.clone(),
                 state
@@ -122,12 +138,12 @@ impl Sandbox for FakeSandbox {
     }
 
     async fn stop(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
-        self.state.lock().unwrap().stop_calls += 1;
+        self.record("stop");
         Ok(SandboxCleanupResult::Completed)
     }
 
     async fn cleanup(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
-        self.state.lock().unwrap().cleanup_calls += 1;
+        self.record("cleanup");
         Ok(SandboxCleanupResult::Completed)
     }
 }
@@ -143,6 +159,8 @@ fn exit(code: i32) -> SandboxExecution {
 struct LedgerState {
     records: HashMap<String, EvolutionRecord>,
     audit: HashMap<String, Vec<EvolutionAuditEvent>>,
+    /// Makes the `-> Applied` transition fail, like a ledger outage after the registry write.
+    fail_applied: bool,
 }
 
 #[derive(Clone, Default)]
@@ -157,6 +175,10 @@ impl FakeRepository {
 
     fn audit(&self, request_id: &RequestId) -> Vec<EvolutionAuditEvent> {
         self.state.lock().unwrap().audit[request_id.as_str()].clone()
+    }
+
+    fn fail_applied(&self) {
+        self.state.lock().unwrap().fail_applied = true;
     }
 }
 
@@ -208,6 +230,11 @@ impl EvolutionRepository for FakeRepository {
         _at_millis: i64,
     ) -> Result<(), StorageError> {
         let mut state = self.state.lock().unwrap();
+        if next == EvolutionStatus::Applied && state.fail_applied {
+            return Err(StorageError::Unavailable {
+                reason: "ledger offline".to_string(),
+            });
+        }
         let record =
             state
                 .records
@@ -403,7 +430,7 @@ async fn l2_timeout_fails_and_cleans_up_without_registering() {
     assert!(
         fixture
             .validator
-            .register(&request_id, &fixture.registry, &"0".repeat(64))
+            .register(&request_id, &"0".repeat(64))
             .await
             .is_err()
     );
@@ -499,7 +526,7 @@ async fn l2_tampered_after_validation_needs_human_check_and_does_not_register() 
     assert!(
         fixture
             .validator
-            .register(&request_id, &fixture.registry, &before)
+            .register(&request_id, &before)
             .await
             .is_err()
     );
@@ -514,16 +541,19 @@ async fn l2_failed_registration_leaves_no_registry_entry() {
     let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
         panic!("validation must pass");
     };
-    let blocked = fixture
-        .data_dir
-        .join(TOOL_DIRECTORY)
+    let blocked_relative = Path::new(TOOL_DIRECTORY)
         .join(ENTRY_POINT)
         .join("registry.json");
+    let blocked = fixture.data_dir.join(&blocked_relative);
+    let validator = L2ToolValidator::new(
+        Arc::new(fixture.repository.clone()),
+        Arc::new(fixture.sandbox.clone()),
+        fixture.data_dir.clone(),
+        limits(60_000),
+    )
+    .with_registry_path(&blocked_relative);
 
-    let error = fixture
-        .validator
-        .register(&request_id, &blocked, &digest)
-        .await;
+    let error = validator.register(&request_id, &digest).await;
 
     assert!(matches!(error, Err(L2Error::Io { .. })), "{error:?}");
     assert_no_registry(&blocked);
@@ -541,10 +571,7 @@ async fn l2_failed_registration_leaves_no_registry_entry() {
     std::fs::create_dir_all(fixture.registry.parent().unwrap()).unwrap();
     std::fs::write(&fixture.registry, b"{not json").unwrap();
 
-    let error = fixture
-        .validator
-        .register(&request_id, &fixture.registry, &digest)
-        .await;
+    let error = fixture.validator.register(&request_id, &digest).await;
 
     assert_eq!(error, Err(L2Error::CorruptRegistry));
     assert_eq!(std::fs::read(&fixture.registry).unwrap(), b"{not json");
@@ -586,7 +613,7 @@ async fn l2_register_then_revoke_round_trip() {
 
     fixture
         .validator
-        .register(&request_id, &fixture.registry, &digest)
+        .register(&request_id, &digest)
         .await
         .unwrap();
 
@@ -608,21 +635,24 @@ async fn l2_register_then_revoke_round_trip() {
         })
     );
 
-    fixture
-        .validator
-        .revoke(&request_id, &fixture.registry)
-        .await
-        .unwrap();
+    fixture.validator.revoke(&request_id).await.unwrap();
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::RolledBack
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::RolledBack {
+            commit: digest.clone()
+        })
+    );
     assert_eq!(
         registry_entries(&fixture.registry),
         Vec::<serde_json::Value>::new()
     );
     assert_eq!(
-        fixture
-            .validator
-            .revoke(&request_id, &fixture.registry)
-            .await,
-        Err(L2Error::NotRegistered)
+        fixture.validator.revoke(&request_id).await,
+        Err(L2Error::NotApplied)
     );
 }
 
@@ -644,6 +674,7 @@ async fn l2_rejects_directory_outside_data_dir_before_sandbox_create() {
         ("req-absolute", &outside.to_string_lossy()),
         ("req-dotdot", "tools/../tools/greeter"),
         ("req-data-dir", "."),
+        ("req-colon", "tools:C/greeter"),
     ] {
         let mut request = l2_request(id);
         request.target = EvolutionTarget::Tool {
@@ -685,10 +716,7 @@ async fn l2_register_rejects_directory_changed_after_validation() {
     )
     .unwrap();
 
-    let error = fixture
-        .validator
-        .register(&request_id, &fixture.registry, &digest)
-        .await;
+    let error = fixture.validator.register(&request_id, &digest).await;
 
     assert_eq!(error, Err(L2Error::NotValidated));
     assert_no_registry(&fixture.registry);
@@ -706,7 +734,7 @@ async fn l2_register_refuses_digest_that_was_not_validated() {
 
     let error = fixture
         .validator
-        .register(&request_id, &fixture.registry, &"a".repeat(64))
+        .register(&request_id, &"a".repeat(64))
         .await;
 
     assert_eq!(error, Err(L2Error::NotValidated));
@@ -739,6 +767,149 @@ fn started() -> EvolutionAuditEvent {
     EvolutionAuditEvent::ValidationStarted {
         gate: Some("l2_sandbox".to_string()),
     }
+}
+
+#[tokio::test]
+async fn l2_nested_entry_point_validates_and_digest_ignores_creation_order() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
+    std::fs::remove_file(tool_dir.join(ENTRY_POINT)).unwrap();
+    std::fs::create_dir_all(tool_dir.join("a").join("b")).unwrap();
+    std::fs::write(tool_dir.join("a/b/run.py"), "print('nested')\n").unwrap();
+    std::fs::write(tool_dir.join("a/lib.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(tool_dir.join("z.ps1"), "Write-Output 1\n").unwrap();
+    let digest = nature_core::runtime::evolution_l2::digest_directory(&tool_dir).unwrap();
+
+    // Same content written in a different order into a second directory: identical digest.
+    let other = tempfile::tempdir().unwrap();
+    let other_dir = other.path().join("x");
+    std::fs::create_dir_all(other_dir.join("a").join("b")).unwrap();
+    std::fs::write(other_dir.join("z.ps1"), "Write-Output 1\n").unwrap();
+    std::fs::write(other_dir.join("a/lib.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(other_dir.join("a/b/run.py"), "print('nested')\n").unwrap();
+    assert_eq!(
+        nature_core::runtime::evolution_l2::digest_directory(&other_dir).unwrap(),
+        digest
+    );
+
+    let mut request = l2_request("req-nested");
+    request.target = EvolutionTarget::Tool {
+        directory: TOOL_DIRECTORY.to_string(),
+        entry_point: "a/b/run.py".to_string(),
+    };
+    let request_id = request.request_id.clone();
+    fixture.repository.create(request).await.unwrap();
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert!(
+        matches!(outcome, L2Outcome::Passed { digest: ref d } if *d == digest),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fixture.sandbox.with_state().configs[0].command,
+        ["/usr/bin/python3", "/workspace/a/b/run.py"]
+    );
+    assert_eq!(
+        fixture.sandbox.with_state().log,
+        ["create", "start", "execute", "stop", "cleanup"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l2_symlinked_subdirectory_is_rejected_before_create() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
+    let outside = fixture.data_dir.parent().unwrap().join("linked-target");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("innocent.py"), "print(1)\n").unwrap();
+    std::os::unix::fs::symlink(&outside, tool_dir.join("linked")).unwrap();
+    let request_id = requested(&fixture, "req-symlink-dir").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Rejected {
+            reason: "disallowed file type: linked".to_string()
+        }
+    );
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+    assert!(outside.join("innocent.py").is_file());
+}
+
+#[tokio::test]
+async fn l2_ledger_failure_after_registration_removes_the_entry_again() {
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-ledgerfail").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    fixture.repository.fail_applied();
+
+    let error = fixture.validator.register(&request_id, &digest).await;
+
+    assert!(
+        matches!(
+            error,
+            Err(L2Error::Storage(StorageError::Unavailable { .. }))
+        ),
+        "{error:?}"
+    );
+    assert_no_registry(&fixture.registry);
+    // The request is back where it was: validated, not applied, nothing registered.
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+    assert!(
+        !fixture
+            .repository
+            .audit(&request_id)
+            .contains(&EvolutionAuditEvent::Applied {
+                digest_or_commit: digest
+            })
+    );
+}
+
+#[tokio::test]
+async fn l2_cancellation_fails_cleans_up_and_leaves_no_entry() {
+    let fixture = new_fixture(Behavior::Hang, 60_000).await;
+    let request_id = requested(&fixture, "req-cancel").await;
+    let token = CancellationToken::new();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        canceller.cancel();
+    });
+
+    let outcome = fixture
+        .validator
+        .validate(&request_id, &token)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "cancelled".to_string()
+        }
+    );
+    let state = fixture.sandbox.with_state();
+    assert_eq!((state.stop_calls, state.cleanup_calls), (1, 1));
+    assert_eq!(state.log, ["create", "start", "execute", "stop", "cleanup"]);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Failed
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::Failed {
+            reason: "cancelled".to_string()
+        })
+    );
+    assert_no_registry(&fixture.registry);
 }
 
 #[tokio::test]
@@ -779,42 +950,83 @@ async fn composition_assembles_l2_only_when_evolution_is_configured() {
     assert!(!Path::new("tools").exists());
 }
 
-/// Source-level isolation test (spec section 17.6): the Docker Sandbox adapter is constructed
-/// exactly once in the composition root, inside the `[evolution]`-guarded L2 block, no public
-/// accessor hands out a `Sandbox`, and `main.rs` never touches it.
+/// Source-level isolation test (spec section 17.6): across every product source file, the Docker
+/// Sandbox adapter is constructed exactly once, inside the `[evolution]`-guarded L2 block of the
+/// composition root, no public accessor hands out a `Sandbox`, and `main.rs` never touches it.
 #[test]
 fn composition_does_not_expose_sandbox_outside_l2() {
-    let composition_root = include_str!("../src/bootstrap/composition_root.rs");
-    let main = include_str!("../src/main.rs");
+    fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("read src directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(files.len() > 10, "the scan must cover the whole crate");
+
+    let mut constructions = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("read source");
+        // Only production code counts; a file's own `#[cfg(test)]` module may exercise it.
+        let text = text
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if file.ends_with("main.rs") {
+            assert!(
+                !text.contains("andbox"),
+                "main.rs must not reference the Sandbox"
+            );
+        }
+        for (index, line) in text.lines().enumerate() {
+            if line.contains("DockerSandboxAdapter::new") {
+                constructions.push((file.clone(), index, text.clone()));
+            }
+        }
+    }
+    assert_eq!(
+        constructions.len(),
+        1,
+        "one assembly point only: {constructions:?}"
+    );
+    let (file, index, text) = constructions.pop().expect("construction");
     assert!(
-        !main.contains("andbox"),
-        "main.rs must not reference the Sandbox"
+        file.ends_with("bootstrap/composition_root.rs"),
+        "{} must be the only assembly point",
+        file.display()
     );
 
-    let constructions: Vec<&str> = composition_root
-        .lines()
-        .filter(|line| line.contains("DockerSandboxAdapter::new"))
-        .collect();
-    assert_eq!(constructions.len(), 1, "one assembly point only");
-    let construction = composition_root
-        .lines()
-        .position(|line| line.contains("DockerSandboxAdapter::new"))
-        .expect("construction line");
-    let guarded = composition_root
-        .lines()
-        .take(construction)
-        .collect::<Vec<_>>()
-        .iter()
-        .rev()
-        .take(6)
-        .any(|line| line.contains("config.evolution().map("));
+    let lines: Vec<&str> = text.lines().collect();
+    // Walk upwards from the construction to the opening `config.evolution().map(` of the L2
+    // block; crossing the block's closing `});` first means the adapter is built elsewhere.
+    let mut guarded = false;
+    for line in lines[..index].iter().rev() {
+        if line.contains("DockerSandboxAdapter::new") {
+            break;
+        }
+        if line.contains("config.evolution().map(") {
+            guarded = true;
+            break;
+        }
+        if line.trim() == "});" {
+            break;
+        }
+    }
     assert!(
         guarded,
         "the adapter must be built inside the `[evolution]` guard"
     );
 
-    for line in composition_root
-        .lines()
+    for line in lines
+        .iter()
         .filter(|line| line.trim_start().starts_with("pub fn"))
     {
         assert!(
@@ -822,10 +1034,7 @@ fn composition_does_not_expose_sandbox_outside_l2() {
             "no public accessor may expose a Sandbox: {line}"
         );
     }
-    for line in composition_root
-        .lines()
-        .filter(|line| line.contains("pub "))
-    {
+    for line in lines.iter().filter(|line| line.contains("pub ")) {
         assert!(
             !line.contains("DockerSandboxAdapter"),
             "the adapter type must not be part of the public surface: {line}"

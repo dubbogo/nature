@@ -22,11 +22,18 @@
 //! - Registration requires a passed validation of the *current* directory content and is written
 //!   through a temporary file plus rename, so a failed write leaves the previous registry
 //!   untouched and no new entry behind.
+//! - Revocation removes the entry and records an audited `Applied -> RolledBack` transition. If
+//!   the ledger write fails after the registry changed, the registry is restored; when that
+//!   compensation fails too, the request moves to `NeedsHumanCheck`.
+//!
+//! Limitations: the directory is mounted read-write because the Port has no read-only mount, the
+//! digest comparison is the compensating control; there is no file-size cap on the tool
+//! directory, so the digest cost grows with its content.
 //!
 //! Lifecycle limit: when [`Sandbox::create`] exceeds the timeout, the container id never
 //! returns, so the container cannot be cleaned up and the request stays `Validating`. It is
-//! never guessed or reconciled automatically; the operator procedure in RFC 0268
-//! "遗留容器的人工识别与恢复" (leftover containers) applies.
+//! never guessed or reconciled automatically; the operator procedure in the RFC 0268 appendix
+//! on identifying and recovering leftover containers applies.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -56,11 +63,14 @@ pub const L2_GATE: &str = "l2_sandbox";
 /// Sanitized detail recorded when the directory changed during validation.
 pub const TAMPERED_DETAIL: &str = "tampered";
 
+/// Sanitized reason recorded when the registry was written but the `Applied` row was not.
+pub const REGISTER_LEDGER_FAILED: &str = "registry written but ledger update failed";
+
+/// Sanitized reason recorded when the entry was removed but the `RolledBack` row was not.
+pub const REVOKE_LEDGER_FAILED: &str = "registry entry removed but ledger update failed";
+
 /// Mount point of the tool directory inside the Sandbox.
 const WORKSPACE_MOUNT: &str = "/workspace";
-
-/// Sandbox image; no `[evolution.l2]` key selects it, so the Port default applies.
-const SANDBOX_IMAGE: &str = "nature-sandbox-image";
 
 /// Registry file suffix used while writing; renamed over the registry on success.
 const TEMP_SUFFIX: &str = ".tmp";
@@ -77,7 +87,7 @@ const ALLOWED_EXTENSIONS: [(&str, &str); 4] = [
 /// Failures of the L2 pipeline that are not a request outcome.
 ///
 /// Reasons are sanitized: no full host path, no tool output.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum L2Error {
     /// The request is not an L2 tool request.
     #[error("request is not an L2 tool request")]
@@ -115,6 +125,9 @@ pub enum L2Error {
     /// The request has no registry entry to revoke.
     #[error("request is not registered")]
     NotRegistered,
+    /// Revocation needs an `Applied` request; other statuses are handled by a human.
+    #[error("request is not applied")]
+    NotApplied,
     /// The registry file is not canonical JSON.
     #[error("tool registry is not valid JSON")]
     CorruptRegistry,
@@ -134,7 +147,8 @@ impl L2Limits {
     /// Creates the limits; the Sandbox adapter rejects non-positive values at `create`.
     pub fn new(cpu_count: f64, memory_bytes: u64, process_limit: u32, timeout_millis: u64) -> Self {
         Self {
-            image: SANDBOX_IMAGE.to_string(),
+            // No `[evolution.l2]` key selects an image; the Port default applies (RFC 0268 v2).
+            image: SandboxConfig::default().image,
             cpu_count,
             memory_bytes,
             process_limit,
@@ -275,14 +289,13 @@ impl L2ToolValidator {
         let reject = |reason: &'static str| L2Outcome::Rejected {
             reason: reason.to_string(),
         };
-        let Some(directory) = resolve_directory(&self.data_dir, directory_rel) else {
-            return self
-                .finish(
-                    request_id,
-                    EvolutionStatus::Rejected,
-                    reject("tool directory missing or outside the data directory"),
-                )
-                .await;
+        let directory = match resolve_directory(&self.data_dir, directory_rel) {
+            Ok(directory) => directory,
+            Err(reason) => {
+                return self
+                    .finish(request_id, EvolutionStatus::Rejected, reject(reason))
+                    .await;
+            }
         };
         if let Err(error) = check_file_types(&directory) {
             return self
@@ -450,18 +463,16 @@ impl L2ToolValidator {
         }
     }
 
-    /// Registers a validated tool in `registry_path`.
+    /// Registers a validated tool in the configured registry.
     ///
     /// Enforcement point: the request must still be `Validating`, its last audit event must be a
     /// passed L2 validation whose recorded digest equals `digest`, and the directory must still
-    /// hash to `digest`. Otherwise nothing is written.
-    pub async fn register(
-        &self,
-        request_id: &RequestId,
-        registry_path: &Path,
-        digest: &str,
-    ) -> Result<(), L2Error> {
+    /// hash to `digest`. Otherwise nothing is written. If the ledger cannot record `Applied`,
+    /// the new entry is removed again; a request whose compensation fails goes to
+    /// `NeedsHumanCheck`.
+    pub async fn register(&self, request_id: &RequestId, digest: &str) -> Result<(), L2Error> {
         let _guard = self.registry_write.lock().await;
+        let registry_path = self.registry_path();
         let record = self.repository.get(request_id).await?;
         let (directory_rel, entry_point) = l2_target(&record)?;
         if record.status != EvolutionStatus::Validating {
@@ -479,16 +490,18 @@ impl L2ToolValidator {
         if passed_digest != digest {
             return Err(L2Error::NotValidated);
         }
-        let directory =
-            resolve_directory(&self.data_dir, directory_rel).ok_or(L2Error::InvalidDirectory)?;
+        let directory = resolve_directory(&self.data_dir, directory_rel)
+            .map_err(|_| L2Error::InvalidDirectory)?;
         if digest_directory(&directory)? != digest {
             return Err(L2Error::NotValidated);
         }
 
-        let mut entries = load_registry(registry_path)?;
+        let mut entries = load_registry(&registry_path)?;
+        let registry_existed = registry_path.exists();
         if entries.contains_key(request_id.as_str()) {
             return Err(L2Error::AlreadyRegistered);
         }
+        let previous = entries.clone();
         entries.insert(
             request_id.as_str().to_string(),
             RegistryEntry {
@@ -497,8 +510,9 @@ impl L2ToolValidator {
                 entry_point: entry_point.to_string(),
             },
         );
-        write_registry(registry_path, &entries)?;
-        self.repository
+        write_registry(&registry_path, &entries)?;
+        if let Err(error) = self
+            .repository
             .record_status(
                 request_id,
                 EvolutionStatus::Validating,
@@ -508,25 +522,116 @@ impl L2ToolValidator {
                 },
                 now_millis(),
             )
-            .await?;
+            .await
+        {
+            return Err(self
+                .compensate(
+                    request_id,
+                    EvolutionStatus::Validating,
+                    RegistryRestore {
+                        path: &registry_path,
+                        existed: registry_existed,
+                        entries: &previous,
+                    },
+                    REGISTER_LEDGER_FAILED,
+                    error,
+                )
+                .await);
+        }
         Ok(())
     }
 
-    /// Removes the request's entry from `registry_path`.
+    /// Removes the request's entry from the registry and records `Applied -> RolledBack`.
     ///
-    /// The ledger is not changed: revocation removes the capability, it does not claim the
-    /// request never passed validation.
-    pub async fn revoke(
+    /// Enforcement point: the request must be `Applied`; the entry is removed first and, if the
+    /// ledger cannot record the rollback, restored again. A request whose compensation fails
+    /// goes to `NeedsHumanCheck` and keeps its entry for a human to remove.
+    pub async fn revoke(&self, request_id: &RequestId) -> Result<(), L2Error> {
+        let _guard = self.registry_write.lock().await;
+        let registry_path = self.registry_path();
+        if self.repository.get(request_id).await?.status != EvolutionStatus::Applied {
+            return Err(L2Error::NotApplied);
+        }
+        let mut entries = load_registry(&registry_path)?;
+        let Some(entry) = entries.remove(request_id.as_str()) else {
+            return Err(L2Error::NotRegistered);
+        };
+        write_registry(&registry_path, &entries)?;
+        if let Err(error) = self
+            .repository
+            .record_status(
+                request_id,
+                EvolutionStatus::Applied,
+                EvolutionStatus::RolledBack,
+                EvolutionAuditEvent::RolledBack {
+                    commit: entry.digest.clone(),
+                },
+                now_millis(),
+            )
+            .await
+        {
+            let mut restored = entries.clone();
+            restored.insert(request_id.as_str().to_string(), entry);
+            return Err(self
+                .compensate(
+                    request_id,
+                    EvolutionStatus::Applied,
+                    RegistryRestore {
+                        path: &registry_path,
+                        existed: true,
+                        entries: &restored,
+                    },
+                    REVOKE_LEDGER_FAILED,
+                    error,
+                )
+                .await);
+        }
+        Ok(())
+    }
+
+    /// Restores the registry after a ledger failure; a failing restoration is audited as
+    /// `NeedsHumanCheck`. The ledger error is returned either way.
+    async fn compensate(
         &self,
         request_id: &RequestId,
-        registry_path: &Path,
-    ) -> Result<(), L2Error> {
-        let _guard = self.registry_write.lock().await;
-        let mut entries = load_registry(registry_path)?;
-        if entries.remove(request_id.as_str()).is_none() {
-            return Err(L2Error::NotRegistered);
+        from: EvolutionStatus,
+        restore: RegistryRestore<'_>,
+        reason: &'static str,
+        error: StorageError,
+    ) -> L2Error {
+        if !restore.apply() {
+            let _ = self
+                .repository
+                .record_status(
+                    request_id,
+                    from,
+                    EvolutionStatus::NeedsHumanCheck,
+                    EvolutionAuditEvent::NeedsHumanCheck {
+                        reason: reason.to_string(),
+                    },
+                    now_millis(),
+                )
+                .await;
         }
-        write_registry(registry_path, &entries)
+        error.into()
+    }
+}
+
+/// The registry state to put back when a ledger write fails after the registry changed:
+/// either the previous entries, or absence when no registry existed before.
+struct RegistryRestore<'a> {
+    path: &'a Path,
+    existed: bool,
+    entries: &'a BTreeMap<String, RegistryEntry>,
+}
+
+impl RegistryRestore<'_> {
+    fn apply(&self) -> bool {
+        if self.existed {
+            write_registry(self.path, self.entries).is_ok()
+        } else {
+            fs::remove_file(self.path).is_ok()
+        }
     }
 }
 
@@ -609,31 +714,78 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
+/// Lists the regular files below `directory`, recursing into subdirectories, rejecting links
+/// (symlinks and Windows reparse points) and non-regular files anywhere in the tree.
+///
+/// Paths are directory-relative with `/` separators on every OS, so the digest input does not
+/// depend on the platform.
+fn walk(directory: &Path) -> Result<Vec<(String, PathBuf)>, L2Error> {
+    fn visit(
+        root: &Path,
+        current: &Path,
+        files: &mut Vec<(String, PathBuf)>,
+    ) -> Result<(), L2Error> {
+        let read_error = || L2Error::Io {
+            operation: "read tool directory",
+        };
+        let mut children = fs::read_dir(current)
+            .map_err(|_| read_error())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| read_error())?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            let path = child.path();
+            // `symlink_metadata` never follows the link, so a linked directory is seen as a link.
+            let metadata = fs::symlink_metadata(&path).map_err(|_| read_error())?;
+            if is_link(&metadata) || !metadata.is_dir() && !metadata.is_file() {
+                let relative = relative_path(root, &path).unwrap_or_default();
+                return Err(disallowed(&relative));
+            }
+            if metadata.is_dir() {
+                visit(root, &path, files)?;
+            } else if let Some(relative) = relative_path(root, &path) {
+                files.push((relative, path));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    visit(directory, directory, &mut files)?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
 /// Resolves a request directory under the data directory without following links.
 ///
 /// The joined path is normalized lexically and must stay strictly inside `data_dir`; then every
 /// existing component below `data_dir` must be a directory that is neither a symlink nor a
-/// reparse point. Anything else yields `None`, so nothing is mounted.
-fn resolve_directory(data_dir: &Path, relative: &str) -> Option<PathBuf> {
+/// reparse point. `:` is refused because Docker's `--volume` uses it as a separator. Anything
+/// else yields a sanitized reason, so nothing is mounted.
+fn resolve_directory(data_dir: &Path, relative: &str) -> Result<PathBuf, &'static str> {
+    const OUTSIDE: &str = "tool directory missing or outside the data directory";
+    if relative.contains(':') {
+        return Err("tool directory contains a ':' component");
+    }
     if Path::new(relative).is_absolute() {
-        return None;
+        return Err(OUTSIDE);
     }
     let target = normalize_lexical(&data_dir.join(relative));
     if target == data_dir || !target.starts_with(data_dir) {
-        return None;
+        return Err(OUTSIDE);
     }
     let mut current = data_dir.to_path_buf();
     for component in Path::new(relative).components() {
         match component {
             Component::Normal(part) => current.push(part),
-            _ => return None,
+            _ => return Err(OUTSIDE),
         }
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
-            _ => return None,
+            _ => return Err(OUTSIDE),
         }
     }
-    Some(target)
+    Ok(target)
 }
 
 fn extension_of(path: &str) -> Option<String> {
@@ -664,33 +816,6 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
         }
     }
     Some(parts.join("/"))
-}
-
-/// Lists the regular files below `directory`, rejecting symlinks and non-regular files.
-fn walk(directory: &Path) -> Result<Vec<(String, PathBuf)>, L2Error> {
-    fn visit(current: &Path, files: &mut Vec<(PathBuf, fs::FileType)>) -> io::Result<()> {
-        let mut children = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
-        children.sort_by_key(|entry| entry.file_name());
-        for child in children {
-            files.push((child.path(), child.file_type()?));
-        }
-        Ok(())
-    }
-
-    let mut files = Vec::new();
-    let mut entries = Vec::new();
-    visit(directory, &mut entries).map_err(|_| L2Error::Io {
-        operation: "read tool directory",
-    })?;
-    for (path, file_type) in entries {
-        let relative = relative_path(directory, &path).ok_or_else(|| disallowed(""))?;
-        if file_type.is_symlink() || !file_type.is_file() {
-            return Err(disallowed(&relative));
-        }
-        files.push((relative, path));
-    }
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(files)
 }
 
 fn disallowed(relative: &str) -> L2Error {
@@ -724,6 +849,11 @@ pub fn check_entry_point(directory: &Path, entry_point: &str) -> Result<PathBuf,
     let mut path = directory.to_path_buf();
     for component in Path::new(entry_point).components() {
         match component {
+            Component::Normal(part) if part.to_string_lossy().contains(':') => {
+                return Err(L2Error::InvalidEntryPoint {
+                    reason: "contains a ':' component",
+                });
+            }
             Component::Normal(part) => path.push(part),
             _ => {
                 return Err(L2Error::InvalidEntryPoint {
