@@ -692,7 +692,11 @@ pub fn evolution_from_toml(input: &str) -> Result<Option<EvolutionSettings>, Con
     let mut current_section = "";
     for original in input.lines() {
         let line = strip_comment(original).trim();
-        if line.is_empty() || line == "[[signal_sources]]" {
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[signal_sources]]" {
+            current_section = "";
             continue;
         }
         if line.starts_with('[') {
@@ -832,6 +836,7 @@ fn evolution_float(
 ) -> Result<f64, ConfigError> {
     match values.remove(name) {
         Some(RawValue::Float(value)) => Ok(value),
+        Some(RawValue::Integer(value)) => Ok(value as f64),
         Some(_) => Err(evolution_error("value", "expected a decimal number")),
         None => Err(evolution_error("field", "missing required evolution field")),
     }
@@ -1932,6 +1937,23 @@ mod evolution_tests {
             load("[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://e.com/f'\n")
                 .expect("configuration without evolution");
         assert!(config.evolution().is_none());
+    }
+
+    #[test]
+    fn evolution_tables_may_precede_signal_sources() {
+        let input = "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"audit\"\n\
+                     tools_registry = \"registry.json\"\nworktree_root = \"worktrees\"\n\
+                     [evolution.l2]\ncpu_count = 1\nmemory_bytes = 1\nprocess_limit = 1\n\
+                     timeout_millis = 1\n[evolution.l3]\nstable_commit = \"0123456789abcdef0123456789abcdef01234567\"\n\
+                     allowed_paths = ['crates/x/']\ngate_timeout_millis = 1\n\
+                     worktree_retention_millis = 1\n\
+                     [[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://e.com/f'\n";
+        let config = load(input).expect("evolution before signal sources");
+        assert_eq!(config.signal_sources().len(), 1);
+        assert_eq!(
+            config.evolution().expect("evolution settings").skills_dir(),
+            Path::new("skills")
+        );
     }
 
     #[test]
