@@ -159,6 +159,8 @@ pub struct EvolutionRequest {
   inside the data directory (canonical JSON), **only** after a successful validation with a
   matching digest. Revocation deletes the entry. A failed registration (for example a disk
   error) leaves no entry.
+  Revocation removes the registry entry and records `Applied → RolledBack`
+  (`RolledBack{commit}`; `commit` carries the revoked entry's digest).
 
 ## 4. L3: Worktree-isolated core changes
 
@@ -201,7 +203,7 @@ The audit ledger is append-only (the adapter has no UPDATE/DELETE path). Event t
 | `ValidationStarted` / `ValidationFinished` | L1 write, L2 validation, L3 gates and the patch commit | result (including the failed gate name); L2 additionally records `gate = "l2_sandbox"` and, on pass, the directory digest |
 | `AwaitingApproval` / `HumanDecided` | L3 approval | decision, approver |
 | `Applied` | successful final state | digest / commit |
-| `RolledBack` | rollback complete | commit rolled back to |
+| `RolledBack` | rollback complete | commit rolled back to; for L2 revocation, the revoked entry's digest |
 | `Failed` / `NeedsHumanCheck` | failure or uncertainty | sanitized reason |
 
 Audit content contains no prompt, model output, credential or full path; paths are recorded
@@ -329,7 +331,22 @@ The existing Adapter neither names nor labels containers, and when `create` time
 3. Read the mount source with `docker inspect <id> --format '{{json .Mounts}}'` and compare it with the target directory of the L2 requests left in `Validating`, only to narrow down the "potentially affected" requests; when several requests share a directory, the owning request of a container cannot be asserted, so do not guess by the closest time.
 4. Treat every container listed under step 1 as a leftover: remove it with `docker rm -f <id>`; then record all potentially affected requests as `NeedsHumanCheck` (detail = `"interrupted"`) so a human inspects the directory and decides between requesting again and `Rejected`.
 
+# Manual reconciliation of a registry/ledger disagreement
+
+The registry entry and the audit ledger can disagree after an interrupted registration or
+revocation (the Runtime returns `RecoveryRequired` when its compensation fails; a process that
+stops between the rename and the ledger commit returns nothing at all). The Runtime never
+replays automatically and never executes an orphaned entry; a human reconciles as follows, and
+every step is audited:
+
+1. Entry present while the request is not `Applied`: delete the entry from `tools/registry.json`
+   and record the request as `Rejected`.
+2. Request `Applied` while the entry is absent: record the request as `NeedsHumanCheck`; a human
+   then either registers it again (after a fresh validation) or revokes it.
+
 # Amendments
 
 - v1 (2026-12-19): initial proposal.
 - v2 (2026-12-19): the amendment required by spec §14.1 / §17.6: L2 validation is the only sanctioned production assembly of the Docker Sandbox Adapter, and only when `[evolution]` is configured; adds the container parameters, the mount boundary and threat model, the fixed interpreters, the audit `gate` and digest binding, and the human-handling semantics for leftover containers and requests left in `Validating`.
+- v3 (2026-12-19): L2 revocation is an audited transition: it removes the registry entry and records `Applied → RolledBack`, with `RolledBack{commit}` carrying the revoked entry's digest.
+- v4 (2026-12-19): adds the appendix on manual reconciliation of a registry/ledger disagreement: entry without `Applied` → delete the entry and record `Rejected`; `Applied` without the entry → record `NeedsHumanCheck`, then re-register or revoke; no automatic replay.

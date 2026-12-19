@@ -23,6 +23,7 @@ use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineRegistry;
 use crate::adapters::engines::router::RouterEngine;
 use crate::adapters::http::{ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
 use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
 use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
@@ -45,6 +46,7 @@ use crate::contracts::ports::{AgentEnginePort, PermissionHandler};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::runtime::evolution_l1::L1SkillPipeline;
+use crate::runtime::evolution_l2::{L2Limits, L2ToolValidator};
 use crate::runtime::notice_dispatcher::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::outbox_publisher::OutboxPublisher;
@@ -87,6 +89,9 @@ pub struct Composition {
     notice_metrics: Option<Arc<NoticeMetrics>>,
     evolution_repository: Option<Arc<SqliteEvolutionRepository>>,
     evolution_l1: Option<Arc<L1SkillPipeline>>,
+    /// Phase 21 L2 validator. The only place the Docker Sandbox adapter is assembled
+    /// (spec section 17.6, RFC 0268 v2), and only when `[evolution]` is configured.
+    evolution_l2: Option<Arc<L2ToolValidator>>,
 }
 
 impl Composition {
@@ -197,9 +202,14 @@ impl Composition {
     }
 
     /// Phase 21 L1 Skill pipeline, present when persistence and `[evolution]` are wired.
-    /// L2 and L3 pipelines are not assembled in this phase.
+    /// L3 is not assembled in this phase.
     pub fn evolution_l1(&self) -> Option<&Arc<L1SkillPipeline>> {
         self.evolution_l1.as_ref()
+    }
+
+    /// Phase 21 L2 offline tool validation pipeline, present when `[evolution]` is configured.
+    pub fn evolution_l2(&self) -> Option<&Arc<L2ToolValidator>> {
+        self.evolution_l2.as_ref()
     }
 }
 
@@ -237,6 +247,7 @@ fn build_with_registry(config: &Config, registry: EngineRegistry) -> Composition
         notice_metrics: None,
         evolution_repository: None,
         evolution_l1: None,
+        evolution_l2: None,
     }
 }
 
@@ -313,6 +324,25 @@ async fn build_persistent_with_registry(
         }
         None => None,
     };
+    // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6). This is the
+    // only assembly of the Docker Sandbox adapter; without `[evolution]` nothing L2 exists.
+    let evolution_l2 = config.evolution().map(|evolution| {
+        let l2 = evolution.l2();
+        Arc::new(
+            L2ToolValidator::new(
+                evolution_repository.clone(),
+                Arc::new(DockerSandboxAdapter::new(TokioSandboxCommandRunner)),
+                config.data_dir(),
+                L2Limits::new(
+                    l2.cpu_count(),
+                    l2.memory_bytes(),
+                    l2.process_limit(),
+                    l2.timeout_millis(),
+                ),
+            )
+            .with_registry_path(evolution.tools_registry()),
+        )
+    });
     let recovered_notices = notice_repository
         .reconcile_executing(system_epoch_millis() as i64)
         .await?;
@@ -427,6 +457,7 @@ async fn build_persistent_with_registry(
     composition.notice_metrics = Some(notice_metrics);
     composition.evolution_repository = Some(evolution_repository);
     composition.evolution_l1 = evolution_l1;
+    composition.evolution_l2 = evolution_l2;
     composition.service = Some(service);
     composition.task_ledger = Some(task_ledger);
     composition.task_manager = Some(task_manager);

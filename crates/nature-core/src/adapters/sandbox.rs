@@ -237,6 +237,15 @@ impl<R: SandboxCommandRunner> Sandbox for DockerSandboxAdapter<R> {
         let mut args = vec!["exec".to_string(), handle.container_id.clone()];
         args.extend(handle.command.iter().cloned());
         let output = self.runner.run(self.docker_command(args)).await?;
+        // `docker exec` returns the tool's exit status: a zero status is a success even when the
+        // tool printed something that looks like a Docker diagnostic. Docker errors are only
+        // classified for failed invocations, whose output is Docker's own.
+        if output.status == 0 {
+            return Ok(SandboxExecution {
+                exit_code: 0,
+                output: format!("{}{}", output.stdout, output.stderr),
+            });
+        }
         let diagnostics = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
         if diagnostics.contains("cannot connect to the docker daemon")
             || diagnostics.contains("docker daemon is not running")
@@ -294,6 +303,7 @@ mod tests {
         SpawnFailure,
         DaemonUnavailable,
         ContainerMissing,
+        ToolOutputMentionsDockerError,
         Failure,
     }
 
@@ -340,6 +350,11 @@ mod tests {
                     status: 1,
                     stdout: String::new(),
                     stderr: "Error response from daemon: No such container".to_string(),
+                }),
+                FixtureBehavior::ToolOutputMentionsDockerError => Ok(SandboxCommandOutput {
+                    status: 0,
+                    stdout: "no such container; cannot connect to the docker daemon".to_string(),
+                    stderr: String::new(),
                 }),
                 FixtureBehavior::Failure => Ok(SandboxCommandOutput {
                     status: 125,
@@ -502,6 +517,26 @@ mod tests {
             SandboxError::NotFound {
                 container_id: CONTAINER_ID.to_string()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_treats_zero_status_as_success_before_classifying_output() {
+        let sandbox = adapter();
+        let runner = sandbox.runner.clone();
+        runner.inner.lock().unwrap().behavior = FixtureBehavior::ToolOutputMentionsDockerError;
+
+        let execution = sandbox.execute(&handle()).await.unwrap();
+
+        assert_eq!(execution.exit_code, 0);
+        assert!(execution.output.contains("no such container"));
+        // The same phrase on a failed invocation is still classified as a Docker error.
+        runner.inner.lock().unwrap().behavior = FixtureBehavior::ContainerMissing;
+        assert_eq!(
+            sandbox.execute(&handle()).await,
+            Err(SandboxError::NotFound {
+                container_id: CONTAINER_ID.to_string()
+            })
         );
     }
 
