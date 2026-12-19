@@ -306,7 +306,7 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
     let L1Outcome::Applied { digest, commit } = applied else {
         panic!("{applied:?}")
     };
-    assert_eq!(digest, &digest_bytes(first));
+    assert_eq!(digest, digest_bytes(first));
     assert_eq!(fs::read(&target).expect("skill"), first);
     assert_eq!(status(&harness, "req-1").await, EvolutionStatus::Applied);
     let events = audit(&harness, "req-1").await;
