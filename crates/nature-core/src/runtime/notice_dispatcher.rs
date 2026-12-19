@@ -232,12 +232,14 @@ impl NoticeGate {
                         other => other,
                     }
                 };
+                // `TooLarge` also consumes the salience: the overflowed topic is reset here so the
+                // next signal starts from zero instead of overflowing on every later signal.
                 let consumes_salience = matches!(
                     decision,
                     GateDecision::Deferred { .. }
                         | GateDecision::Notice
                         | GateDecision::Inbox {
-                            reason: InboxReason::NoChannel
+                            reason: InboxReason::NoChannel | InboxReason::TooLarge
                         }
                 );
                 let topic_after = if consumes_salience {

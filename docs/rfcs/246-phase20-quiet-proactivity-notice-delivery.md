@@ -69,7 +69,8 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Resu
   缺省 `"normal"`）；不由文件名、内容或模型推断。
 - 有效增量下限 `floor` 默认 5；`effective_delta` 在 `delta` 或惩罚计算溢出 `u32` 时返回
   `None`，`accumulate` 在累计结果溢出 `u32` 或超过 `cap` 时返回 `TooLarge`。调用方记录
-  Inbox 事实，**不**回绕、不静默饱和。
+  `Inbox{TooLarge}` 事实，**不**回绕、不静默饱和；该主题的显著度按“已消费”处理
+  （归零并刷新 `last_notice_at`），后续信号从 0 重新累计，不会永久停在溢出状态。
 - `ignore_count` 由用户在 Inbox 上执行“忽略”产生（§7），每个 Intent 至多 `+1`，`u32` 溢出时拒绝操作。
 - 所有身份哈希（`dedupe_key`、`idempotency_key`）与 `args_hash` 同口径：统一调用既有的 `kernel::json_digest::canonical_sha256`（规格 §10 的 Canonical JSON + SHA-256 实现），禁止直接拼接字符串，避免 (`ab`, `c`) 与 (`a`, `bc`) 同哈希。
 
