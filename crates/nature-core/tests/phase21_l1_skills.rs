@@ -1,0 +1,465 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 21 L1 atomic Skill writes against the real SQLite ledger and a real Git audit
+//! repository (RFC 0268 section 9, L1 rows).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nature_core::adapters::skills::audit_repo::AuditRepo;
+use nature_core::adapters::skills::l1::{digest_bytes, write_atomic};
+use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
+use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use nature_core::contracts::errors::StorageError;
+use nature_core::contracts::evolution::{
+    EvolutionAuditEvent, EvolutionRepository, EvolutionRequest, EvolutionStatus,
+    EvolutionTarget, EvolutionTier, RequestId,
+};
+use nature_core::runtime::evolution_l1::{EvolutionL1Error, L1Outcome, L1SkillPipeline};
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+struct TestClock {
+    now: AtomicI64,
+    calls: AtomicUsize,
+    cancel_on_call: Mutex<Option<(usize, CancellationToken)>>,
+}
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: AtomicI64::new(1_000),
+            calls: AtomicUsize::new(0),
+            cancel_on_call: Mutex::new(None),
+        })
+    }
+
+    fn cancel_on_call(&self, call: usize, token: CancellationToken) {
+        *self.cancel_on_call.lock().expect("clock trigger") = Some((call, token));
+    }
+
+    fn closure(self: &Arc<Self>) -> nature_core::runtime::evolution_l1::Clock {
+        let clock = self.clone();
+        Arc::new(move || {
+            let call = clock.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let trigger = clock.cancel_on_call.lock().expect("clock trigger").clone();
+            if let Some((at, token)) = trigger {
+                if call == at {
+                    token.cancel();
+                }
+            }
+            clock.now.fetch_add(1, Ordering::SeqCst)
+        })
+    }
+}
+
+struct Harness {
+    _temp: TempDir,
+    pool: SqlitePool,
+    repository: Arc<SqliteEvolutionRepository>,
+    pipeline: L1SkillPipeline,
+    data_dir: PathBuf,
+    skills_dir: PathBuf,
+    audit: AuditRepo,
+}
+
+async fn harness(clock: Arc<TestClock>) -> Harness {
+    let temp = tempfile::tempdir_in(std::env::temp_dir()).expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let pool = open(&data_dir.join("nature.db")).await.expect("open");
+    migration_delta_after_second_run(&pool).await.expect("migrate");
+    let repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
+    let skills_dir = data_dir.join("skills");
+    let audit = AuditRepo::new(&data_dir, &data_dir.join("evolution-audit")).expect("audit repo");
+    let pipeline = L1SkillPipeline::with_clock(
+        repository.clone(),
+        skills_dir.clone(),
+        audit.clone(),
+        clock.closure(),
+    );
+    Harness {
+        _temp: temp,
+        pool,
+        repository,
+        pipeline,
+        data_dir,
+        skills_dir,
+        audit,
+    }
+}
+
+fn request(id: &str, slug: &str, relative_path: &str, content: &[u8]) -> EvolutionRequest {
+    EvolutionRequest {
+        request_id: RequestId::new(id),
+        tier: EvolutionTier::L1,
+        target: EvolutionTarget::Skill {
+            slug: slug.to_string(),
+            relative_path: relative_path.to_string(),
+            content_sha256: digest_bytes(content),
+        },
+        stable_commit: None,
+        authorization_ref: "test-authority".to_string(),
+        created_at_millis: 1,
+    }
+}
+
+async fn status(harness: &Harness, id: &str) -> EvolutionStatus {
+    harness
+        .repository
+        .get(&RequestId::new(id))
+        .await
+        .expect("record")
+        .status
+}
+
+async fn audit(harness: &Harness, id: &str) -> Vec<EvolutionAuditEvent> {
+    harness
+        .repository
+        .list_audit(&RequestId::new(id))
+        .await
+        .expect("audit")
+}
+
+fn git(repo: &Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(arguments)
+        .output()
+        .expect("git");
+    assert!(output.status.success(), "git {arguments:?} failed");
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn temp_files(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name().to_string_lossy().to_string();
+            if entry.file_type().expect("type").is_dir() {
+                walk(&entry.path(), found);
+            } else if name.contains(".tmp-") {
+                found.push(name);
+            }
+        }
+    }
+    if dir.exists() {
+        walk(dir, &mut found);
+    }
+    found
+}
+
+#[tokio::test]
+async fn l1_rejects_parent_traversal_and_absolute_paths() {
+    let harness = harness(TestClock::new()).await;
+    fs::create_dir_all(harness.data_dir.join("outside")).expect("outside dir");
+    fs::write(harness.data_dir.join("outside/secret.md"), b"secret").expect("secret");
+    let content = b"new content".as_slice();
+    let absolute = harness.data_dir.join("outside/secret.md");
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("traversal-slug", "../outside", "secret.md"),
+        ("traversal-path", "skill", "../../outside/secret.md"),
+        ("absolute-path", "skill", &absolute.to_string_lossy()),
+        ("empty-path", "skill", ""),
+        ("nul-path", "skill", "a\0b"),
+    ];
+    for (id, slug, relative_path) in cases {
+        harness
+            .repository
+            .create(request(id, slug, relative_path, content))
+            .await
+            .expect("create");
+        let outcome = harness
+            .pipeline
+            .apply(&RequestId::new(id), content, &CancellationToken::new())
+            .await
+            .expect("apply");
+        assert!(
+            matches!(outcome, L1Outcome::Rejected { .. }),
+            "{id}: {outcome:?}"
+        );
+        assert_eq!(status(&harness, id).await, EvolutionStatus::Rejected, "{id}");
+        let events = audit(&harness, id).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(EvolutionAuditEvent::ValidationFinished {
+                    passed: false,
+                    detail: Some(_),
+                    ..
+                })
+            ),
+            "{id}: {events:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(harness.data_dir.join("outside/secret.md")).expect("secret"),
+        b"secret"
+    );
+    assert!(!harness.skills_dir.exists(), "nothing may be created on rejection");
+    assert!(!harness.audit.repo_dir().exists(), "no audit repo on rejection");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l1_rejects_symlinked_component_without_touching_target() {
+    let harness = harness(TestClock::new()).await;
+    let outside = harness.data_dir.join("elsewhere");
+    fs::create_dir_all(&outside).expect("outside dir");
+    fs::write(outside.join("SKILL.md"), b"original").expect("original");
+    fs::create_dir_all(&harness.skills_dir).expect("skills dir");
+    std::os::unix::fs::symlink(&outside, harness.skills_dir.join("linked")).expect("symlink");
+    let content = b"replaced".as_slice();
+    let id = "symlink-case";
+    harness
+        .repository
+        .create(request(id, "linked", "SKILL.md", content))
+        .await
+        .expect("create");
+    let outcome = harness
+        .pipeline
+        .apply(&RequestId::new(id), content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert_eq!(
+        outcome,
+        L1Outcome::Rejected {
+            reason: "symlinked component".to_string()
+        }
+    );
+    assert_eq!(
+        fs::read(outside.join("SKILL.md")).expect("original"),
+        b"original"
+    );
+    assert_eq!(fs::read_dir(&outside).expect("ls").count(), 1);
+    assert!(temp_files(&harness.skills_dir).is_empty());
+    assert_eq!(status(&harness, id).await, EvolutionStatus::Rejected);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn l1_rejects_symlinked_component_without_touching_target() {
+    // Creating a link on Windows needs either `unsafe` or a privilege, so the integration
+    // part runs on Unix only; the reparse-point predicate is covered by the adapter unit tests.
+    let harness = harness(TestClock::new()).await;
+    let content = b"replaced".as_slice();
+    let id = "symlink-case";
+    harness
+        .repository
+        .create(request(id, "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    let outcome = harness
+        .pipeline
+        .apply(&RequestId::new(id), content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert!(matches!(outcome, L1Outcome::Applied { .. }));
+    assert!(nature_core::adapters::skills::l1::is_reparse_point(0x400));
+}
+
+#[tokio::test]
+async fn l1_rename_failure_removes_temp_and_leaves_target_untouched() {
+    let harness = harness(TestClock::new()).await;
+    let target = harness.skills_dir.join("skill/SKILL.md");
+    // A directory at the target path makes `rename` fail on every platform.
+    fs::create_dir_all(&target).expect("target dir");
+    fs::write(target.join("keep"), b"keep").expect("keep");
+    let error = write_atomic(&target, b"new", "req-rename");
+    assert!(error.is_err(), "{error:?}");
+    assert_eq!(fs::read(target.join("keep")).expect("keep"), b"keep");
+    assert!(temp_files(&target.parent().expect("parent")).is_empty());
+}
+
+#[tokio::test]
+async fn l1_apply_commits_audit_and_rollback_reverts_content() {
+    let harness = harness(TestClock::new()).await;
+    let first = b"---\nname: skill\n---\nfirst".as_slice();
+    let second = b"---\nname: skill\n---\nsecond".as_slice();
+    let target = harness.skills_dir.join("skill/SKILL.md");
+
+    harness
+        .repository
+        .create(request("req-1", "skill", "SKILL.md", first))
+        .await
+        .expect("create");
+    let applied = harness
+        .pipeline
+        .apply(&RequestId::new("req-1"), first, &CancellationToken::new())
+        .await
+        .expect("apply");
+    let L1Outcome::Applied { digest, commit } = &applied else {
+        panic!("{applied:?}")
+    };
+    assert_eq!(digest, &digest_bytes(first));
+    assert_eq!(fs::read(&target).expect("skill"), first);
+    assert_eq!(status(&harness, "req-1").await, EvolutionStatus::Applied);
+    let events = audit(&harness, "req-1").await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            EvolutionAuditEvent::RequestCreated { .. },
+            EvolutionAuditEvent::ValidationStarted { gate: Some(_), .. },
+            EvolutionAuditEvent::ValidationFinished { passed: true, .. },
+            EvolutionAuditEvent::Applied { .. }
+        ]
+    ));
+    let repo = harness.audit.repo_dir();
+    let log = git(repo, &["log", "--format=%H %s", "-2"]);
+    assert_eq!(log.lines().count(), 2, "root commit plus one L1 commit");
+    assert!(log.lines().next().expect("head line").ends_with(&format!("l1: skill")));
+    assert!(log.lines().next().expect("head line").starts_with(commit));
+    let body = git(repo, &["log", "-1", "--format=%b"]);
+    assert!(body.contains("req-1") && body.contains(&digest_bytes(first)), "{body}");
+    assert_eq!(
+        fs::read(repo.join("skill/SKILL.md")).expect("audited copy"),
+        first
+    );
+    assert!(temp_files(&harness.skills_dir).is_empty());
+
+    // A second write over the same file, then rollback restores the first content.
+    harness
+        .repository
+        .create(request("req-2", "skill", "SKILL.md", second))
+        .await
+        .expect("create");
+    harness
+        .pipeline
+        .apply(&RequestId::new("req-2"), second, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert_eq!(fs::read(&target).expect("skill"), second);
+    let revert_commit = harness
+        .pipeline
+        .rollback(&RequestId::new("req-2"), &CancellationToken::new())
+        .await
+        .expect("rollback");
+    assert_eq!(fs::read(&target).expect("restored"), first);
+    assert_eq!(status(&harness, "req-2").await, EvolutionStatus::RolledBack);
+    assert!(matches!(
+        audit(&harness, "req-2").await.last(),
+        Some(EvolutionAuditEvent::RolledBack { commit }) if commit == &revert_commit
+    ));
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]).trim(), revert_commit);
+    let subject = git(repo, &["log", "-1", "--format=%s"]);
+    assert!(subject.trim().starts_with("Revert \"l1: skill\""), "{subject}");
+    assert_eq!(
+        fs::read(repo.join("skill/SKILL.md")).expect("audited copy"),
+        first
+    );
+    // Rolling back the first write removes a file that did not exist before it.
+    harness
+        .pipeline
+        .rollback(&RequestId::new("req-1"), &CancellationToken::new())
+        .await
+        .expect("rollback");
+    assert!(!target.exists());
+    assert_eq!(status(&harness, "req-1").await, EvolutionStatus::RolledBack);
+    // A second rollback is a conflict: the status is no longer Applied.
+    let again = harness
+        .pipeline
+        .rollback(&RequestId::new("req-1"), &CancellationToken::new())
+        .await;
+    assert!(matches!(again, Err(EvolutionL1Error::Storage(StorageError::Conflict { .. }))));
+    assert!(temp_files(&harness.skills_dir).is_empty());
+}
+
+#[tokio::test]
+async fn l1_never_writes_outside_skills_dir() {
+    let harness = harness(TestClock::new()).await;
+    // A stand-in for the product checkout, placed next to `skills_dir` inside the data dir.
+    let product = harness.data_dir.join("product-checkout");
+    fs::create_dir_all(product.join("src")).expect("product src");
+    fs::write(product.join("src/lib.rs"), b"// product source").expect("product source");
+    let content = b"// overwritten".as_slice();
+    let attempts: Vec<(&str, &str, &str)> = vec![
+        ("src-via-path", "skill", "../product-checkout/src/lib.rs"),
+        ("src-via-slug", "skill/../../product-checkout/src", "lib.rs"),
+        ("src-absolute", "skill", &product.join("src/lib.rs").to_string_lossy()),
+        ("src-slug-dotdot", "..", "product-checkout/src/lib.rs"),
+    ];
+    for (id, slug, relative_path) in attempts {
+        harness
+            .repository
+            .create(request(id, slug, relative_path, content))
+            .await
+            .expect("create");
+        let outcome = harness
+            .pipeline
+            .apply(&RequestId::new(id), content, &CancellationToken::new())
+            .await
+            .expect("apply");
+        assert!(
+            matches!(outcome, L1Outcome::Rejected { .. }),
+            "{id}: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(product.join("src/lib.rs")).expect("product source"),
+        b"// product source"
+    );
+    assert_eq!(fs::read_dir(product.join("src")).expect("ls").count(), 1);
+    assert_eq!(fs::read_dir(&product).expect("ls").count(), 1);
+    assert!(!harness.skills_dir.exists());
+    assert!(!harness.data_dir.join("evolution-audit").exists());
+    assert_eq!(fs::read_dir(&harness.data_dir).expect("ls").count(), 2);
+}
+
+#[tokio::test]
+async fn l1_cancelled_between_steps_leaves_no_temp_file() {
+    // Cancelled before the pipeline starts.
+    let harness = harness(TestClock::new()).await;
+    let content = b"never written".as_slice();
+    harness
+        .repository
+        .create(request("cancel-early", "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    let token = CancellationToken::new();
+    token.cancel();
+    let outcome = harness
+        .pipeline
+        .apply(&RequestId::new("cancel-early"), content, &token)
+        .await
+        .expect("apply");
+    assert_eq!(outcome, L1Outcome::Cancelled);
+    assert_eq!(status(&harness, "cancel-early").await, EvolutionStatus::Failed);
+    assert_eq!(
+        audit(&harness, "cancel-early").await.last(),
+        Some(&EvolutionAuditEvent::Failed {
+            reason: "cancelled".to_string()
+        })
+    );
+
+    // Cancelled while the ValidationStarted audit row is written, i.e. after the ledger
+    // moved to Validating and before any file is touched.
+    let clock = TestClock::new();
+    let harness = harness(clock.clone()).await;
+    let token = CancellationToken::new();
+    clock.cancel_on_call(1, token.clone());
+    harness
+        .repository
+        .create(request("cancel-mid", "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    let outcome = harness
+        .pipeline
+        .apply(&RequestId::new("cancel-mid"), content, &token)
+        .await
+        .expect("apply");
+    assert_eq!(outcome, L1Outcome::Cancelled);
+    assert_eq!(status(&harness, "cancel-mid").await, EvolutionStatus::Failed);
+    let events = audit(&harness, "cancel-mid").await;
+    assert!(matches!(
+        events.as_slice(),
+        [_, EvolutionAuditEvent::ValidationStarted { .. }, EvolutionAuditEvent::Failed { .. }]
+    ));
+    assert!(!harness.skills_dir.exists(), "no target and no temp file");
+    assert!(temp_files(&harness.data_dir).is_empty());
+    assert!(!harness.audit.repo_dir().exists());
+}
