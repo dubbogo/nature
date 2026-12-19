@@ -14,7 +14,7 @@ use crate::contracts::ports::{
 };
 
 /// Acquires, renews and releases durable resource locks.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SqliteResourceLockRepository {
     pool: SqlitePool,
 }

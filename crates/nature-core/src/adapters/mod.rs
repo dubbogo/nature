@@ -7,6 +7,7 @@
 //! (spec §3.2). Composition happens in `bootstrap/composition_root.rs`, never here.
 
 pub mod engines;
+pub mod gates;
 pub mod http;
 pub mod mcp;
 pub mod memory;

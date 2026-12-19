@@ -223,6 +223,8 @@ pub struct EvolutionRecord {
     pub request: EvolutionRequest,
     /// Current status.
     pub status: EvolutionStatus,
+    /// Epoch time of the last status change; the base of the L3 retention window.
+    pub updated_at_millis: i64,
 }
 
 /// Append-only audit event (RFC 0268 section 5).

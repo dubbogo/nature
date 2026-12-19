@@ -16,9 +16,9 @@ use crate::contracts::evolution::is_sha256_hex;
 use crate::contracts::evolution_l1::SkillFileError;
 
 /// Author recorded on audit commits.
-const AUDIT_AUTHOR_NAME: &str = "nature";
+pub(crate) const AUDIT_AUTHOR_NAME: &str = "nature";
 /// Email recorded on audit commits.
-const AUDIT_AUTHOR_EMAIL: &str = "nature@localhost";
+pub(crate) const AUDIT_AUTHOR_EMAIL: &str = "nature@localhost";
 /// Subject of the empty root commit every L1 commit is built on.
 const ROOT_COMMIT_SUBJECT: &str = "l1: audit repository initialized";
 

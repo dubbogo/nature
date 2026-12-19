@@ -12,7 +12,7 @@ use crate::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use crate::contracts::ports::{ApprovalDecision, ApprovalRecord, ApprovalRepository};
 
 /// Creates and loads durable approval records.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SqliteApprovalRepository {
     pool: SqlitePool,
 }

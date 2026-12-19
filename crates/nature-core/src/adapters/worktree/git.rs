@@ -26,12 +26,18 @@ pub struct GitWorktree {
 }
 
 /// Creates and validates Git Worktrees for Tasks.
+#[derive(Clone)]
 pub struct GitWorktreeAdapter {
     source: PathBuf,
     root: PathBuf,
 }
 
 impl GitWorktreeAdapter {
+    /// The source repository every Worktree of this adapter is created from.
+    pub(super) fn source(&self) -> PathBuf {
+        self.source.clone()
+    }
+
     /// Creates a new adapter rooted under the configured data directory.
     pub fn new(source: impl Into<PathBuf>, root: impl Into<PathBuf>) -> Self {
         Self {
@@ -42,6 +48,20 @@ impl GitWorktreeAdapter {
 
     /// Creates a Task-owned worktree and branch.
     pub fn create(&self, task_id: &str, branch: &str) -> Result<GitWorktree, StorageError> {
+        self.create_at(task_id, branch, None)
+    }
+
+    /// Creates a Task-owned worktree and branch starting at `start_point`
+    /// (the source `HEAD` when `None`).
+    ///
+    /// Enforcement point: `start_point` must be a full 40-hex commit id, so no revision
+    /// range, option-like string or branch name can reach Git through this path.
+    pub fn create_at(
+        &self,
+        task_id: &str,
+        branch: &str,
+        start_point: Option<&str>,
+    ) -> Result<GitWorktree, StorageError> {
         validate_task_id(task_id)?;
         validate_branch(branch)?;
         let path = self.root.join(task_id);
@@ -53,10 +73,19 @@ impl GitWorktreeAdapter {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(unavailable)?;
         }
-        run_git(
-            &self.source,
-            &["worktree", "add", "-b", branch, &path.to_string_lossy()],
-        )?;
+        let mut arguments = vec!["worktree", "add", "-b", branch];
+        let path_text = path.to_string_lossy();
+        arguments.push(&path_text);
+        // `git worktree add [-b <branch>] <path> [<commit-ish>]`: the start point follows the path.
+        if let Some(start_point) = start_point {
+            if !crate::contracts::evolution::is_sha256_hex(start_point) {
+                return Err(StorageError::Corrupt {
+                    reason: "worktree start point must be a 40-hex commit id".to_string(),
+                });
+            }
+            arguments.push(start_point);
+        }
+        run_git(&self.source, &arguments)?;
         if let Err(error) = self.verify_gitfile(&path) {
             let _ = run_git(&self.source, &["worktree", "prune"]);
             return Err(error);
@@ -154,25 +183,11 @@ fn run_git(root: &Path, arguments: &[&str]) -> Result<(), StorageError> {
     git_output(root, arguments).map(|_| ())
 }
 
-fn git_output(root: &Path, arguments: &[&str]) -> Result<String, StorageError> {
-    let hooks = empty_hooks_dir()?;
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .arg("-c")
-        .arg(format!("core.hooksPath={}", hooks.display()))
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-c")
-        .arg("commit.gpgsign=false")
-        .args(arguments)
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", empty_git_config()?)
-        .output()
-        .map_err(unavailable)?;
+/// Reads the stdout of one hardened Git invocation run in `root`.
+pub(super) fn git_output(root: &Path, arguments: &[&str]) -> Result<String, StorageError> {
+    let mut command = git_command(root)?;
+    command.args(arguments);
+    let output = command.output().map_err(unavailable)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     } else {
@@ -184,6 +199,31 @@ fn git_output(root: &Path, arguments: &[&str]) -> Result<String, StorageError> {
             ),
         })
     }
+}
+
+/// Builds a Git command for `root` with prompts, hooks, system and global configuration
+/// disabled and the environment cleared down to an explicit allow-list.
+pub(super) fn git_command(root: &Path) -> Result<Command, StorageError> {
+    let hooks = empty_hooks_dir()?;
+    let git_config = empty_git_config()?;
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            &format!("core.hooksPath={}", hooks.display()),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", git_config);
+    Ok(command)
 }
 
 fn empty_hooks_dir() -> Result<PathBuf, StorageError> {

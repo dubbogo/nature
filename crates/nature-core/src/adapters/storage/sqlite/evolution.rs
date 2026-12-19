@@ -151,17 +151,28 @@ impl EvolutionRepository for SqliteEvolutionRepository {
     }
 
     async fn get(&self, request_id: &RequestId) -> Result<EvolutionRecord, StorageError> {
-        let row =
-            sqlx::query_as::<_, (String, String, String, String, Option<String>, String, i64)>(
-                "SELECT tier, status, target_kind, target_payload, stable_commit,
-                    authorization_ref, created_at_millis
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                String,
+                i64,
+                i64,
+            ),
+        >(
+            "SELECT tier, status, target_kind, target_payload, stable_commit,
+                    authorization_ref, created_at_millis, updated_at_millis
              FROM evolution_requests WHERE request_id = ?",
-            )
-            .bind(request_id.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(busy_as_conflict)?
-            .ok_or_else(|| not_found(request_id))?;
+        )
+        .bind(request_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?
+        .ok_or_else(|| not_found(request_id))?;
         let (
             tier,
             status,
@@ -170,6 +181,7 @@ impl EvolutionRepository for SqliteEvolutionRepository {
             stable_commit,
             authorization_ref,
             created_at_millis,
+            updated_at_millis,
         ) = row;
         let tier = parse_tier(tier)?;
         let target = parse_target(&target_kind, &target_payload)?;
@@ -183,6 +195,7 @@ impl EvolutionRepository for SqliteEvolutionRepository {
                 created_at_millis,
             },
             status: parse_status(status)?,
+            updated_at_millis,
         })
     }
 
