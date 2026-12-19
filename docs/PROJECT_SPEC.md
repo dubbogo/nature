@@ -218,8 +218,6 @@ nature/
 ├── .gitignore
 ├── .gitattributes
 ├── AGENTS.md
-├── ARCHITECTURE.md
-├── IMPLEMENTATION_PLAN.md
 │
 ├── docs/
 │   ├── README.md
@@ -283,8 +281,8 @@ nature/
 目录结构按阶段逐步实现。尚未进入的阶段不要求提前创建全部实现文件。
 根目录另有一批项目级元数据文件（`README.md` / `README.en.md`、`LICENSE`、`NOTICE`、
 `CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`REVIEW.md`、`SECURITY.md`、`CHANGELOG.md`、
-`CLAUDE.md`），树中不逐一列出；`AGENTS.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`
-是入口三件套，固定放根目录。
+`CLAUDE.md`），树中不逐一列出；`AGENTS.md` 与本文件构成「改代码前必读」的一层，
+不另设独立的架构与实施计划文档。
 
 `.gitattributes` 负责统一 LF。
 
@@ -1821,18 +1819,16 @@ Docker Sandbox 不属于当前运行时必需能力。若未来需要启用，�
 
 必须严格按阶段实施。当前阶段测试和架构检查未通过，不得进入下一阶段。
 
-本节描述阶段目标、交付内容和验收边界，不维护具体 PR 编号、PR 状态或 Review 记录。这些实施跟踪信息由 `IMPLEMENTATION_PLAN.md` 维护。
+本节描述阶段目标、交付内容和验收边界，不维护具体 PR 编号、PR 状态或 Review 记录。
 
-阶段验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论与
-`IMPLEMENTATION_PLAN.md` 的阶段状态中；仓库不再保留 `PHASE<N>_REPORT.md` 阶段报告文件。
+阶段验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 Issue 的关闭评论中；
+仓库不保留 `PHASE<N>_REPORT.md` 阶段报告文件，也不另设实施计划文档。
 
 ### Phase 0：项目骨架与核心契约
 
 交付：
 
 - Cargo Workspace。
-- `ARCHITECTURE.md`。
-- `IMPLEMENTATION_PLAN.md`。
 - `AGENTS.md`。
 - `docs/PROJECT_SPEC.md`。
 - Contracts 类型和 Traits。
@@ -2627,7 +2623,7 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 
 1. 在确认后的目标项目根目录创建 Cargo Workspace 和 `crates/nature-core`；不得盲目嵌套项目目录。
 2. 创建根目录 `rust-toolchain.toml`，固定使用明确的 Rust Stable 工具链版本，并显式包含 `clippy`、`rustfmt` 两个组件。工具链版本应选择实施时已发布且团队可用的稳定版本，不使用 `nightly` 或浮动的 `stable` 作为不可复现的固定版本。
-3. 创建 `AGENTS.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_PLAN.md`。
+3. 创建 `AGENTS.md`。
 4. 保留本文件 `docs/PROJECT_SPEC.md` 作为项目规格，不得改写其安全不变量。
 5. 创建 `contracts/` 模块。
 6. 实现强类型 `AgentEvent`。
