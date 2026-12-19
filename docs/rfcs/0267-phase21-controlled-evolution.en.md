@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 21 — Controlled Evolution L1 / L2 / L3"
+title: "RFC 0267: Phase 21 — Controlled Evolution L1 / L2 / L3"
 description: "Phase 21 proposal: capability-evolution contracts that cannot grant themselves authority — atomic Skill writes in the data directory, offline restricted tool validation, Worktree-isolated core changes with human approval."
 ---
 
-[简体中文](0000-phase21-controlled-evolution.md) | English
+[简体中文](0267-phase21-controlled-evolution.md) | English
 
 - Proposal Name: `phase21_controlled_evolution`
 - Start Date: 2026-12-19
-- RFC PR: [dubbgo/nature#0000](https://github.com/dubbgo/nature/pull/0000)
+- RFC PR: [dubbgo/nature#267](https://github.com/dubbgo/nature/pull/267)
 - Tracking Issue: [dubbgo/nature#221](https://github.com/dubbgo/nature/issues/221)
 
 # Summary
@@ -112,7 +112,7 @@ pub struct EvolutionRequest {
 - **atomic write**: create a temp file with the same prefix in the target's directory
   (`.<name>.tmp-<request_id>`), write the content, `sync_all`, `rename` to the target. On any
   failure: remove the temp file, leave the target unchanged, audit `Failed`.
-- **digest**: compute the content digest (SHA-256, the same crate as the §10 Canonical JSON
+- **digest**: compute the content digest (SHA-256, the same crate as the spec §10 Canonical JSON
   digest) before writing and re-read the target after writing; a mismatch → `NeedsHumanCheck`.
 - **Git audit**: `audit_repo_dir` is a dedicated Git repository inside the data directory,
   `git init`-ed on first use. Every successful L1 write commits `l1: <slug>` with the
@@ -131,12 +131,12 @@ pub struct EvolutionRequest {
   out-of-bounds entry → `Rejected`.
 - **validation**: executed through the existing `Sandbox` Port;
   `SandboxConfig.allow_network = false`, `cpu_count` / `memory_bytes` / `process_limit` come
-  from `[[evolution.l2]]`, wrapped in `tokio::time::timeout(timeout_millis)`. A timeout →
+  from `[evolution.l2]`, wrapped in `tokio::time::timeout(timeout_millis)`. A timeout →
   `Failed` and the container is cleaned up.
 - **unavailable**: `SandboxError::Unavailable` → `Failed`; there is **no** host fallback.
 - **digest consistency**: compute a canonical digest of the directory before validation
-  (sorted relative paths + per-file content digest) and again after; a mismatch → `Tampered`,
-  `NeedsHumanCheck`, no registration.
+  (sorted relative paths + per-file content digest) and again after; a mismatch → `ValidationFinished` records `detail = "tampered"`, the
+  request enters `NeedsHumanCheck`, no registration.
 - **registration and revocation**: the registry entry is written to `tools/registry.json`
   inside the data directory (canonical JSON), **only** after a successful validation with a
   matching digest. Revocation deletes the entry. A failed registration (for example a disk
@@ -145,15 +145,19 @@ pub struct EvolutionRequest {
 ## 4. L3: Worktree-isolated core changes
 
 - **Worktree**: created by the existing `GitWorktreeAdapter`, branch `evolution/<request_id>`,
-  based on `stable_commit`. The Worktree root lives under the data directory, never inside the
-  user's source checkout.
+  based on `stable_commit`. The Worktree root lives under the data directory (`worktree_root`), never
+  inside the user's source checkout.
+  Creating the Worktree necessarily writes two kinds of metadata into the source repository's
+  `.git`: `refs/heads/evolution/<request_id>` and `.git/worktrees/<request_id>`; the Runtime may
+  write **only** those two and never touches the source repository's index, working files or `HEAD`.
 - **stable commit**: captured at request creation, 40 hex characters; gates and approval are
   bound to it. A Worktree `HEAD` that differs from `stable_commit` → `NeedsHumanCheck`.
 - **patch application**: the patch is applied only inside that Worktree; a failure → `Failed`.
 - **path policy**: every path touched by the patch must match one of
-  `[[evolution.l3]] allowed_paths`; any mismatch → `Rejected` and **gates do not run**. The
-  Phase 22 Supervisor paths (`crates/nature-supervisor/**`,
-  `tools/archcheck/tests/fixtures/v5[5-9]_*`, `tools/archcheck/tests/fixtures/v6*_*`) are
+  `[evolution.l3] allowed_paths`; any mismatch → `Rejected` and **gates do not run**. The
+  Phase 22 Supervisor paths (the Supervisor crate path — to be fixed by the Phase 22 RFC,
+  currently reserved as `crates/nature-supervisor/**` — `tools/archcheck/tests/fixtures/v5[5-9]_*`,
+  `tools/archcheck/tests/fixtures/v6*_*`) are
   always forbidden at the policy layer, even if configured.
 - **gates**: run inside the Worktree in order `cargo fmt --all -- --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings`,
@@ -187,10 +191,11 @@ only as data-directory-relative paths.
 ## 6. Configuration
 
 ```toml
-[[evolution]]
+[evolution]
 skills_dir = "skills"          # relative to data_dir; must resolve inside data_dir
 audit_repo_dir = "evolution-audit"
 tools_registry = "tools/registry.json"
+worktree_root = "worktrees"          # root of L3 Worktrees; must resolve inside data_dir
 
 [evolution.l2]
 cpu_count = 1.0
@@ -202,6 +207,7 @@ timeout_millis = 120000
 stable_commit = "<40-hex>"      # format checked at startup; existence is bound by the request
 allowed_paths = ["crates/nature-core/src/runtime/"]
 gate_timeout_millis = 1800000
+worktree_retention_millis = 604800000   # how long a final-state Worktree is kept (default 7 days)
 ```
 
 - Unknown keys, missing keys, paths that resolve outside `data_dir`, or an invalid
@@ -219,6 +225,7 @@ gate_timeout_millis = 1800000
 | L2 Sandbox container | Sandbox Port | `cleanup` on timeout/failure/completion |
 | L2 registry entry | data directory | deleted on revocation |
 | L3 Worktree | Runtime | kept after `Applied`/`Rejected` until `worktree_retention_millis` expires, then removed by `GitWorktreeAdapter`; **never** deletes user uncommitted content |
+| L3 branch ref `refs/heads/evolution/<request_id>` and `.git/worktrees/<request_id>` | Runtime | removed together with the Worktree (after `worktree_retention_millis`); no other ref is touched |
 | audit rows | data directory | never deleted |
 
 ## 8. Observability
@@ -249,7 +256,7 @@ gate_timeout_millis = 1800000
 | L3 unapproved merge | `l3_has_no_runtime_path_to_merge_default_branch` |
 | L1/L2 never escalate | `l1_l2_failure_never_escalates_tier` |
 | tier change audit and re-authorization | `tier_change_requires_new_authorization_and_is_audited` |
-| user source checkout untouched | `evolution_never_writes_user_source_checkout` |
+| user source checkout untouched | `evolution_never_writes_user_source_checkout` (asserts: apart from `refs/heads/evolution/*` and `.git/worktrees/*`, the source repository's index, working tree and `HEAD` are unchanged) |
 | immutable Phase 22 boundary | `l3_rejects_supervisor_paths_even_if_configured`; archcheck fixtures `v55_phase21_allowlist` / `v56_phase21_denied` pin the gate phase |
 
 # Drawbacks
@@ -269,7 +276,7 @@ gate_timeout_millis = 1800000
 - **L2 host fallback vs failure**: a host fallback would turn validation into "run arbitrary
   scripts on the user's machine"; failure is safer.
 - **L3 automatic merge vs human merge**: automatic merge requires the Runtime to hold write
-  authority over the default branch, which conflicts with the §9 permission enforcement point;
+  authority over the default branch, which conflicts with the spec §9 permission enforcement point;
   human merge keeps the final enforcement point.
 
 # Prior art
