@@ -893,11 +893,7 @@ mod tests {
         // prefix committed by the partial scan must survive.
         let mut continuation = directory_commit();
         continuation.full_scan = false;
-        continuation.cursor.resume_after = Some("b.md".to_string());
-        repository
-            .commit_poll(&source, &[], &continuation)
-            .await
-            .expect("second leg of the continuation");
+        continuation.files = vec![file("c.md")];
         continuation.cursor.resume_after = None;
         repository
             .commit_poll(&source, &[], &continuation)
