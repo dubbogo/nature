@@ -172,21 +172,19 @@ impl AuditRepo {
     }
 
     fn git_bytes(&self, arguments: &[&str]) -> Result<Vec<u8>, SkillFileError> {
+        let (hooks_dir, git_config) = self.support_files()?;
         let output = Command::new("git")
             .arg("-C")
             .arg(&self.repo_dir)
             .arg("-c")
-            .arg(format!("core.hooksPath={}", empty_hooks_dir()?.display()))
+            .arg(format!("core.hooksPath={}", hooks_dir.display()))
             .arg("-c")
             .arg("core.fsmonitor=false")
             .arg("-c")
             .arg("commit.gpgsign=false")
             .args(arguments)
             .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", empty_git_config()?)
+            .envs(git_environment(&git_config))
             .output()
             .map_err(|error| SkillFileError::Io(format!("git unavailable: {:?}", error.kind())))?;
         if output.status.success() {
@@ -200,10 +198,42 @@ impl AuditRepo {
     }
 }
 
+/// Parent variables forwarded to Git after `env_clear()` (AGENTS.md invariant 8).
+///
+/// Git needs `PATH` to resolve its own helpers; Windows additionally needs the profile and
+/// temp variables that `env_clear()` would otherwise remove.
+#[cfg(windows)]
+pub const FORWARDED_ENV_NAMES: [&str; 6] = ["PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"];
+
+/// Parent variables forwarded to Git after `env_clear()` (AGENTS.md invariant 8).
+#[cfg(not(windows))]
+pub const FORWARDED_ENV_NAMES: [&str; 2] = ["PATH", "HOME"];
+
+/// Builds the complete Git environment: forwarded parent variables plus the fixed
+/// `GIT_*` values that disable prompts, system and global configuration.
+///
+/// `PATH` is always present (empty when the parent lacks it) so Git can at least resolve
+/// its own executable directory; the other names are forwarded only when set.
+pub fn git_environment(git_config: &Path) -> Vec<(String, std::ffi::OsString)> {
+    let mut environment = Vec::new();
+    for name in FORWARDED_ENV_NAMES {
+        let value = std::env::var_os(name).unwrap_or_default();
+        environment.push(((*name).to_string(), value));
+    }
+    environment.push(("GIT_TERMINAL_PROMPT".to_string(), "0".into()));
+    environment.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".into()));
+    environment.push((
+        "GIT_CONFIG_GLOBAL".to_string(),
+        git_config.as_os_str().to_os_string(),
+    ));
+    environment
+}
+
 /// Whether `candidate` is a strict component-wise descendant of `base`.
 ///
 /// Both paths are made absolute and compared component by component; any `..` in `candidate`
-/// is rejected because `std::path::absolute` does not normalize it on Unix.
+/// is rejected because `std::path::absolute` does not normalize it on Unix. Drive prefixes
+/// and root components are allowed; everything else must be a normal segment.
 fn is_strict_descendant(base: &Path, candidate: &Path) -> bool {
     let (Ok(base), Ok(candidate)) = (std::path::absolute(base), std::path::absolute(candidate))
     else {
@@ -212,10 +242,20 @@ fn is_strict_descendant(base: &Path, candidate: &Path) -> bool {
     let plain = candidate.components().all(|component| {
         matches!(
             component,
-            std::path::Component::Normal(_) | std::path::Component::RootDir
+            std::path::Component::Normal(_)
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
         )
     });
     plain && candidate.starts_with(&base) && candidate != base
+}
+
+/// Whether `a` and `b` are component-wise descendants of one another.
+pub(crate) fn is_nested(a: &Path, b: &Path) -> bool {
+    match (std::path::absolute(a), std::path::absolute(b)) {
+        (Ok(a), Ok(b)) => a.starts_with(&b) || b.starts_with(&a),
+        _ => false,
+    }
 }
 
 fn validate_commit(commit: &str) -> Result<(), SkillFileError> {
@@ -270,16 +310,28 @@ fn sanitize_git_stderr(arguments: &[&str], stderr: &[u8]) -> String {
     format!("git {command} failed: {reason}")
 }
 
-fn empty_hooks_dir() -> Result<PathBuf, SkillFileError> {
-    let path = std::env::temp_dir().join(format!("nature-audit-hooks-{}", std::process::id()));
-    fs::create_dir_all(&path).map_err(|error| io_error(&error))?;
-    Ok(path)
-}
-
-fn empty_git_config() -> Result<PathBuf, SkillFileError> {
-    let path = std::env::temp_dir().join(format!("nature-audit-config-{}", std::process::id()));
-    fs::write(&path, []).map_err(|error| io_error(&error))?;
-    Ok(path)
+impl AuditRepo {
+    /// Returns `(hooks dir, global config file)`, both under `<repo_dir>/.nature/`.
+    ///
+    /// The hooks directory is always empty; the config file is created once with
+    /// `create_new` and never rewritten, so no shared temp location is followed or clobbered.
+    /// `git add` only ever stages `<slug>/<path>`, so these files never enter the audit tree.
+    fn support_files(&self) -> Result<(PathBuf, PathBuf), SkillFileError> {
+        let support = self.repo_dir.join(".nature");
+        let hooks = support.join("hooks");
+        fs::create_dir_all(&hooks).map_err(|error| io_error(&error))?;
+        let git_config = support.join("gitconfig");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&git_config)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(&error)),
+        }
+        Ok((hooks, git_config))
+    }
 }
 
 fn io_error(error: &std::io::Error) -> SkillFileError {
@@ -291,6 +343,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_environment_forwards_only_the_allow_list() {
+        let environment = git_environment(Path::new("/repo/.nature/gitconfig"));
+        let names: Vec<&str> = environment.iter().map(|(name, _)| name.as_str()).collect();
+        for name in FORWARDED_ENV_NAMES {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(
+            names,
+            [
+                &FORWARDED_ENV_NAMES[..],
+                &["GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            environment.iter().find(|(name, _)| name == "GIT_CONFIG_GLOBAL"),
+            Some(&(
+                "GIT_CONFIG_GLOBAL".to_string(),
+                "/repo/.nature/gitconfig".into()
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn audit_repo_must_be_inside_the_data_dir() {
         assert!(AuditRepo::new(Path::new("/data"), Path::new("/data/audit")).is_ok());
         assert_eq!(
@@ -303,6 +380,29 @@ mod tests {
         );
         assert_eq!(
             AuditRepo::new(Path::new("/data"), Path::new("/data/../audit")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audit_repo_must_be_inside_the_data_dir() {
+        assert!(AuditRepo::new(Path::new(r"C:\data"), Path::new(r"C:\data\audit")).is_ok());
+        assert!(AuditRepo::new(Path::new(r"C:\data"), Path::new(r"C:\data\a\b")).is_ok());
+        assert_eq!(
+            AuditRepo::new(Path::new(r"C:\data"), Path::new(r"C:\data-other\audit")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+        assert_eq!(
+            AuditRepo::new(Path::new(r"C:\data"), Path::new(r"C:\data")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+        assert_eq!(
+            AuditRepo::new(Path::new(r"C:\data"), Path::new(r"C:\data\..\audit")).err(),
+            Some(SkillFileError::AuditRepoOutsideDataDir)
+        );
+        assert_eq!(
+            AuditRepo::new(Path::new(r"C:\data"), Path::new(r"D:\data\audit")).err(),
             Some(SkillFileError::AuditRepoOutsideDataDir)
         );
     }

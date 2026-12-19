@@ -257,12 +257,14 @@ pub enum EvolutionAuditEvent {
     },
     /// A write, validation or gate started.
     ValidationStarted {
-        /// Gate that started, or `None` for L1/L2 validation.
+        /// Gate that started. Every pipeline records its own gate name (RFC 0268 v2
+        /// section 5): `"l1_write"` for L1, `"l2_sandbox"` for L2 and the cargo command
+        /// for each L3 gate.
         gate: Option<String>,
     },
     /// A write, validation or gate finished.
     ValidationFinished {
-        /// Gate that finished, or `None` for L1/L2 validation.
+        /// Gate that finished; the same gate name the matching `ValidationStarted` recorded.
         gate: Option<String>,
         /// Whether the step passed.
         passed: bool,

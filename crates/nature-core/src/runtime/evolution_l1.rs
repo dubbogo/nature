@@ -8,6 +8,10 @@
 //! state change is one conditional `record_status` with its audit event; the tier is never
 //! changed here. Cancellation is honoured only at checkpoints where nothing has been written,
 //! so a cancelled request never leaves a half-applied Skill or a temporary file behind.
+//!
+//! Recovery note: a request found in `Validating` at startup has no running pipeline. Its
+//! Skill file may have been written; a human must compare it with the audit repository before
+//! deciding, because the ledger is the only record that the write was or was not audited.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,7 +33,7 @@ pub const L1_GATE: &str = "l1_write";
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// Failures of the L1 pipeline that are not request outcomes.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum EvolutionL1Error {
     /// The ledger refused a transition or is unavailable; the stored status is authoritative.
     #[error("evolution ledger: {0}")]
@@ -46,6 +50,9 @@ pub enum EvolutionL1Error {
     /// Cancelled before the rollback changed anything.
     #[error("rollback cancelled")]
     Cancelled,
+    /// The on-disk Skill content no longer matches the applied audit commit.
+    #[error("skill content drifted since apply")]
+    ContentDrift,
 }
 
 /// Terminal result of one L1 apply.
@@ -165,6 +172,7 @@ impl L1SkillPipeline {
                 .await?;
             return Ok(L1Outcome::Cancelled);
         }
+        let previous = self.files.read_current(&slug, &relative_path)?;
         let written = match self
             .files
             .write(&slug, &relative_path, content, request_id.as_str())
@@ -177,19 +185,44 @@ impl L1SkillPipeline {
                 });
             }
         };
-        if written != expected {
-            let reason = "tampered";
-            self.record(
+        let finished = self
+            .record(
                 request_id,
                 EvolutionStatus::Validating,
-                EvolutionStatus::NeedsHumanCheck,
-                EvolutionAuditEvent::NeedsHumanCheck {
-                    reason: reason.to_string(),
+                EvolutionStatus::Validating,
+                EvolutionAuditEvent::ValidationFinished {
+                    gate: Some(L1_GATE.to_string()),
+                    passed: written == expected,
+                    detail: None,
                 },
             )
-            .await?;
+            .await;
+        if let Err(error) = &finished {
+            // No audit commit exists yet, so undoing the write keeps disk and ledger consistent.
+            if self
+                .files
+                .restore(&slug, &relative_path, previous.as_deref(), request_id.as_str())
+                .is_err()
+            {
+                self.record(
+                    request_id,
+                    EvolutionStatus::Validating,
+                    EvolutionStatus::NeedsHumanCheck,
+                    EvolutionAuditEvent::NeedsHumanCheck {
+                        reason: "ledger write failed and the skill could not be restored".to_string(),
+                    },
+                )
+                .await?;
+                return Ok(L1Outcome::NeedsHumanCheck {
+                    reason: "ledger write failed and the skill could not be restored".to_string(),
+                });
+            }
+            return Err(error.clone());
+        }
+        if written != expected {
+            self.needs_human_check(request_id, "tampered").await?;
             return Ok(L1Outcome::NeedsHumanCheck {
-                reason: reason.to_string(),
+                reason: "tampered".to_string(),
             });
         }
         self.record(
@@ -213,13 +246,30 @@ impl L1SkillPipeline {
         ) {
             Ok(commit) => commit,
             Err(_) => {
-                self.fail(request_id, "skill written but audit commit failed")
-                    .await?;
-                return Ok(L1Outcome::Failed {
-                    reason: "skill written but audit commit failed".to_string(),
+                // Enforcement point: an unaudited Skill file is never left in place. The
+                // pre-write content is restored first; only then is the failure recorded.
+                let restored = self.files.restore(
+                    &slug,
+                    &relative_path,
+                    previous.as_deref(),
+                    request_id.as_str(),
+                );
+                let reason = "skill written but audit commit failed";
+                if restored.is_ok() {
+                    self.fail(request_id, reason).await?;
+                    return Ok(L1Outcome::Failed {
+                        reason: reason.to_string(),
+                    });
+                }
+                self.needs_human_check(request_id, reason).await?;
+                return Ok(L1Outcome::NeedsHumanCheck {
+                    reason: reason.to_string(),
                 });
             }
         };
+        // The audit commit exists from here on, so a ledger failure must not undo the file:
+        // the request stays `Validating` and needs human inspection at startup (see module
+        // docs). The error is returned instead of being swallowed.
         self.record(
             request_id,
             EvolutionStatus::Validating,
@@ -233,6 +283,23 @@ impl L1SkillPipeline {
             digest: written,
             commit,
         })
+    }
+
+    /// Records `Validating -> NeedsHumanCheck` with a sanitized reason.
+    async fn needs_human_check(
+        &self,
+        request_id: &RequestId,
+        reason: &str,
+    ) -> Result<(), EvolutionL1Error> {
+        self.record(
+            request_id,
+            EvolutionStatus::Validating,
+            EvolutionStatus::NeedsHumanCheck,
+            EvolutionAuditEvent::NeedsHumanCheck {
+                reason: reason.to_string(),
+            },
+        )
+        .await
     }
 
     /// Rolls back an `Applied` L1 request and returns the revert commit.
@@ -274,6 +341,24 @@ impl L1SkillPipeline {
                 _ => None,
             })
             .ok_or(EvolutionL1Error::MissingAppliedCommit)?;
+        // Enforcement point (invariant 7): a rollback must not overwrite content that
+        // changed after the apply; drift is handed to a human and nothing is reverted.
+        if !self
+            .files
+            .matches_applied(&applied_commit, &slug, &relative_path)?
+        {
+            let reason = "skill content drifted since apply";
+            self.record(
+                request_id,
+                EvolutionStatus::Applied,
+                EvolutionStatus::NeedsHumanCheck,
+                EvolutionAuditEvent::NeedsHumanCheck {
+                    reason: reason.to_string(),
+                },
+            )
+            .await?;
+            return Err(EvolutionL1Error::ContentDrift);
+        }
         let previous = self
             .files
             .previous_content(&applied_commit, &slug, &relative_path)?;

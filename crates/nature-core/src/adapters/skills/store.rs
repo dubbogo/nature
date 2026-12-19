@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::audit_repo::AuditRepo;
+use super::audit_repo::{AuditRepo, is_nested};
 use super::l1::{digest_file, reject_symlinked_components, resolve_target, write_atomic};
 use crate::contracts::evolution_l1::{SkillFileError, SkillFilePort};
 
@@ -19,8 +19,14 @@ pub struct LocalSkillFiles {
 
 impl LocalSkillFiles {
     /// Binds the store to the configured Skill directory and audit repository.
-    pub fn new(skills_dir: PathBuf, audit: AuditRepo) -> Self {
-        Self { skills_dir, audit }
+    ///
+    /// Enforcement point: the audit repository must neither contain nor sit inside the Skill
+    /// directory, so no Skill path can reach the audit tree or the other way round.
+    pub fn new(skills_dir: PathBuf, audit: AuditRepo) -> Result<Self, SkillFileError> {
+        if is_nested(&skills_dir, audit.repo_dir()) {
+            return Err(SkillFileError::AuditRepoInsideSkillsDir);
+        }
+        Ok(Self { skills_dir, audit })
     }
 
     /// The configured Skill directory.
@@ -38,6 +44,19 @@ impl LocalSkillFiles {
 impl SkillFilePort for LocalSkillFiles {
     fn validate(&self, slug: &str, relative_path: &str) -> Result<(), SkillFileError> {
         self.target(slug, relative_path).map(|_| ())
+    }
+
+    fn read_current(
+        &self,
+        slug: &str,
+        relative_path: &str,
+    ) -> Result<Option<Vec<u8>>, SkillFileError> {
+        let target = self.target(slug, relative_path)?;
+        match fs::read(&target) {
+            Ok(content) => Ok(Some(content)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(SkillFileError::Io(format!("{:?}", error.kind()))),
+        }
     }
 
     fn write(
@@ -83,6 +102,22 @@ impl SkillFilePort for LocalSkillFiles {
         self.audit.revert(commit)
     }
 
+    fn matches_applied(
+        &self,
+        commit: &str,
+        slug: &str,
+        relative_path: &str,
+    ) -> Result<bool, SkillFileError> {
+        let relative = super::l1::validate_relative_path(relative_path)?;
+        let audit_file = format!("{slug}/{}", relative.to_forward_slash_string());
+        let recorded = self.audit.read_file_at(commit, &audit_file)?;
+        Ok(match (recorded, self.read_current(slug, relative_path)?) {
+            (Some(recorded), Some(current)) => recorded == current,
+            (None, None) => true,
+            _ => false,
+        })
+    }
+
     fn restore(
         &self,
         slug: &str,
@@ -98,6 +133,33 @@ impl SkillFilePort for LocalSkillFiles {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(SkillFileError::Io(format!("{:?}", error.kind()))),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_repo_may_not_overlap_the_skills_dir() {
+        let data = Path::new("/data");
+        let audit = |dir: &str| AuditRepo::new(data, &data.join(dir)).expect("audit repo");
+        assert!(
+            LocalSkillFiles::new(data.join("skills"), audit("evolution-audit")).is_ok(),
+            "siblings are fine"
+        );
+        for (skills, repo) in [
+            ("skills", "skills/audit"),
+            ("skills", "skills"),
+            ("skills/audit/x", "skills/audit"),
+        ] {
+            let audit_repo = AuditRepo::new(data, &data.join(repo)).expect("audit repo");
+            assert_eq!(
+                LocalSkillFiles::new(data.join(skills), audit_repo).err(),
+                Some(SkillFileError::AuditRepoInsideSkillsDir),
+                "{skills} vs {repo}"
+            );
         }
     }
 }

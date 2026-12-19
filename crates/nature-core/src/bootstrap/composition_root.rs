@@ -295,13 +295,17 @@ async fn build_persistent_with_registry(
     let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let evolution_l1 = match config.evolution() {
         Some(evolution) => {
-            let audit_repo = AuditRepo::new(config.data_dir(), evolution.audit_repo_dir())
-                .map_err(
-                    |error| crate::contracts::errors::StorageError::PreconditionFailed {
-                        reason: error.to_string(),
-                    },
-                )?;
-            let files = LocalSkillFiles::new(evolution.skills_dir().to_path_buf(), audit_repo);
+            let precondition = |error: crate::contracts::evolution_l1::SkillFileError| {
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: error.to_string(),
+                }
+            };
+            // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6).
+            let data_dir = config.data_dir();
+            let skills_dir = data_dir.join(evolution.skills_dir());
+            let audit_dir = data_dir.join(evolution.audit_repo_dir());
+            let audit_repo = AuditRepo::new(data_dir, &audit_dir).map_err(precondition)?;
+            let files = LocalSkillFiles::new(skills_dir, audit_repo).map_err(precondition)?;
             Some(Arc::new(L1SkillPipeline::new(
                 evolution_repository.clone(),
                 Arc::new(files),

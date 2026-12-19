@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use nature_core::adapters::skills::audit_repo::AuditRepo;
 use nature_core::adapters::skills::l1::{digest_bytes, write_atomic};
+use nature_core::bootstrap::{Config, build_persistent};
 use nature_core::adapters::skills::store::LocalSkillFiles;
 use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
@@ -76,7 +77,7 @@ async fn new_harness(clock: Arc<TestClock>) -> Harness {
     let repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let skills_dir = data_dir.join("skills");
     let audit = AuditRepo::new(&data_dir, &data_dir.join("evolution-audit")).expect("audit repo");
-    let files = Arc::new(LocalSkillFiles::new(skills_dir.clone(), audit.clone()));
+    let files = Arc::new(`n        LocalSkillFiles::new(skills_dir.clone(), audit.clone()).expect("skill files"),`n    );
     let pipeline = L1SkillPipeline::with_clock(repository.clone(), files, clock.closure());
     Harness {
         _temp: temp,
@@ -521,4 +522,177 @@ async fn l1_cancelled_between_steps_leaves_no_temp_file() {
     assert!(!harness.skills_dir.exists(), "no target and no temp file");
     assert!(temp_files(&harness.data_dir).is_empty());
     assert!(!harness.audit.repo_dir().exists());
+}
+
+#[tokio::test]
+async fn l1_declared_digest_mismatch_is_rejected_without_write() {
+    let harness = new_harness(TestClock::new()).await;
+    let content = b"actual content".as_slice();
+    let mut evolution_request =
+        request("digest-mismatch", "skill", "SKILL.md", b"declared content");
+    let EvolutionTarget::Skill { content_sha256, .. } = &mut evolution_request.target else {
+        panic!("skill target")
+    };
+    assert_ne!(content_sha256, &digest_bytes(content));
+    harness
+        .repository
+        .create(evolution_request)
+        .await
+        .expect("create");
+    let outcome = harness
+        .pipeline
+        .apply(&RequestId::new("digest-mismatch"), content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert_eq!(
+        outcome,
+        L1Outcome::Rejected {
+            reason: "content digest mismatch".to_string()
+        }
+    );
+    assert_eq!(
+        status(&harness, "digest-mismatch").await,
+        EvolutionStatus::Rejected
+    );
+    let events = audit(&harness, "digest-mismatch").await;
+    assert!(matches!(
+        events.last(),
+        Some(EvolutionAuditEvent::ValidationFinished {
+            passed: false,
+            ..
+        })
+    ));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, EvolutionAuditEvent::Applied { .. })));
+    assert!(!harness.skills_dir.exists(), "nothing may be written");
+    assert!(!harness.audit.repo_dir().exists(), "no audit commit");
+}
+
+#[tokio::test]
+async fn l1_audit_commit_failure_restores_previous_content() {
+    let harness = new_harness(TestClock::new()).await;
+    let previous = b"previous content".as_slice();
+    let content = b"new content".as_slice();
+    let target = harness.skills_dir.join("skill/SKILL.md");
+    write_atomic(&target, previous, "seed").expect("seed");
+    // A regular file where the audit repository directory belongs makes `git init` fail
+    // after the Skill file was already replaced.
+    fs::write(harness.data_dir.join("evolution-audit"), b"not a directory").expect("block");
+    harness
+        .repository
+        .create(request("audit-fail", "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    let outcome = harness
+        .pipeline
+        .apply(&RequestId::new("audit-fail"), content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert_eq!(
+        outcome,
+        L1Outcome::Failed {
+            reason: "skill written but audit commit failed".to_string()
+        }
+    );
+    assert_eq!(fs::read(&target).expect("restored"), previous);
+    assert_eq!(status(&harness, "audit-fail").await, EvolutionStatus::Failed);
+    assert!(matches!(
+        audit(&harness, "audit-fail").await.last(),
+        Some(EvolutionAuditEvent::Failed { reason }) if reason == "skill written but audit commit failed"
+    ));
+    assert!(temp_files(&harness.skills_dir).is_empty());
+}
+
+#[tokio::test]
+async fn l1_rollback_with_drifted_content_needs_human_check() {
+    let harness = new_harness(TestClock::new()).await;
+    let content = b"applied content".as_slice();
+    let target = harness.skills_dir.join("skill/SKILL.md");
+    harness
+        .repository
+        .create(request("drift", "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    harness
+        .pipeline
+        .apply(&RequestId::new("drift"), content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    let head_before = git(harness.audit.repo_dir(), &["rev-parse", "HEAD"]);
+    fs::write(&target, b"edited outside the runtime").expect("drift");
+
+    let refused = harness
+        .pipeline
+        .rollback(&RequestId::new("drift"), &CancellationToken::new())
+        .await;
+    assert!(matches!(refused, Err(EvolutionL1Error::ContentDrift)), "{refused:?}");
+    assert_eq!(
+        status(&harness, "drift").await,
+        EvolutionStatus::NeedsHumanCheck
+    );
+    assert!(matches!(
+        audit(&harness, "drift").await.last(),
+        Some(EvolutionAuditEvent::NeedsHumanCheck { reason })
+            if reason == "skill content drifted since apply"
+    ));
+    // Nothing was reverted or overwritten: the drifted file and the audit HEAD stay as is.
+    assert_eq!(fs::read(&target).expect("drifted"), b"edited outside the runtime");
+    assert_eq!(
+        git(harness.audit.repo_dir(), &["rev-parse", "HEAD"]),
+        head_before
+    );
+}
+
+#[tokio::test]
+async fn composition_with_evolution_boots_and_resolves_paths_under_data_dir() {
+    let data_dir = tempfile::tempdir_in(std::env::temp_dir()).expect("tempdir");
+    let stable_commit = "0123456789abcdef0123456789abcdef01234567";
+    let toml = format!(
+        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
+         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
+         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
+         [evolution.l2]\ncpu_count = 1.5\nmemory_bytes = 268435456\nprocess_limit = 128\n\
+         timeout_millis = 120000\n\
+         [evolution.l3]\nstable_commit = \"{stable_commit}\"\n\
+         allowed_paths = [\"crates/nature-core/src/runtime/\"]\n\
+         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n"
+    );
+    let config = Config::new(data_dir.path())
+        .with_signal_sources_toml(&toml)
+        .expect("config");
+    let evolution = config.evolution().expect("evolution settings");
+    assert_eq!(evolution.skills_dir(), Path::new("skills"));
+    assert_eq!(evolution.audit_repo_dir(), Path::new("evolution-audit"));
+
+    let (composition, _publisher) = build_persistent(&config)
+        .await
+        .expect("composition with [evolution] must boot");
+    let pipeline = composition
+        .evolution_l1()
+        .expect("l1 pipeline")
+        .clone();
+    let repository = composition
+        .evolution_repository()
+        .expect("evolution repository")
+        .clone();
+    let content = b"composed".as_slice();
+    let id = RequestId::new("composed-1");
+    repository
+        .create(request("composed-1", "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    let outcome = pipeline
+        .apply(&id, content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert!(matches!(outcome, L1Outcome::Applied { .. }), "{outcome:?}");
+    // The configured relative paths resolved against `data_dir`, not the process cwd.
+    let skill = data_dir.path().join("skills").join("skill/SKILL.md");
+    let audit_git = data_dir.path().join("evolution-audit").join(".git");
+    assert!(skill.is_file(), "{}", skill.display());
+    assert!(audit_git.is_dir(), "{}", audit_git.display());
+    assert_eq!(fs::read(&skill).expect("skill"), content);
+    assert!(!Path::new("skills").exists());
+    assert!(!Path::new("evolution-audit").exists());
 }

@@ -70,7 +70,7 @@ pub fn validate_relative_path(path: &str) -> Result<RelativePath, SkillFileError
         match component {
             Component::CurDir => {}
             Component::Normal(segment) => match segment.to_str() {
-                Some(segment) if !segment.is_empty() => components.push(segment.to_string()),
+                Some(segment) if is_valid_segment(segment) => components.push(segment.to_string()),
                 _ => return Err(SkillFileError::InvalidRelativePath),
             },
             _ => return Err(SkillFileError::InvalidRelativePath),
@@ -80,6 +80,34 @@ pub fn validate_relative_path(path: &str) -> Result<RelativePath, SkillFileError
         return Err(SkillFileError::InvalidRelativePath);
     }
     Ok(RelativePath { components })
+}
+
+/// Windows reserved device names; a segment with such a base name is rejected on every
+/// platform so a Skill tree stays portable.
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Whether one path segment is a plain, portable file name.
+///
+/// Rejects `:` and the other characters Windows forbids, control characters, trailing dots
+/// or spaces, and reserved device names (with or without an extension).
+pub fn is_valid_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment.ends_with('.') || segment.ends_with(' ') {
+        return false;
+    }
+    if segment
+        .chars()
+        .any(|char| char.is_control() || matches!(char, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let base = segment.split('.').next().unwrap_or(segment);
+    let base = base.trim_end_matches(' ');
+    let reserved = RESERVED_DEVICE_NAMES.iter().any(|name| base.eq_ignore_ascii_case(name));
+    let console = base.eq_ignore_ascii_case("CONIN$") || base.eq_ignore_ascii_case("CONOUT$");
+    !reserved && !console
 }
 
 /// Whether a Windows file-attributes value carries the reparse-point bit.
@@ -191,6 +219,12 @@ pub fn write_atomic(target: &Path, content: &[u8], request_id: &str) -> Result<(
     fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
     reject_symlinked_components(parent, target)?;
     let temp = parent.join(format!(".{name}.tmp-{}", temp_suffix(request_id)));
+    // A stale temporary file from an earlier attempt must not make `create_new` fail.
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&error)),
+    }
     let result = write_temp_then_rename(&temp, target, content);
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -261,6 +295,28 @@ mod tests {
                 "{path:?}"
             );
         }
+        for path in [
+            "a:stream",
+            "trailing.",
+            "trailing ",
+            "NUL",
+            "aux.md",
+            "COM1.txt",
+            "lpt9/skill.md",
+            "a/b?.md",
+        ] {
+            assert_eq!(
+                validate_relative_path(path).err(),
+                Some(SkillFileError::InvalidRelativePath),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            validate_relative_path("console/SKILL.md")
+                .unwrap()
+                .to_forward_slash_string(),
+            "console/SKILL.md"
+        );
         assert_eq!(
             validate_relative_path("./SKILL.md").unwrap().components(),
             ["SKILL.md"]
