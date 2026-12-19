@@ -123,19 +123,19 @@ pub struct EvolutionRequest {
   基于 `stable_commit`。Worktree 目录为 `worktree_root/<request_id>`（位于数据目录下），不在用户源仓库的工作区内。
   创建前若 `worktree_root/<request_id>` 已存在则 `Rejected`，不创建。创建 Worktree 必然在源仓库 `.git` 中写入两类元数据：`refs/heads/evolution/<request_id>` 与
   `.git/worktrees/<allocated>`——该目录名由 Git 分配，同名冲突时可能带后缀（如 `request11`），Runtime 不得假定它等于 `<request_id>`，而必须在创建后用 `git worktree list --porcelain` 读出实际路径并记录到请求上，后续校验与清理都用这个实际路径；Runtime **只**允许写这两处（外加 Git 自身为新引用写的 reflog `.git/logs/refs/heads/evolution/`），绝不触碰源仓库的 index、工作区文件或 `HEAD`。
-- **stable commit**：创建请求时捕获，40 位十六进制；门禁与审批都绑定该值。Worktree
-  `HEAD` 与 `stable_commit` 不一致 → `NeedsHumanCheck`。
+- **stable commit**：创建请求时捕获，40 位十六进制。在补丁提交之前（创建 Worktree、应用补丁、运行门禁），Worktree
+  `HEAD` 必须等于 `stable_commit`，否则 `NeedsHumanCheck`；补丁提交之后，审批绑定的是 `evolution/<request_id>` 这个 commit，并要求它的第一父提交仍等于 `stable_commit`。
 - **补丁应用**：补丁只应用在该 Worktree；应用失败 → `Failed`。
 - **路径策略**：补丁触及的每个路径必须匹配 `[evolution.l3] allowed_paths` 之一；任何
   不匹配 → `Rejected`，**门禁不运行**。Phase 22 的 Supervisor 路径
-  （Supervisor crate 路径——由 Phase 22 的 RFC 固定，当前预留为 `crates/nature-supervisor/**`），以及 `tools/archcheck/tests/fixtures/v5[5-9]_*`、
+  （Supervisor crate 路径——由 Phase 22 的 RFC 固定，当前预留为 `crates/nature-supervisor/**`——以及 `tools/archcheck/tests/fixtures/v5[5-9]_*`、
   `tools/archcheck/tests/fixtures/v6*_*`）在策略层永远禁止，即使配置列出它们也拒绝。
-- **提交补丁**：门禁通过后，把补丁以单个 commit 提交到 `evolution/<request_id>`（作者为 Runtime 标识），这样 Worktree 保持干净，后续 `git worktree remove` 不会因未提交变更而失败；审批针对的就是这个 commit。
 - **门禁**：在 Worktree 内按序执行 `cargo fmt --all -- --check`、
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
   `cargo test --locked --workspace`、`cargo run --locked --quiet -p nature-archcheck`，
   每条带 `gate_timeout_millis`。任一失败 → `Rejected`，审计记录失败的门禁名。
-- **人工审批**：门禁通过后走既有 `ApprovalRepository::enter_waiting`（释放资源锁）；
+- **提交补丁**：门禁全部通过后，把补丁以单个 commit 提交到 `evolution/<request_id>`（作者为 Runtime 标识），这样 Worktree 保持干净，后续 `git worktree remove` 不会因未提交变更而失败；审批针对的就是这个 commit。提交失败（例如 git 身份或 hook 拒绝）→ `Failed`，审计记录为 `ValidationFinished` { passed: false, detail: "commit_failed" }。
+- **人工审批**：补丁提交后走既有 `ApprovalRepository::enter_waiting`（释放资源锁）；
   批准后重新抢锁、`WorktreeStateValidator` 校验快照、原子消费一次性票据（TTL 30 秒）。
   人工拒绝 → `Rejected`；快照漂移 → `NeedsHumanCheck`；两种情况 Worktree 都保留供检查。
 - **不自动合并**：Runtime 没有任何通往默认分支的合并路径。`Applied` 后由人工决定
@@ -149,7 +149,7 @@ pub struct EvolutionRequest {
 |---|---|---|
 | `RequestCreated` | 请求通过校验 | request_id、tier、authorization_ref |
 | `TierEscalated` / `TierDeescalated` | 人工发起等级变化 | 旧/新 tier、**新** authorization_ref |
-| `ValidationStarted` / `ValidationFinished` | L1 写入、L2 验证、L3 门禁 | 结果（含失败门禁名） |
+| `ValidationStarted` / `ValidationFinished` | L1 写入、L2 验证、L3 门禁与补丁提交 | 结果（含失败门禁名） |
 | `AwaitingApproval` / `HumanDecided` | L3 审批 | decision、approver |
 | `Applied` | 终态成功 | 摘要 / commit |
 | `RolledBack` | 回滚完成 | 回滚到的 commit |

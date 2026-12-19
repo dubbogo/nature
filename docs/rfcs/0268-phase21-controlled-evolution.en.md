@@ -150,8 +150,8 @@ pub struct EvolutionRequest {
   If `worktree_root/<request_id>` already exists the request is `Rejected` and nothing is created. Creating the Worktree necessarily writes two kinds of metadata into the source repository's
   `.git`: `refs/heads/evolution/<request_id>` and `.git/worktrees/<allocated>` — that directory name is allocated by Git and may carry a suffix on a basename collision (for example `request11`), so the Runtime must not assume it equals `<request_id>`; after creation it reads the actual path with `git worktree list --porcelain` and records it on the request, and every later check and cleanup uses that recorded path; the Runtime may
   write **only** those two (plus Git's own reflog for the new ref under `.git/logs/refs/heads/evolution/`) and never touches the source repository's index, working files or `HEAD`.
-- **stable commit**: captured at request creation, 40 hex characters; gates and approval are
-  bound to it. A Worktree `HEAD` that differs from `stable_commit` → `NeedsHumanCheck`.
+- **stable commit**: captured at request creation, 40 hex characters. Until the patch is committed (Worktree creation, patch application, gates) the Worktree
+  `HEAD` must equal `stable_commit`, otherwise `NeedsHumanCheck`; after the patch is committed, the approval binds to the `evolution/<request_id>` commit and requires its first parent to still equal `stable_commit`.
 - **patch application**: the patch is applied only inside that Worktree; a failure → `Failed`.
 - **path policy**: every path touched by the patch must match one of
   `[evolution.l3] allowed_paths`; any mismatch → `Rejected` and **gates do not run**. The
@@ -159,12 +159,12 @@ pub struct EvolutionRequest {
   currently reserved as `crates/nature-supervisor/**`), `tools/archcheck/tests/fixtures/v5[5-9]_*`,
   `tools/archcheck/tests/fixtures/v6*_*`) are
   always forbidden at the policy layer, even if configured.
-- **commit the patch**: after the gates pass, commit the patch as a single commit on `evolution/<request_id>` (author = the Runtime identity) so the Worktree stays clean and a later `git worktree remove` cannot fail on uncommitted changes; the approval targets exactly that commit.
 - **gates**: run inside the Worktree in order `cargo fmt --all -- --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings`,
   `cargo test --locked --workspace`, `cargo run --locked --quiet -p nature-archcheck`, each
   with `gate_timeout_millis`. Any failure → `Rejected`; the audit records the failing gate.
-- **human approval**: after the gates pass, go through the existing
+- **commit the patch**: after every gate passes, commit the patch as a single commit on `evolution/<request_id>` (author = the Runtime identity) so the Worktree stays clean and a later `git worktree remove` cannot fail on uncommitted changes; the approval targets exactly that commit. A commit failure (for example a git identity or hook rejection) → `Failed`, audited as `ValidationFinished` { passed: false, detail: "commit_failed" }.
+- **human approval**: after the patch is committed, go through the existing
   `ApprovalRepository::enter_waiting` (resource locks released); on approval re-acquire locks,
   validate the snapshot with `WorktreeStateValidator` and atomically consume a one-shot ticket
   (30-second TTL). Human rejection → `Rejected`; snapshot drift → `NeedsHumanCheck`; in both cases
@@ -180,7 +180,7 @@ The audit ledger is append-only (the adapter has no UPDATE/DELETE path). Event t
 |---|---|---|
 | `RequestCreated` | request passes validation | request_id, tier, authorization_ref |
 | `TierEscalated` / `TierDeescalated` | human-initiated tier change | old/new tier, the **new** authorization_ref |
-| `ValidationStarted` / `ValidationFinished` | L1 write, L2 validation, L3 gates | result (including the failing gate) |
+| `ValidationStarted` / `ValidationFinished` | L1 write, L2 validation, L3 gates and the patch commit | result (including the failing gate) |
 | `AwaitingApproval` / `HumanDecided` | L3 approval | decision, approver |
 | `Applied` | successful final state | digest / commit |
 | `RolledBack` | rollback complete | commit rolled back to |
