@@ -2581,6 +2581,7 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 ### 17.20 Phase 20
 
 - 显著度 59/60/61、忽略 0/1/多次、有效增量下限 5 的边界测试。
+- 显著度达到 `salience_cap` 时记录 `Inbox{TooLarge}` 并消费显著度，后续信号从 0 重新累计的恢复测试。
 - 22:59/23:00/07:59/08:00、跨午夜和显式时区测试。
 - 每日非紧急配额 2/3/4、紧急事件、24 小时冷却边界与重启后一致性测试。
 - 未通过门控时只写 Inbox/deferred，不调用 Notice Adapter。
