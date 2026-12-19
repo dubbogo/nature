@@ -16,11 +16,11 @@ use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::bootstrap::{Config, build_persistent};
 use nature_core::contracts::errors::StorageError;
-use nature_core::contracts::evolution_l1::{SkillFileError, SkillFilePort};
 use nature_core::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRepository, EvolutionRequest, EvolutionStatus, EvolutionTarget,
     EvolutionTier, RequestId,
 };
+use nature_core::contracts::evolution_l1::{SkillFileError, SkillFilePort};
 use nature_core::runtime::evolution_l1::{EvolutionL1Error, L1Outcome, L1SkillPipeline};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -804,7 +804,11 @@ async fn l1_unreadable_current_content_fails_without_touching_the_file() {
         .await
         .expect("create");
     let outcome = pipeline
-        .apply(&RequestId::new("unreadable"), content, &CancellationToken::new())
+        .apply(
+            &RequestId::new("unreadable"),
+            content,
+            &CancellationToken::new(),
+        )
         .await
         .expect("apply");
     assert_eq!(
