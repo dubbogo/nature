@@ -24,16 +24,35 @@
 //!   untouched and no new entry behind.
 //! - Revocation removes the entry and records an audited `Applied -> RolledBack` transition. If
 //!   the ledger write fails after the registry changed, the registry is restored; when that
-//!   compensation fails too, the request moves to `NeedsHumanCheck`.
+//!   compensation fails too, the request moves to `NeedsHumanCheck`, or
+//!   [`L2Error::RecoveryRequired`] is returned when even that cannot be recorded.
+//! - `stop` and `cleanup` are bounded: a hanging Docker never blocks the ledger record. When
+//!   removal cannot be confirmed the request is `Failed{"sandbox cleanup unresolved"}`.
+//! - A deadline that expires before `create` returns a container id is *not* recorded: the
+//!   request stays `Validating` and [`L2Outcome::Unresolved`] is returned, because the RFC 0268
+//!   section 7 operator procedure finds the possibly affected requests by that status.
+//! - A run that may have executed is re-digested before it is classified, so a timed-out or
+//!   cancelled script that changed the directory is `NeedsHumanCheck{"tampered"}`, not `Failed`.
 //!
 //! Limitations: the directory is mounted read-write because the Port has no read-only mount, the
 //! digest comparison is the compensating control; there is no file-size cap on the tool
 //! directory, so the digest cost grows with its content.
 //!
-//! Lifecycle limit: when [`Sandbox::create`] exceeds the timeout, the container id never
-//! returns, so the container cannot be cleaned up and the request stays `Validating`. It is
-//! never guessed or reconciled automatically; the operator procedure in the RFC 0268 appendix
-//! on identifying and recovering leftover containers applies.
+//! Lifecycle limits and non-goals:
+//!
+//! - When [`Sandbox::create`] exceeds the timeout, the container id never returns, so the
+//!   container cannot be cleaned up by the Runtime. It is never guessed or reconciled
+//!   automatically; the operator procedure in the RFC 0268 appendix on identifying and
+//!   recovering leftover containers applies.
+//! - Startup reconciliation of an interrupted registry/ledger handoff (process stopped between
+//!   the registry rename and the ledger commit) is a non-goal of this module. A live caller is
+//!   compensated and, when that fails, receives [`L2Error::RecoveryRequired`]; after a restart
+//!   the disagreement (entry without `Applied`, or `Applied` without entry) must be reconciled
+//!   by hand through the same RFC operator procedure. Nothing here executes an orphaned entry.
+//! - One validator instance owns one registry. The composition root builds exactly one per
+//!   data directory; instances sharing a registry file are not serialized across processes.
+//! - The Docker adapter buffers tool output on the host without a byte limit; bounding that
+//!   collection is a change to the adapter Port and is out of scope here.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -52,9 +71,7 @@ use crate::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionStatus, EvolutionTarget,
     EvolutionTier, RequestId,
 };
-use crate::contracts::sandbox::{
-    Sandbox, SandboxCleanupResult, SandboxConfig, SandboxError, SandboxHandle,
-};
+use crate::contracts::sandbox::{Sandbox, SandboxConfig, SandboxError, SandboxHandle};
 use crate::kernel::json_digest::{canonical_json, canonical_sha256};
 
 /// Audit gate name recorded for every L2 validation step.
@@ -128,9 +145,43 @@ pub enum L2Error {
     /// Revocation needs an `Applied` request; other statuses are handled by a human.
     #[error("request is not applied")]
     NotApplied,
+    /// The configured registry would live outside the data directory or behind a link.
+    #[error("tool registry must resolve inside the data directory without links")]
+    RegistryOutsideDataDir,
+    /// The registry would be written inside the directory being validated.
+    #[error("tool directory contains the tool registry")]
+    RegistryInsideDirectory,
+    /// A file below the tool directory has no UTF-8 relative path, so it cannot be checked.
+    #[error("tool directory contains a file whose path cannot be represented")]
+    UnrepresentablePath,
+    /// The registry and the ledger disagree and no durable signal could be recorded.
+    ///
+    /// Not retryable: a retry sees `AlreadyRegistered` / `NotApplied` / `NotRegistered`
+    /// without repairing anything. The RFC 0268 operator procedure must reconcile the entry
+    /// and the request status by hand.
+    #[error("registry and ledger disagree for request {request_id}; manual recovery is required")]
+    RecoveryRequired {
+        /// Request whose registry entry and ledger status disagree.
+        request_id: String,
+        /// The ledger error that started the compensation.
+        ledger: Box<StorageError>,
+        /// How the registry disagrees with the ledger.
+        drift: RegistryDrift,
+        /// The error of the `NeedsHumanCheck` write that also failed.
+        audit: Box<StorageError>,
+    },
     /// The registry file is not canonical JSON.
     #[error("tool registry is not valid JSON")]
     CorruptRegistry,
+}
+
+/// How the registry disagrees with the ledger after a failed compensation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryDrift {
+    /// A registration entry exists while the request is not `Applied`.
+    EntryWithoutApplied,
+    /// No entry exists while the request is still `Applied`.
+    EntryAbsentWhileApplied,
 }
 
 /// Sandbox limits and time budget applied to one validation.
@@ -141,6 +192,8 @@ pub struct L2Limits {
     memory_bytes: u64,
     process_limit: u32,
     timeout_millis: u64,
+    stop_budget: Duration,
+    cleanup_budget: Duration,
 }
 
 impl L2Limits {
@@ -153,21 +206,38 @@ impl L2Limits {
             memory_bytes,
             process_limit,
             timeout_millis,
+            stop_budget: Duration::from_millis(STOP_BUDGET_MILLIS),
+            cleanup_budget: Duration::from_millis(CLEANUP_BUDGET_MILLIS),
         }
+    }
+
+    /// Overrides the bounded waits for `stop` and `cleanup` (mainly for tests).
+    pub fn with_cleanup_budgets(mut self, stop_budget: Duration, cleanup_budget: Duration) -> Self {
+        self.stop_budget = stop_budget;
+        self.cleanup_budget = cleanup_budget;
+        self
+    }
+
+    fn stop_budget(&self) -> Duration {
+        self.stop_budget
+    }
+
+    fn cleanup_budget(&self) -> Duration {
+        self.cleanup_budget
     }
 
     fn sandbox_config(
         &self,
         directory: &Path,
-        entry_point: &str,
+        entry_command_path: &str,
     ) -> Result<SandboxConfig, L2Error> {
-        let (_, interpreter) = interpreter_for(entry_point)?;
+        let (_, interpreter) = interpreter_for(entry_command_path)?;
         Ok(SandboxConfig {
             image: self.image.clone(),
             workspace: directory.to_string_lossy().into_owned(),
             command: vec![
                 interpreter.to_string(),
-                format!("{WORKSPACE_MOUNT}/{entry_point}"),
+                format!("{WORKSPACE_MOUNT}/{entry_command_path}"),
             ],
             cpu_count: self.cpu_count,
             memory_bytes: self.memory_bytes,
@@ -177,7 +247,8 @@ impl L2Limits {
     }
 }
 
-/// Terminal outcome of one validation; `Passed` is not terminal and still needs registration.
+/// Outcome of one validation; `Passed` is not terminal and still needs registration, and
+/// `Unresolved` is not terminal either: the ledger stays `Validating` for the operator procedure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L2Outcome {
     /// Validation passed; `digest` is the canonical directory digest that registration binds to.
@@ -197,7 +268,36 @@ pub enum L2Outcome {
     },
     /// The directory changed during validation; a human must inspect it.
     NeedsHumanCheck,
+    /// The Sandbox deadline expired (or cancellation arrived) before `create` returned a
+    /// container id. Nothing is recorded and the request stays `Validating`; the RFC 0268
+    /// section 7 operator procedure identifies possibly affected requests by that status.
+    Unresolved {
+        /// Sanitized reason for the caller's log.
+        reason: String,
+    },
 }
+
+/// Result of the bounded stop + remove sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupOutcome {
+    /// Docker confirmed the container is gone.
+    Removed,
+    /// Docker did not confirm removal; the container may still exist.
+    Unresolved,
+}
+
+/// Audit reason when Docker could not confirm removal.
+pub const CLEANUP_UNRESOLVED: &str = "sandbox cleanup unresolved";
+/// Default upper bound for the `stop` attempt.
+const STOP_BUDGET_MILLIS: u64 = 15_000;
+/// Default upper bound for the `cleanup` attempt, independent of the validation deadline.
+const CLEANUP_BUDGET_MILLIS: u64 = 30_000;
+/// Reason when the deadline expired before a container id arrived.
+pub const UNRESOLVED_CREATE_TIMEOUT: &str =
+    "sandbox create timed out before a container id was returned";
+/// Reason when cancellation arrived before a container id arrived.
+pub const UNRESOLVED_CANCELLED: &str =
+    "sandbox create was cancelled before a container id was returned";
 
 /// One entry of `tools/registry.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +397,40 @@ impl L2ToolValidator {
                     .await;
             }
         };
+        // The registry would be written inside the mounted directory and make the digest stale.
+        if self.registry_inside(&directory) {
+            return self
+                .finish(
+                    request_id,
+                    EvolutionStatus::Rejected,
+                    reject("tool directory contains the tool registry"),
+                )
+                .await;
+        }
+        let checked_entry = match check_entry_point(&directory, entry_point) {
+            Ok(path) => path,
+            Err(_) => {
+                return self
+                    .finish(
+                        request_id,
+                        EvolutionStatus::Rejected,
+                        reject("entry point missing or outside the allow-list"),
+                    )
+                    .await;
+            }
+        };
+        let entry_command_path = match relative_path(&directory, &checked_entry) {
+            Some(relative) => relative,
+            None => {
+                return self
+                    .finish(
+                        request_id,
+                        EvolutionStatus::Rejected,
+                        reject("entry point path cannot be represented"),
+                    )
+                    .await;
+            }
+        };
         if let Err(error) = check_file_types(&directory) {
             return self
                 .finish(
@@ -308,22 +442,13 @@ impl L2ToolValidator {
                 )
                 .await;
         }
-        if check_entry_point(&directory, entry_point).is_err() {
-            return self
-                .finish(
-                    request_id,
-                    EvolutionStatus::Rejected,
-                    reject("entry point missing or outside the allow-list"),
-                )
-                .await;
-        }
 
         let before = match digest_directory(&directory) {
             Ok(digest) => digest,
             Err(_) => return self.fail(request_id, "directory digest failed").await,
         };
 
-        let config = match self.limits.sandbox_config(&directory, entry_point) {
+        let config = match self.limits.sandbox_config(&directory, &entry_command_path) {
             Ok(config) => config,
             Err(_) => {
                 return self
@@ -335,6 +460,8 @@ impl L2ToolValidator {
                     .await;
             }
         };
+        let started = tokio::time::Instant::now();
+        let budget = Duration::from_millis(self.limits.timeout_millis);
         let mut handle: Option<SandboxHandle> = None;
         let run = {
             let sandbox = self.sandbox.as_ref();
@@ -346,7 +473,6 @@ impl L2ToolValidator {
                 sandbox.execute(&created).await
             }
         };
-        let budget = Duration::from_millis(self.limits.timeout_millis);
         let result = tokio::select! {
             biased;
             _ = token.cancelled() => Err(RunFailure::Cancelled),
@@ -356,25 +482,37 @@ impl L2ToolValidator {
                 Err(_) => Err(RunFailure::Timeout),
             },
         };
-        if let Some(created) = handle.as_ref()
-            && self.cleanup(created).await.is_err()
-        {
-            return self.fail(request_id, "sandbox cleanup failed").await;
-        }
-        let execution = match result {
-            Ok(execution) => execution,
-            Err(RunFailure::Timeout) => return self.fail(request_id, "timeout").await,
-            Err(RunFailure::Cancelled) => return self.fail(request_id, "cancelled").await,
-            Err(RunFailure::Sandbox(error)) => {
-                return self
-                    .fail(request_id, sanitized_sandbox_reason(&error))
-                    .await;
-            }
-        };
 
-        // Any post-validation change, including a file that appeared, vanished or became a
-        // symlink, is uncertain rather than merely failed.
-        if digest_directory(&directory).ok().as_deref() != Some(before.as_str()) {
+        // A deadline that expired before `create` returned a container id leaves a container the
+        // Runtime cannot name. RFC 0268 section 7 reserves that case for the operator procedure,
+        // which matches mounts of requests still in `Validating`: nothing is recorded here.
+        let unresolved_create =
+            handle.is_none() && matches!(result, Err(RunFailure::Timeout | RunFailure::Cancelled));
+        if unresolved_create {
+            return Ok(L2Outcome::Unresolved {
+                reason: match result {
+                    Err(RunFailure::Cancelled) => UNRESOLVED_CANCELLED,
+                    _ => UNRESOLVED_CREATE_TIMEOUT,
+                }
+                .to_string(),
+            });
+        }
+
+        if let Some(created) = handle.as_ref() {
+            let remaining = budget.saturating_sub(started.elapsed());
+            let stop_budget = remaining.min(self.limits.stop_budget());
+            if self.cleanup(created, stop_budget).await == CleanupOutcome::Unresolved {
+                // The container may still exist; the RFC 0268 leftover-container procedure
+                // applies. The request is recorded as failed, not left in `Validating`.
+                return self.fail(request_id, CLEANUP_UNRESOLVED).await;
+            }
+        }
+
+        // The entry point may have run (a handle existed), so the directory is re-digested
+        // before the run is classified: a changed directory is uncertain, never merely failed.
+        let ran = handle.is_some();
+        let tampered = ran && digest_directory(&directory).ok().as_deref() != Some(before.as_str());
+        if tampered {
             return self
                 .finish(
                     request_id,
@@ -383,6 +521,27 @@ impl L2ToolValidator {
                 )
                 .await;
         }
+        let interrupted = if token.is_cancelled() {
+            Some("cancelled")
+        } else {
+            match &result {
+                Err(RunFailure::Timeout) => Some("timeout"),
+                Err(RunFailure::Cancelled) => Some("cancelled"),
+                _ => None,
+            }
+        };
+        if let Some(reason) = interrupted {
+            return self.fail(request_id, reason).await;
+        }
+        let execution = match result {
+            Ok(execution) => execution,
+            Err(RunFailure::Sandbox(error)) => {
+                return self
+                    .fail(request_id, sanitized_sandbox_reason(&error))
+                    .await;
+            }
+            Err(_) => unreachable!("timeout and cancellation are handled above"),
+        };
         if execution.exit_code != 0 {
             // Tool output is never written to the audit.
             return self
@@ -420,6 +579,7 @@ impl L2ToolValidator {
             }
             L2Outcome::NeedsHumanCheck => (false, TAMPERED_DETAIL.to_string()),
             L2Outcome::Passed { digest } => (true, digest.clone()),
+            L2Outcome::Unresolved { reason } => (false, reason.clone()),
         };
         let event = match next {
             EvolutionStatus::Failed => EvolutionAuditEvent::Failed {
@@ -454,13 +614,21 @@ impl L2ToolValidator {
         .await
     }
 
-    /// Stops and removes the container; the container is running between `start` and `stop`.
-    async fn cleanup(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
-        let _ = self.sandbox.stop(handle).await;
-        match self.sandbox.cleanup(handle).await {
-            Ok(SandboxCleanupResult::Completed | SandboxCleanupResult::AlreadyGone) => Ok(()),
-            Err(error) => Err(error),
+    /// Stops and removes the container with bounded waits, so a hanging Docker never blocks
+    /// the ledger record or the return. `stop` gets at most `stop_budget` (what is left of the
+    /// validation deadline, capped); `cleanup` always runs afterwards with its own fixed budget.
+    async fn cleanup(&self, handle: &SandboxHandle, stop_budget: Duration) -> CleanupOutcome {
+        let _ = tokio::time::timeout(stop_budget, self.sandbox.stop(handle)).await;
+        match tokio::time::timeout(self.limits.cleanup_budget(), self.sandbox.cleanup(handle)).await
+        {
+            Ok(Ok(_)) => CleanupOutcome::Removed,
+            Ok(Err(_)) | Err(_) => CleanupOutcome::Unresolved,
         }
+    }
+
+    /// Whether the registry file would live inside `directory` (or be `directory` itself).
+    fn registry_inside(&self, directory: &Path) -> bool {
+        self.registry_path().starts_with(directory)
     }
 
     /// Registers a validated tool in the configured registry.
@@ -469,10 +637,11 @@ impl L2ToolValidator {
     /// passed L2 validation whose recorded digest equals `digest`, and the directory must still
     /// hash to `digest`. Otherwise nothing is written. If the ledger cannot record `Applied`,
     /// the new entry is removed again; a request whose compensation fails goes to
-    /// `NeedsHumanCheck`.
+    /// `NeedsHumanCheck`, or yields [`L2Error::RecoveryRequired`] when even that cannot be
+    /// recorded.
     pub async fn register(&self, request_id: &RequestId, digest: &str) -> Result<(), L2Error> {
         let _guard = self.registry_write.lock().await;
-        let registry_path = self.registry_path();
+        let registry_path = self.contained_registry_path()?;
         let record = self.repository.get(request_id).await?;
         let (directory_rel, entry_point) = l2_target(&record)?;
         if record.status != EvolutionStatus::Validating {
@@ -494,6 +663,9 @@ impl L2ToolValidator {
             .map_err(|_| L2Error::InvalidDirectory)?;
         if digest_directory(&directory)? != digest {
             return Err(L2Error::NotValidated);
+        }
+        if self.registry_inside(&directory) {
+            return Err(L2Error::RegistryInsideDirectory);
         }
 
         let mut entries = load_registry(&registry_path)?;
@@ -533,7 +705,10 @@ impl L2ToolValidator {
                         existed: registry_existed,
                         entries: &previous,
                     },
-                    REGISTER_LEDGER_FAILED,
+                    Compensation {
+                        reason: REGISTER_LEDGER_FAILED,
+                        drift: RegistryDrift::EntryWithoutApplied,
+                    },
                     error,
                 )
                 .await);
@@ -544,11 +719,13 @@ impl L2ToolValidator {
     /// Removes the request's entry from the registry and records `Applied -> RolledBack`.
     ///
     /// Enforcement point: the request must be `Applied`; the entry is removed first and, if the
-    /// ledger cannot record the rollback, restored again. A request whose compensation fails
-    /// goes to `NeedsHumanCheck` and keeps its entry for a human to remove.
+    /// ledger cannot record the rollback, restored again. When that restoration fails the entry
+    /// stays **absent** while the request is still `Applied`: the request goes to
+    /// `NeedsHumanCheck` when the ledger accepts that, otherwise [`L2Error::RecoveryRequired`]
+    /// is returned for the RFC 0268 operator procedure.
     pub async fn revoke(&self, request_id: &RequestId) -> Result<(), L2Error> {
         let _guard = self.registry_write.lock().await;
-        let registry_path = self.registry_path();
+        let registry_path = self.contained_registry_path()?;
         if self.repository.get(request_id).await?.status != EvolutionStatus::Applied {
             return Err(L2Error::NotApplied);
         }
@@ -581,7 +758,10 @@ impl L2ToolValidator {
                         existed: true,
                         entries: &restored,
                     },
-                    REVOKE_LEDGER_FAILED,
+                    Compensation {
+                        reason: REVOKE_LEDGER_FAILED,
+                        drift: RegistryDrift::EntryAbsentWhileApplied,
+                    },
                     error,
                 )
                 .await);
@@ -589,32 +769,84 @@ impl L2ToolValidator {
         Ok(())
     }
 
-    /// Restores the registry after a ledger failure; a failing restoration is audited as
-    /// `NeedsHumanCheck`. The ledger error is returned either way.
+    /// The registry and the ledger must agree on every exit path: after a ledger failure the
+    /// registry is restored; if that fails the request is recorded as `NeedsHumanCheck`; if
+    /// that fails too the disagreement is returned typed, because a retry cannot repair it.
     async fn compensate(
         &self,
         request_id: &RequestId,
         from: EvolutionStatus,
         restore: RegistryRestore<'_>,
-        reason: &'static str,
+        compensation: Compensation,
         error: StorageError,
     ) -> L2Error {
-        if !restore.apply() {
-            let _ = self
-                .repository
-                .record_status(
-                    request_id,
-                    from,
-                    EvolutionStatus::NeedsHumanCheck,
-                    EvolutionAuditEvent::NeedsHumanCheck {
-                        reason: reason.to_string(),
-                    },
-                    now_millis(),
-                )
-                .await;
+        if restore.apply() {
+            return error.into();
         }
-        error.into()
+        match self
+            .repository
+            .record_status(
+                request_id,
+                from,
+                EvolutionStatus::NeedsHumanCheck,
+                EvolutionAuditEvent::NeedsHumanCheck {
+                    reason: compensation.reason.to_string(),
+                },
+                now_millis(),
+            )
+            .await
+        {
+            // The ledger durably flags the request; a retry will be refused by status, so the
+            // bare ledger error cannot be mistaken for progress.
+            Ok(()) => error.into(),
+            Err(audit_error) => L2Error::RecoveryRequired {
+                request_id: request_id.as_str().to_string(),
+                ledger: Box::new(error),
+                drift: compensation.drift,
+                audit: Box::new(audit_error),
+            },
+        }
     }
+
+    /// The registry location, proven to live inside the data directory through components that
+    /// are neither links nor reparse points.
+    ///
+    /// Enforcement point for every registry read, write and compensation: `with_registry_path`
+    /// cannot move the registry outside the data directory, lexically or through a link.
+    fn contained_registry_path(&self) -> Result<PathBuf, L2Error> {
+        let relative = &self.registry_path;
+        let outside = || L2Error::RegistryOutsideDataDir;
+        if relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(outside());
+        }
+        let target = normalize_lexical(&self.data_dir.join(relative));
+        if target == self.data_dir || !target.starts_with(&self.data_dir) {
+            return Err(outside());
+        }
+        let mut current = self.data_dir.clone();
+        for component in relative.components() {
+            if let Component::Normal(part) = component {
+                current.push(part);
+            }
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if is_link(&metadata) => return Err(outside()),
+                Ok(metadata) if current == target || metadata.is_dir() => {}
+                Ok(_) => return Err(outside()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(outside()),
+            }
+        }
+        Ok(target)
+    }
+}
+
+/// What a failed ledger write leaves behind and how to describe it in the audit.
+struct Compensation {
+    reason: &'static str,
+    drift: RegistryDrift,
 }
 
 /// The registry state to put back when a ledger write fails after the registry changed:
@@ -738,12 +970,16 @@ fn walk(directory: &Path) -> Result<Vec<(String, PathBuf)>, L2Error> {
             // `symlink_metadata` never follows the link, so a linked directory is seen as a link.
             let metadata = fs::symlink_metadata(&path).map_err(|_| read_error())?;
             if is_link(&metadata) || !metadata.is_dir() && !metadata.is_file() {
+                // The name is never echoed: it may not even be valid UTF-8.
                 let relative = relative_path(root, &path).unwrap_or_default();
                 return Err(disallowed(&relative));
             }
             if metadata.is_dir() {
                 visit(root, &path, files)?;
-            } else if let Some(relative) = relative_path(root, &path) {
+            } else {
+                // A file the manifest cannot name must not be skipped: Docker would still
+                // mount it, so the submission is refused instead.
+                let relative = relative_path(root, &path).ok_or(L2Error::UnrepresentablePath)?;
                 files.push((relative, path));
             }
         }
