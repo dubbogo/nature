@@ -320,7 +320,7 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
             EvolutionAuditEvent::ValidationFinished { passed: true, .. },
             EvolutionAuditEvent::Applied { .. }
         ]
-    ));
+    ), "{events:?}");
     let repo = harness.audit.repo_dir();
     let log = git(repo, &["log", "--format=%H %s", "-2"]);
     assert_eq!(log.lines().count(), 2, "root commit plus one L1 commit");
