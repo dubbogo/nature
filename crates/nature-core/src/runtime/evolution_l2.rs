@@ -27,7 +27,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -35,11 +34,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::evolution::{
-    EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionRequest, EvolutionStatus,
-    EvolutionTarget, EvolutionTier, RequestId,
+    EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionStatus, EvolutionTarget,
+    EvolutionTier, RequestId,
 };
 use crate::contracts::sandbox::{
-    Sandbox, SandboxCleanupResult, SandboxConfig, SandboxError, SandboxExecution, SandboxHandle,
+    Sandbox, SandboxCleanupResult, SandboxConfig, SandboxError, SandboxHandle,
 };
 use crate::kernel::json_digest::{canonical_json, canonical_sha256};
 

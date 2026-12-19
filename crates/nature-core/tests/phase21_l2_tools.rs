@@ -31,6 +31,7 @@ const ENTRY_POINT: &str = "run.py";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Behavior {
+    #[default]
     Pass,
     Unavailable,
     Hang,
@@ -65,7 +66,7 @@ impl FakeSandbox {
     }
 
     fn with_state(&self) -> SandboxState {
-        self.state.lock().unwrap().clone()
+        (*self.state.lock().unwrap()).clone()
     }
 }
 
@@ -92,6 +93,7 @@ impl Sandbox for FakeSandbox {
     }
 
     async fn execute(&self, handle: &SandboxHandle) -> Result<SandboxExecution, SandboxError> {
+        assert!(!handle.container_id.is_empty());
         let (behavior, workspace) = {
             let mut state = self.state.lock().unwrap();
             state.execute_calls += 1;
@@ -266,7 +268,7 @@ fn limits(timeout_millis: u64) -> L2Limits {
     L2Limits::new(1.5, 268_435_456, 128, timeout_millis)
 }
 
-async fn fixture(behavior: Behavior, timeout_millis: u64) -> Fixture {
+async fn new_fixture(behavior: Behavior, timeout_millis: u64) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     let tool_dir = data_dir.join(TOOL_DIRECTORY);
@@ -280,13 +282,14 @@ async fn fixture(behavior: Behavior, timeout_millis: u64) -> Fixture {
         data_dir.clone(),
         limits(timeout_millis),
     );
+    let registry = data_dir.join("tools").join("registry.json");
     Fixture {
         _temp: temp,
         data_dir,
         sandbox,
         repository,
         validator,
-        registry: data_dir.join("tools").join("registry.json"),
+        registry,
     }
 }
 
@@ -330,7 +333,7 @@ fn assert_no_registry(path: &Path) {
 
 #[tokio::test]
 async fn l2_passes_allow_network_false_to_sandbox() {
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-net").await;
 
     let outcome = validate(&fixture, &request_id).await.unwrap();
@@ -348,7 +351,7 @@ async fn l2_passes_allow_network_false_to_sandbox() {
 
 #[tokio::test]
 async fn l2_passes_configured_limits_to_sandbox() {
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-limits").await;
 
     validate(&fixture, &request_id).await.unwrap();
@@ -366,7 +369,7 @@ async fn l2_passes_configured_limits_to_sandbox() {
 
 #[tokio::test]
 async fn l2_timeout_fails_and_cleans_up_without_registering() {
-    let mut fixture = fixture(Behavior::Hang, 60_000).await;
+    let mut fixture = new_fixture(Behavior::Hang, 60_000).await;
     fixture.validator = L2ToolValidator::new(
         Arc::new(fixture.repository.clone()),
         Arc::new(fixture.sandbox.clone()),
@@ -408,11 +411,11 @@ async fn l2_timeout_fails_and_cleans_up_without_registering() {
 #[tokio::test]
 async fn l2_rejects_disallowed_file_type_or_missing_entry_before_spawn() {
     // Disallowed file type.
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-exe").await;
     std::fs::write(
         fixture.data_dir.join(TOOL_DIRECTORY).join("helper.exe"),
-        [0u8, 1],
+        &[0u8, 1],
     )
     .unwrap();
 
@@ -431,7 +434,7 @@ async fn l2_rejects_disallowed_file_type_or_missing_entry_before_spawn() {
     );
 
     // Missing entry point.
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let mut request = l2_request("req-missing");
     request.target = EvolutionTarget::Tool {
         directory: TOOL_DIRECTORY.to_string(),
@@ -446,7 +449,7 @@ async fn l2_rejects_disallowed_file_type_or_missing_entry_before_spawn() {
     assert_eq!(fixture.sandbox.with_state().create_calls, 0);
 
     // Entry point escaping through `..`.
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     std::fs::write(fixture.data_dir.join("outside.py"), "print(1)").unwrap();
     let mut request = l2_request("req-escape");
     request.target = EvolutionTarget::Tool {
@@ -468,7 +471,7 @@ async fn l2_rejects_disallowed_file_type_or_missing_entry_before_spawn() {
 
 #[tokio::test]
 async fn l2_tampered_after_validation_needs_human_check_and_does_not_register() {
-    let fixture = fixture(Behavior::MutateWorkspace, 60_000).await;
+    let fixture = new_fixture(Behavior::MutateWorkspace, 60_000).await;
     let request_id = requested(&fixture, "req-tamper").await;
     let before = nature_core::runtime::evolution_l2::digest_directory(
         &fixture.data_dir.join(TOOL_DIRECTORY),
@@ -504,7 +507,7 @@ async fn l2_tampered_after_validation_needs_human_check_and_does_not_register() 
 #[tokio::test]
 async fn l2_failed_registration_leaves_no_registry_entry() {
     // The registry's parent is a regular file: the write cannot succeed.
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-regfail").await;
     let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
         panic!("validation must pass");
@@ -525,7 +528,7 @@ async fn l2_failed_registration_leaves_no_registry_entry() {
     );
 
     // An existing registry that is not valid JSON is left byte-for-byte untouched.
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-corrupt").await;
     let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
         panic!("validation must pass");
@@ -545,7 +548,7 @@ async fn l2_failed_registration_leaves_no_registry_entry() {
 
 #[tokio::test]
 async fn l2_unavailable_sandbox_fails_without_host_fallback() {
-    let fixture = fixture(Behavior::Unavailable, 60_000).await;
+    let fixture = new_fixture(Behavior::Unavailable, 60_000).await;
     let request_id = requested(&fixture, "req-unavailable").await;
 
     let outcome = validate(&fixture, &request_id).await.unwrap();
@@ -570,7 +573,7 @@ async fn l2_unavailable_sandbox_fails_without_host_fallback() {
 
 #[tokio::test]
 async fn l2_register_then_revoke_round_trip() {
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-roundtrip").await;
     let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
         panic!("validation must pass");
@@ -620,7 +623,7 @@ async fn l2_register_then_revoke_round_trip() {
 
 #[tokio::test]
 async fn l2_register_refuses_digest_that_was_not_validated() {
-    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let request_id = requested(&fixture, "req-stale").await;
     validate(&fixture, &request_id).await.unwrap();
 
@@ -639,7 +642,7 @@ async fn l2_register_refuses_digest_that_was_not_validated() {
 
 #[tokio::test]
 async fn l2_non_zero_exit_and_output_stay_out_of_the_audit() {
-    let fixture = fixture(Behavior::ExitNonZero, 60_000).await;
+    let fixture = new_fixture(Behavior::ExitNonZero, 60_000).await;
     let request_id = requested(&fixture, "req-exit").await;
 
     let outcome = validate(&fixture, &request_id).await.unwrap();
