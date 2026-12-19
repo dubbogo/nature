@@ -290,7 +290,10 @@ impl L1SkillPipeline {
                 .map_err(EvolutionL1Error::Audit)?
                 .to_forward_slash_string()
         );
-        let previous = self.audit.read_file_at(&applied_commit, &audit_file)?;
+        let previous = match self.audit.parent_of(&applied_commit)? {
+            Some(parent) => self.audit.read_file_at(&parent, &audit_file)?,
+            None => None,
+        };
         let revert_commit = self.audit.revert(&applied_commit)?;
         let (target, _) = resolve_target(&self.skills_dir, &slug, &relative_path)
             .map_err(EvolutionL1Error::Audit)?;

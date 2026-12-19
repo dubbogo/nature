@@ -45,6 +45,9 @@ pub enum L1Error {
     /// The target could not be read back.
     #[error("read failed: {0}")]
     Read(String),
+    /// The audit repository directory is not inside the data directory.
+    #[error("audit repository outside data dir")]
+    AuditRepoOutsideDataDir,
 }
 
 impl L1Error {
@@ -57,6 +60,7 @@ impl L1Error {
             Self::OutsideSkillsDir => "outside skills dir",
             Self::Write(_) => "io failure",
             Self::Read(_) => "read failure",
+            Self::AuditRepoOutsideDataDir => "audit repository outside data dir",
         }
     }
 }

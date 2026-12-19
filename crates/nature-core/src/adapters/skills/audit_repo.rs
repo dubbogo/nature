@@ -34,7 +34,7 @@ impl AuditRepo {
     /// compared component by component; otherwise no Git command is ever constructed.
     pub fn new(data_dir: &Path, repo_dir: &Path) -> Result<Self, L1Error> {
         if !is_strict_descendant(data_dir, repo_dir) {
-            return Err(L1Error::OutsideSkillsDir);
+            return Err(L1Error::AuditRepoOutsideDataDir);
         }
         Ok(Self {
             repo_dir: repo_dir.to_path_buf(),
@@ -67,7 +67,8 @@ impl AuditRepo {
             "--allow-empty",
             "-m",
             ROOT_COMMIT_SUBJECT,
-        ])
+        ])?;
+        Ok(())
     }
 
     /// Writes the Skill content under `<slug>/` and commits it as `l1: <slug>`.
@@ -138,6 +139,15 @@ impl AuditRepo {
                 Ok(None)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// The parent of `commit`; the root commit has none.
+    pub fn parent_of(&self, commit: &str) -> Result<Option<String>, L1Error> {
+        validate_commit(commit)?;
+        match self.git(&["rev-parse", "--verify", "--quiet", &format!("{commit}^")]) {
+            Ok(parent) => Ok(Some(parent.trim().to_string())),
+            Err(_) => Ok(None),
         }
     }
 

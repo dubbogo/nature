@@ -19,7 +19,6 @@ use nature_core::contracts::evolution::{
     EvolutionTarget, EvolutionTier, RequestId,
 };
 use nature_core::runtime::evolution_l1::{EvolutionL1Error, L1Outcome, L1SkillPipeline};
-use sqlx::SqlitePool;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -59,7 +58,6 @@ impl TestClock {
 
 struct Harness {
     _temp: TempDir,
-    pool: SqlitePool,
     repository: Arc<SqliteEvolutionRepository>,
     pipeline: L1SkillPipeline,
     data_dir: PathBuf,
@@ -67,7 +65,7 @@ struct Harness {
     audit: AuditRepo,
 }
 
-async fn harness(clock: Arc<TestClock>) -> Harness {
+async fn new_harness(clock: Arc<TestClock>) -> Harness {
     let temp = tempfile::tempdir_in(std::env::temp_dir()).expect("tempdir");
     let data_dir = temp.path().to_path_buf();
     let pool = open(&data_dir.join("nature.db")).await.expect("open");
@@ -83,7 +81,6 @@ async fn harness(clock: Arc<TestClock>) -> Harness {
     );
     Harness {
         _temp: temp,
-        pool,
         repository,
         pipeline,
         data_dir,
@@ -156,15 +153,19 @@ fn temp_files(dir: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn l1_rejects_parent_traversal_and_absolute_paths() {
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     fs::create_dir_all(harness.data_dir.join("outside")).expect("outside dir");
     fs::write(harness.data_dir.join("outside/secret.md"), b"secret").expect("secret");
     let content = b"new content".as_slice();
-    let absolute = harness.data_dir.join("outside/secret.md");
+    let absolute = harness
+        .data_dir
+        .join("outside/secret.md")
+        .to_string_lossy()
+        .to_string();
     let cases: Vec<(&str, &str, &str)> = vec![
         ("traversal-slug", "../outside", "secret.md"),
         ("traversal-path", "skill", "../../outside/secret.md"),
-        ("absolute-path", "skill", &absolute.to_string_lossy()),
+        ("absolute-path", "skill", absolute.as_str()),
         ("empty-path", "skill", ""),
         ("nul-path", "skill", "a\0b"),
     ];
@@ -208,7 +209,7 @@ async fn l1_rejects_parent_traversal_and_absolute_paths() {
 #[cfg(unix)]
 #[tokio::test]
 async fn l1_rejects_symlinked_component_without_touching_target() {
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     let outside = harness.data_dir.join("elsewhere");
     fs::create_dir_all(&outside).expect("outside dir");
     fs::write(outside.join("SKILL.md"), b"original").expect("original");
@@ -246,7 +247,7 @@ async fn l1_rejects_symlinked_component_without_touching_target() {
 async fn l1_rejects_symlinked_component_without_touching_target() {
     // Creating a link on Windows needs either `unsafe` or a privilege, so the integration
     // part runs on Unix only; the reparse-point predicate is covered by the adapter unit tests.
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     let content = b"replaced".as_slice();
     let id = "symlink-case";
     harness
@@ -265,7 +266,7 @@ async fn l1_rejects_symlinked_component_without_touching_target() {
 
 #[tokio::test]
 async fn l1_rename_failure_removes_temp_and_leaves_target_untouched() {
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     let target = harness.skills_dir.join("skill/SKILL.md");
     // A directory at the target path makes `rename` fail on every platform.
     fs::create_dir_all(&target).expect("target dir");
@@ -278,7 +279,7 @@ async fn l1_rename_failure_removes_temp_and_leaves_target_untouched() {
 
 #[tokio::test]
 async fn l1_apply_commits_audit_and_rollback_reverts_content() {
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     let first = b"---\nname: skill\n---\nfirst".as_slice();
     let second = b"---\nname: skill\n---\nsecond".as_slice();
     let target = harness.skills_dir.join("skill/SKILL.md");
@@ -371,16 +372,20 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
 
 #[tokio::test]
 async fn l1_never_writes_outside_skills_dir() {
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     // A stand-in for the product checkout, placed next to `skills_dir` inside the data dir.
     let product = harness.data_dir.join("product-checkout");
     fs::create_dir_all(product.join("src")).expect("product src");
     fs::write(product.join("src/lib.rs"), b"// product source").expect("product source");
     let content = b"// overwritten".as_slice();
+    let absolute = product
+        .join("src/lib.rs")
+        .to_string_lossy()
+        .to_string();
     let attempts: Vec<(&str, &str, &str)> = vec![
         ("src-via-path", "skill", "../product-checkout/src/lib.rs"),
         ("src-via-slug", "skill/../../product-checkout/src", "lib.rs"),
-        ("src-absolute", "skill", &product.join("src/lib.rs").to_string_lossy()),
+        ("src-absolute", "skill", absolute.as_str()),
         ("src-slug-dotdot", "..", "product-checkout/src/lib.rs"),
     ];
     for (id, slug, relative_path) in attempts {
@@ -407,13 +412,26 @@ async fn l1_never_writes_outside_skills_dir() {
     assert_eq!(fs::read_dir(&product).expect("ls").count(), 1);
     assert!(!harness.skills_dir.exists());
     assert!(!harness.data_dir.join("evolution-audit").exists());
-    assert_eq!(fs::read_dir(&harness.data_dir).expect("ls").count(), 2);
+    let mut entries: Vec<String> = fs::read_dir(&harness.data_dir)
+        .expect("ls")
+        .map(|entry| entry.expect("entry").file_name().to_string_lossy().to_string())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![
+            "nature.db".to_string(),
+            "nature.db-shm".to_string(),
+            "nature.db-wal".to_string(),
+            "product-checkout".to_string()
+        ]
+    );
 }
 
 #[tokio::test]
 async fn l1_cancelled_between_steps_leaves_no_temp_file() {
     // Cancelled before the pipeline starts.
-    let harness = harness(TestClock::new()).await;
+    let harness = new_harness(TestClock::new()).await;
     let content = b"never written".as_slice();
     harness
         .repository
@@ -439,7 +457,7 @@ async fn l1_cancelled_between_steps_leaves_no_temp_file() {
     // Cancelled while the ValidationStarted audit row is written, i.e. after the ledger
     // moved to Validating and before any file is touched.
     let clock = TestClock::new();
-    let harness = harness(clock.clone()).await;
+    let harness = new_harness(clock.clone()).await;
     let token = CancellationToken::new();
     clock.cancel_on_call(1, token.clone());
     harness
