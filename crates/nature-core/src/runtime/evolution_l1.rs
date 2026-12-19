@@ -172,7 +172,17 @@ impl L1SkillPipeline {
                 .await?;
             return Ok(L1Outcome::Cancelled);
         }
-        let previous = self.files.read_current(&slug, &relative_path)?;
+        let previous = match self.files.read_current(&slug, &relative_path) {
+            Ok(previous) => previous,
+            Err(_) => {
+                // Nothing has been written; record a terminal status instead of leaving the
+                // request in `Validating`.
+                self.fail(request_id, "skill content unreadable").await?;
+                return Ok(L1Outcome::Failed {
+                    reason: "skill content unreadable".to_string(),
+                });
+            }
+        };
         let written = match self
             .files
             .write(&slug, &relative_path, content, request_id.as_str())

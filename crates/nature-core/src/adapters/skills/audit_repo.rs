@@ -213,8 +213,12 @@ pub const FORWARDED_ENV_NAMES: [&str; 6] = [
 ];
 
 /// Parent variables forwarded to Git after `env_clear()` (AGENTS.md invariant 8).
+///
+/// Unix needs only `PATH`: the global and system configuration are replaced through
+/// `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_NOSYSTEM`, so Git performs no `~`-relative lookup and
+/// `HOME` stays out of the allow-list.
 #[cfg(not(windows))]
-pub const FORWARDED_ENV_NAMES: [&str; 2] = ["PATH", "HOME"];
+pub const FORWARDED_ENV_NAMES: [&str; 1] = ["PATH"];
 
 /// Builds the complete Git environment: forwarded parent variables plus the fixed
 /// `GIT_*` values that disable prompts, system and global configuration.

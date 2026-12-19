@@ -16,6 +16,7 @@ use nature_core::adapters::storage::sqlite::evolution::SqliteEvolutionRepository
 use nature_core::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use nature_core::bootstrap::{Config, build_persistent};
 use nature_core::contracts::errors::StorageError;
+use nature_core::contracts::evolution_l1::{SkillFileError, SkillFilePort};
 use nature_core::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRepository, EvolutionRequest, EvolutionStatus, EvolutionTarget,
     EvolutionTier, RequestId,
@@ -712,4 +713,114 @@ async fn composition_with_evolution_boots_and_resolves_paths_under_data_dir() {
     assert_eq!(fs::read(&skill).expect("skill"), content);
     assert!(!Path::new("skills").exists());
     assert!(!Path::new("evolution-audit").exists());
+}
+
+/// Delegates to the real store except that reading the current content fails.
+struct UnreadableCurrentPort(LocalSkillFiles);
+
+impl SkillFilePort for UnreadableCurrentPort {
+    fn validate(&self, slug: &str, relative_path: &str) -> Result<(), SkillFileError> {
+        self.0.validate(slug, relative_path)
+    }
+
+    fn read_current(
+        &self,
+        _slug: &str,
+        _relative_path: &str,
+    ) -> Result<Option<Vec<u8>>, SkillFileError> {
+        Err(SkillFileError::Io("PermissionDenied".to_string()))
+    }
+
+    fn write(
+        &self,
+        slug: &str,
+        relative_path: &str,
+        content: &[u8],
+        request_id: &str,
+    ) -> Result<String, SkillFileError> {
+        self.0.write(slug, relative_path, content, request_id)
+    }
+
+    fn audit_commit(
+        &self,
+        slug: &str,
+        relative_path: &str,
+        content: &[u8],
+        request_id: &str,
+        digest: &str,
+    ) -> Result<String, SkillFileError> {
+        self.0
+            .audit_commit(slug, relative_path, content, request_id, digest)
+    }
+
+    fn previous_content(
+        &self,
+        commit: &str,
+        slug: &str,
+        relative_path: &str,
+    ) -> Result<Option<Vec<u8>>, SkillFileError> {
+        self.0.previous_content(commit, slug, relative_path)
+    }
+
+    fn audit_revert(&self, commit: &str) -> Result<String, SkillFileError> {
+        self.0.audit_revert(commit)
+    }
+
+    fn matches_applied(
+        &self,
+        commit: &str,
+        slug: &str,
+        relative_path: &str,
+    ) -> Result<bool, SkillFileError> {
+        self.0.matches_applied(commit, slug, relative_path)
+    }
+
+    fn restore(
+        &self,
+        slug: &str,
+        relative_path: &str,
+        content: Option<&[u8]>,
+        request_id: &str,
+    ) -> Result<(), SkillFileError> {
+        self.0.restore(slug, relative_path, content, request_id)
+    }
+}
+
+#[tokio::test]
+async fn l1_unreadable_current_content_fails_without_touching_the_file() {
+    let harness = new_harness(TestClock::new()).await;
+    let previous = b"previous content".as_slice();
+    let content = b"new content".as_slice();
+    let target = harness.skills_dir.join("skill/SKILL.md");
+    write_atomic(&target, previous, "seed").expect("seed");
+    let files = Arc::new(UnreadableCurrentPort(
+        LocalSkillFiles::new(harness.skills_dir.clone(), harness.audit.clone())
+            .expect("skill files"),
+    ));
+    let pipeline = L1SkillPipeline::new(harness.repository.clone(), files);
+    harness
+        .repository
+        .create(request("unreadable", "skill", "SKILL.md", content))
+        .await
+        .expect("create");
+    let outcome = pipeline
+        .apply(&RequestId::new("unreadable"), content, &CancellationToken::new())
+        .await
+        .expect("apply");
+    assert_eq!(
+        outcome,
+        L1Outcome::Failed {
+            reason: "skill content unreadable".to_string()
+        }
+    );
+    assert_eq!(
+        status(&harness, "unreadable").await,
+        EvolutionStatus::Failed
+    );
+    assert!(matches!(
+        audit(&harness, "unreadable").await.last(),
+        Some(EvolutionAuditEvent::Failed { reason }) if reason == "skill content unreadable"
+    ));
+    assert_eq!(fs::read(&target).expect("untouched"), previous);
+    assert!(temp_files(&harness.skills_dir).is_empty());
 }
