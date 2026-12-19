@@ -18,8 +18,9 @@ corresponding issues; the repository no longer keeps phase report files. Phase 1
 SignalWatcher, SQLite cursor, Feed Adapter, Unix/Windows directory Adapters, and service wiring.
 See the closing comment on [#239](https://github.com/dubbogo/nature/issues/239) for Linux, Windows and macOS acceptance scope and results.
 Phase 20 delivers the Quiet Gate, notice ledger/dispatcher, Inbox API and notice DLP; see the closing
-comment on [#249](https://github.com/dubbogo/nature/issues/249) for acceptance. Phases 21–22 have not
-started and each still requires separate approval.
+comment on [#249](https://github.com/dubbogo/nature/issues/249) for acceptance. Phase 21 (controlled
+L1/L2/L3 capability evolution) is in progress under [#221](https://github.com/dubbgo/nature/issues/221);
+Phase 22 has not started.
 
 | Item | Location | Status |
 | --- | --- | --- |

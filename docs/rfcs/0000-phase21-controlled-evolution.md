@@ -1,0 +1,256 @@
+---
+title: "RFC 0000: Phase 21 — Controlled Evolution L1 / L2 / L3"
+description: "Phase 21 提案：定义不可自我扩权的 L1/L2/L3 能力进化契约——数据目录内的原子 Skill 写入、离线受限的工具验证、Worktree 隔离的核心变更与人工审批。"
+---
+
+简体中文 | [English](0000-phase21-controlled-evolution.en.md)
+
+- Proposal Name: `phase21_controlled_evolution`
+- Start Date: 2026-12-19
+- RFC PR: [dubbgo/nature#0000](https://github.com/dubbgo/nature/pull/0000)
+- Tracking Issue: [dubbgo/nature#221](https://github.com/dubbgo/nature/issues/221)
+
+# Summary
+
+Phase 21 把"能力变更"按风险分为三级，并为每一级固定一条**不能给自己扩权**的路径：
+
+- **L1 Skill**：只写数据目录内的 Skill 文件；路径与 slug 严格校验、拒绝符号链接、
+  临时文件 + 原子 rename、数据目录内独立 Git 审计仓库记录每次变更、回滚即 revert。
+- **L2 Tool**：工具文件先经文件类型与入口白名单，再在**默认断网**、资源与时间受限的
+  既有 Sandbox 中验证；验证前后内容摘要必须一致；显式注册与撤销。
+- **L3 Core**：只在 Runtime 创建的独立 Worktree 内修改核心代码；固定 stable commit、
+  变更路径策略、fmt/clippy/test/archcheck 四重门禁、人工审批；**Runtime 无权合并默认分支**。
+
+请求的等级在创建时固定。等级变化是显式审计事件，并需要**新的**人工授权；失败或不确定
+结果不得静默升级等级。所有请求、验证结果、人工决定与最终状态进入只追加的审计账本。
+
+本 RFC 不引入新依赖，不改根 `Cargo.toml` 的依赖集合（仅把 `phase` 提升到 21 以扩展
+archcheck 的已实现相位范围），不实现 Phase 22。
+
+# Motivation
+
+规格 §16 Phase 21 要求"优先在数据目录内完成可审计的 L1/L2 变更；只有必须修改 Runtime
+核心时才进入 L3"。没有契约时，三个风险点是开放的：
+
+1. 模型可能把一次"写 Skill"解释为"改产品源码"，从而绕过审批。
+2. 工具文件在验证后可能被替换（TOCTOU），注册的就不是验证过的内容。
+3. 失败的重试可能"升级"到更高等级去碰运气。
+
+本 RFC 把规格 §17.21 的每一行固定为可测试的边界，使实现 PR 只需对照本文。
+
+# Guide-level explanation
+
+1. 调用方提交一个 `EvolutionRequest`，带 `tier`（L1/L2/L3）和目标描述。Runtime 校验
+   目标与等级匹配（L1 的目标必须在 `skills_dir` 内；L2 的目标必须是一个待验证的目录；
+   L3 的目标必须是一个补丁与路径清单），不匹配直接 `Rejected`，不写任何文件。
+2. 每个等级有一条固定流水线：**校验 → 执行/验证 → 记录审计 → 终态**。任何一步失败
+   都停在该步的失败终态，不进入下一步，也不改变等级。
+3. L3 在门禁全部通过后进入 `AwaitingApproval`，释放资源锁，等待人工决定。批准后
+   重新抢锁、校验 Worktree 快照、原子消费一次性票据，然后标记 `Applied`。
+   `Applied` 的含义是"已批准且已过门禁"，**不是**"已合并"。
+4. 等级变化只能由人工发起：请求携带新的授权引用，Runtime 记录 `TierEscalated` /
+   `TierDeescalated` 审计事件，并让请求回到新等级的 `AwaitingApproval`。
+
+# Reference-level explanation
+
+## 1. 等级与状态
+
+```rust
+pub enum EvolutionTier { L1, L2, L3 }
+
+pub enum EvolutionStatus {
+    Requested,
+    Validating,
+    AwaitingApproval,
+    Applied,
+    Rejected,
+    RolledBack,
+    NeedsHumanCheck,
+    Failed,
+}
+
+pub struct EvolutionRequest {
+    pub request_id: RequestId,
+    pub tier: EvolutionTier,
+    pub target: EvolutionTarget,     // tier-specific payload, validated against tier
+    pub stable_commit: Option<String>, // L3 only, 40-hex, captured at creation
+    pub authorization_ref: String,    // non-empty; the authority that allowed this tier
+    pub created_at_millis: i64,
+}
+```
+
+- `target` 与 `tier` 不匹配（例如 L1 请求带了补丁）→ 创建即 `Rejected`。
+- `authorization_ref` 为空 → 创建被拒绝，不写审计。
+- `stable_commit` 仅 L3 允许且必须存在；L1/L2 携带 `stable_commit` → `Rejected`。
+
+## 2. L1：数据目录内的原子 Skill 写入
+
+- **slug**：`^[a-z0-9][a-z0-9-]{0,62}$`。不含路径分隔符、不含 `..`、不为空。
+- **相对路径**：目标路径 `skills_dir/<slug>/...` 的每一段都不得为 `..`、不得为绝对路径、
+  不得含 NUL；规范化后必须仍以 `skills_dir` 为前缀（逐段比较，不做字符串前缀比较）。
+- **符号链接拒绝**：对目标路径的每个已存在分量做 `symlink_metadata`；任何分量是符号链接
+  （Unix）或带 reparse point 属性（Windows，通过 `std::fs::metadata` 的
+  `file_attributes()` 判断，不使用 `unsafe`）→ `Rejected`，不触碰目标。
+- **原子写**：在目标所在目录创建同前缀临时文件（`.<name>.tmp-<request_id>`），写入内容，
+  `sync_all`，`rename` 到目标。任何一步失败：删除临时文件，目标保持原样，审计 `Failed`。
+- **摘要**：写入前计算内容摘要（SHA-256，与 §10 Canonical JSON 摘要同一 crate），写入后
+  重新读取目标文件计算；不一致 → `NeedsHumanCheck`。
+- **Git 审计**：`audit_repo_dir` 是位于数据目录内的独立 Git 仓库，首次使用时 `git init`。
+  每次成功 L1 写入提交一个 commit `l1: <slug>`，消息体含 request_id 与摘要。
+  审计仓库**只**包含审计提交，不包含产品源码；产品仓库的 `src/` 永远不是写入目标。
+- **回滚**：`git revert --no-edit <commit>`，只作用于审计仓库；随后把 Skill 内容恢复为
+  回滚前记录的旧摘要对应的内容（旧内容在审计仓库的上一个 commit 中）。回滚本身是
+  第二个审计事件 `RolledBack`。
+
+## 3. L2：默认断网的受限工具验证
+
+- **文件类型白名单**：只允许 `.py`、`.sh`、`.ps1`、`.js`。任何其他扩展名（含无扩展名、
+  `.exe`、`.dll`、`.so`、`.rs`、符号链接）→ `Rejected`，不启动进程。
+- **入口白名单**：请求声明一个入口相对路径；该文件必须存在于待验证目录内，且在类型
+  白名单内；入口不存在或越界 → `Rejected`。
+- **验证**：通过既有 `Sandbox` Port 执行；`SandboxConfig.allow_network = false`，
+  `cpu_count` / `memory_bytes` / `process_limit` 来自 `[[evolution.l2]]`，外层
+  `tokio::time::timeout(timeout_millis)`。超时 → `Failed` 并清理容器。
+- **不可用**：`SandboxError::Unavailable` → `Failed`；**没有**宿主回退。
+- **摘要一致**：验证前对待验证目录做规范化摘要（相对路径排序 + 每文件内容摘要），
+  验证后再算一次；不一致 → `Tampered`，进入 `NeedsHumanCheck`，不注册。
+- **注册与撤销**：注册条目写在数据目录内的 `tools/registry.json`（规范化 JSON），
+  **只在**验证成功且摘要一致后写入。撤销删除条目。注册失败（例如磁盘错误）不留下条目。
+
+## 4. L3：Worktree 隔离的核心变更
+
+- **Worktree**：由既有 `GitWorktreeAdapter` 创建，分支 `evolution/<request_id>`，
+  基于 `stable_commit`。Worktree 根位于数据目录下，不在用户源仓库的工作区内。
+- **stable commit**：创建请求时捕获，40 位十六进制；门禁与审批都绑定该值。Worktree
+  `HEAD` 与 `stable_commit` 不一致 → `NeedsHumanCheck`。
+- **补丁应用**：补丁只应用在该 Worktree；应用失败 → `Failed`。
+- **路径策略**：补丁触及的每个路径必须匹配 `[[evolution.l3]] allowed_paths` 之一；任何
+  不匹配 → `Rejected`，**门禁不运行**。Phase 22 的 Supervisor 路径
+  （`crates/nature-supervisor/**`、`tools/archcheck/tests/fixtures/v5[5-9]_*`、
+  `tools/archcheck/tests/fixtures/v6*_*`）在策略层永远禁止，即使配置列出它们也拒绝。
+- **门禁**：在 Worktree 内按序执行 `cargo fmt --all -- --check`、
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`、
+  `cargo test --locked --workspace`、`cargo run --locked --quiet -p nature-archcheck`，
+  每条带 `gate_timeout_millis`。任一失败 → `Rejected`，审计记录失败的门禁名。
+- **人工审批**：门禁通过后走既有 `ApprovalRepository::enter_waiting`（释放资源锁）；
+  批准后重新抢锁、`WorktreeStateValidator` 校验快照、原子消费一次性票据（TTL 30 秒）。
+  拒绝或快照漂移 → `NeedsHumanCheck`（拒绝时为 `Rejected`），Worktree 保留供检查。
+- **不自动合并**：Runtime 没有任何通往默认分支的合并路径。`Applied` 后由人工决定
+  是否开 PR / 合并。
+
+## 5. 审计
+
+审计账本只追加（adapter 没有 UPDATE/DELETE 路径）。事件类型：
+
+| 事件 | 触发 | 必填字段 |
+|---|---|---|
+| `RequestCreated` | 请求通过校验 | request_id、tier、authorization_ref |
+| `TierEscalated` / `TierDeescalated` | 人工发起等级变化 | 旧/新 tier、**新** authorization_ref |
+| `ValidationStarted` / `ValidationFinished` | L1 写入、L2 验证、L3 门禁 | 结果（含失败门禁名） |
+| `AwaitingApproval` / `HumanDecided` | L3 审批 | decision、approver |
+| `Applied` | 终态成功 | 摘要 / commit |
+| `RolledBack` | 回滚完成 | 回滚到的 commit |
+| `Failed` / `NeedsHumanCheck` | 失败或不确定 | 脱敏原因 |
+
+审计内容不含 Prompt、模型输出、凭据或完整路径；路径只记录数据目录内的相对路径。
+
+## 6. 配置
+
+```toml
+[[evolution]]
+skills_dir = "skills"          # 相对 data_dir；规范化后必须仍在 data_dir 内
+audit_repo_dir = "evolution-audit"
+tools_registry = "tools/registry.json"
+
+[evolution.l2]
+cpu_count = 1.0
+memory_bytes = 268435456
+process_limit = 128
+timeout_millis = 120000
+
+[evolution.l3]
+stable_commit = "<40-hex>"      # 启动时校验格式；不校验存在性（由请求绑定）
+allowed_paths = ["crates/nature-core/src/runtime/"]
+gate_timeout_millis = 1800000
+```
+
+- 未知键、缺键、越界路径（解析后不在 `data_dir` 内）、非法 `stable_commit` → 启动即
+  `InvalidConfig`，不进入服务循环。
+- `allowed_paths` 不得为空；包含 Supervisor 路径 → `InvalidConfig`。
+
+## 7. 构件归属与清理
+
+| 构件 | 所有者 | 清理 |
+|---|---|---|
+| L1 临时文件 | L1 流水线 | 失败即删；成功后不存在 |
+| L1 目标文件 | 数据目录 | 由回滚恢复；不自动删除 |
+| 审计仓库提交 | 数据目录 | 不删除；回滚追加 revert commit |
+| L2 待验证目录 | 请求方（数据目录内） | 请求终态后由调用方清理 |
+| L2 Sandbox 容器 | Sandbox Port | 超时/失败/完成后 `cleanup` |
+| L2 注册条目 | 数据目录 | 撤销删除 |
+| L3 Worktree | Runtime | `Applied`/`Rejected` 后保留到 `worktree_retention_millis` 到期，再由 `GitWorktreeAdapter` 清理；**不删除**用户未提交内容 |
+| 审计行 | 数据目录 | 不删除 |
+
+## 8. 可观测性
+
+- 计数器 `evolution_requests_total{tier,status}`、`evolution_gate_failures_total{gate}`。
+- 日志只含 request_id、tier、status 与脱敏原因。
+
+## 9. 测试映射（规格 §17.21）
+
+| §17.21 条目 | 测试 |
+|---|---|
+| L1 路径穿越 | `l1_rejects_parent_traversal_and_absolute_paths` |
+| L1 符号链接 | `l1_rejects_symlinked_component_without_touching_target` |
+| L1 原子替换失败 | `l1_rename_failure_removes_temp_and_leaves_target_untouched` |
+| L1 Git 审计与回滚 | `l1_apply_commits_audit_and_rollback_reverts_content` |
+| L1 不写产品 `src/` | `l1_never_writes_outside_skills_dir` |
+| L2 默认断网 | `l2_passes_allow_network_false_to_sandbox` |
+| L2 超时 | `l2_timeout_fails_and_cleans_up_without_registering` |
+| L2 资源上限 | `l2_passes_configured_limits_to_sandbox` |
+| L2 非法文件类型 / 入口 | `l2_rejects_disallowed_file_type_or_missing_entry_before_spawn` |
+| L2 验证后篡改 | `l2_tampered_after_validation_needs_human_check_and_does_not_register` |
+| L2 注册失败回滚 | `l2_failed_registration_leaves_no_registry_entry` |
+| L3 stable commit | `l3_stable_commit_mismatch_needs_human_check` |
+| L3 Worktree 隔离 | `l3_patch_applies_only_inside_runtime_worktree` |
+| L3 禁止路径 | `l3_rejects_forbidden_path_before_running_gates` |
+| L3 门禁失败 | `l3_gate_failure_rejected_without_requesting_approval` |
+| L3 人工拒绝 | `l3_human_rejection_preserves_worktree_and_never_merges` |
+| L3 未经批准合并 | `l3_has_no_runtime_path_to_merge_default_branch` |
+| L1/L2 不升级 | `l1_l2_failure_never_escalates_tier` |
+| 等级变化审计与重新授权 | `tier_change_requires_new_authorization_and_is_audited` |
+| 不改用户源仓库 | `evolution_never_writes_user_source_checkout` |
+| Phase 22 不可变边界 | `l3_rejects_supervisor_paths_even_if_configured`；archcheck 语料 `v55_phase21_allowlist` / `v56_phase21_denied` 钉住门禁相位 |
+
+# Drawbacks
+
+- L3 仍然需要人合并；这是刻意的，自动化合并会抹掉"人工审批"的意义。
+- 审计仓库与注册表都是数据目录内的新持久化构件，需要备份策略覆盖。
+- Windows 上 reparse point 判断依赖 `file_attributes()`，不使用 `unsafe`，但无法区分
+  所有 reparse 类型；本 RFC 选择"一律拒绝"而不是精确分类。
+
+# Rationale and alternatives
+
+- **等级固定 vs 运行时自适应等级**：自适应让模型能在失败后"换个等级试试"，正是本 RFC
+  要禁止的行为；固定等级 + 显式审计变化更简单、更可审计。
+- **L2 宿主回退 vs 失败**：宿主回退会把验证变成"在用户机器上跑任意脚本"；失败更安全。
+- **L3 自动合并 vs 人工合并**：自动合并需要 Runtime 持有默认分支写权限，与 §9 权限强制点
+  冲突；人工合并保留最终强制点。
+
+# Prior art
+
+- 规格 §10 Worktree 快照与审批票据；§12 Operations Ledger 的人工核验模型；Phase 6 的
+  `Sandbox` Port（Docker CLI，无宿主回退）。
+
+# Unresolved questions
+
+- 审计仓库的备份/导出格式留待部署 RFC；本文只固定"位于数据目录内、只追加"。
+
+# Future possibilities
+
+- L1 的 Skill 发现与热加载（需要与 Phase 13 Memory 目录布局对齐，另开 RFC）。
+- L2 的多入口签名校验。
+
+# Amendments
+
+- v1（2026-12-19）：初始提案。

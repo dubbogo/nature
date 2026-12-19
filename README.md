@@ -15,7 +15,8 @@ Phase 0～17 的 contract/library 交付与验证边界记录在对应 Issue 的
 阶段报告文件。Phase 19 已交付 SignalWatcher、SQLite cursor、Feed Adapter、Unix/Windows 目录
 Adapter 与服务装配。Linux、Windows 与 macOS 的验收范围和结果以 [#239](https://github.com/dubbogo/nature/issues/239) 关闭评论为准。
 Phase 20 已交付 Quiet Gate、Notice 账本/Dispatcher、Inbox API 与通知 DLP，验收记录见
-[#249](https://github.com/dubbogo/nature/issues/249) 关闭评论；Phase 21～22 尚未启动，仍需分别授权。
+[#249](https://github.com/dubbogo/nature/issues/249) 关闭评论；Phase 21（受控能力进化 L1/L2/L3）正在按
+[#221](https://github.com/dubbgo/nature/issues/221) 推进，Phase 22 尚未启动。
 
 | 内容 | 位置 | 状态 |
 | --- | --- | --- |
