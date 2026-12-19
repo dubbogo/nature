@@ -95,8 +95,10 @@ pub enum GateDecision {
 | 6 | 通道 | 未配置任何 notice_channels（Phase 20 默认） | Inbox{NoChannel}，Intent 留在 Inbox 供人工阅读 |
 
 - 紧急信号跳过冷却、阈值、静默与配额（`delta = 100` 已超过阈值），但**永远**受严格去重约束。
-- 阈值通过即“消费”显著度：生成 Intent 时该主题 `salience` 归零、`last_notice_at = now`，
-  无论 Intent 最终是投递还是 deferred；deferred 的 Intent 不再重新累计或重新评估门控。
+- 以下决策都“消费”显著度：`Deferred`、`Notice`、`Inbox{NoChannel}` 与 `Inbox{TooLarge}`。
+  写入该事实时主题 `salience` 归零、`last_notice_at = now`，无论 Intent 最终是投递还是
+  deferred；deferred 的 Intent 不再重新累计或重新评估门控。`Cooldown` 与 `BelowThreshold`
+  不消费显著度。
 - 显著度边界：59 → `BelowThreshold`；60 → 通过；61 → 通过。冷却边界 `23:59:59.999` 未过、
   `24:00:00.000` 通过。
 
@@ -241,6 +243,7 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 | 配额 2/3/4、紧急事件、冷却边界、重启一致 | `daily_quota_2_3_4_normal_and_quota_survives_restart`、`urgent_bypasses_quota_and_quiet_hours`、`cooldown_boundary_24h` |
 | 未过门控只写 Inbox/deferred | `failed_gates_never_call_delivery_port`（探针 Port 断言调用次数为 0） |
 | `Executing` 恢复为 `Unknown`、不重发、人工处置后新 attempt | `executing_becomes_unknown_on_restart_unknown_is_not_replayed_and_manual_resolution_allows_new_attempt` |
+| 显著度达到 `salience_cap` 后恢复 | `topic_that_hits_salience_cap_recovers_on_the_next_signal` |
 | DLP | `dlp_strips_credentials_paths_and_long_lines`、`logs_never_contain_headline` |
 | 配置 fail-closed | `rejects_malformed_values_and_startup_boundaries`、`config_startup_calls_the_validator`（表驱动：时区、区间、0/负配额、溢出） |
 
@@ -249,6 +252,8 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
 - 固定 UTC 偏移不能表达 DST；用户在夏令时切换时需手动改配置。
 - 显著度归零的“消费”语义意味着冷却期内的持续变化会重新累计，可能在冷却结束后再触发一次；
   这是刻意选择：冷却抑制频率，不抑制事实。
+- 显著度溢出（`Inbox{TooLarge}`）同样按消费处理，因此也会启动冷却：溢出后的 24 小时内
+  该主题的普通信号进入 `Cooldown`，紧急信号不受影响。
 
 # Rationale and alternatives
 
@@ -281,3 +286,7 @@ CREATE UNIQUE INDEX idx_notice_ops_pending ON notice_operations(intent_id) WHERE
   鉴权器，英文版曾误写为 trusted-host API，现与中文版一致。`close` / `ignore` 幂等：同一个 Intent
   至多计一次 `ignore_count`，`ignore` 作用在已 `close` 的 Inbox Intent 上仍计一次；不是 Inbox 事实的
   Intent（含被人工核验关闭的）返回 `404 inbox_not_found`。
+- v4（2026-12-19，#258）：§1 与 §2 明确 `Inbox{TooLarge}` 也消费显著度并刷新 `last_notice_at`，
+  溢出的主题从 0 重新累计而不是永久停在溢出状态。
+- v5（2026-12-19，#259）：§6 明确 `api-key=`、`private_key=`、`authorization=` 与其 `:` 形式
+  同等处理，`authorization=<scheme> <token>` 整体替换。

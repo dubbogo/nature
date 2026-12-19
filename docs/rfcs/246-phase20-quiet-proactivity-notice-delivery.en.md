@@ -105,9 +105,10 @@ pub enum GateDecision {
 
 - Urgent signals skip cooldown, threshold, quiet hours and quota (`delta = 100` already exceeds the
   threshold) but are **always** subject to strict dedup.
-- Passing the threshold "consumes" salience: creating the Intent resets the topic's `salience` to 0
-  and sets `last_notice_at = now`, whether the Intent is finally delivered or deferred; a deferred
-  Intent is never accumulated or re-gated.
+- The decisions `Deferred`, `Notice`, `Inbox{NoChannel}` and `Inbox{TooLarge}` all "consume"
+  salience: writing that fact resets the topic's `salience` to 0 and sets `last_notice_at = now`,
+  whether the Intent is finally delivered or deferred; a deferred Intent is never accumulated or
+  re-gated. `Cooldown` and `BelowThreshold` do not consume salience.
 - Threshold boundaries: 59 -> `BelowThreshold`; 60 -> passes; 61 -> passes. Cooldown boundary:
   `23:59:59.999` fails, `24:00:00.000` passes.
 
@@ -267,14 +268,18 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
 | Quota 2/3/4, urgent events, cooldown boundary, restart consistency | `daily_quota_2_3_4_normal_and_quota_survives_restart`, `urgent_bypasses_quota_and_quiet_hours`, `cooldown_boundary_24h` |
 | Failed gates only write Inbox/deferred | `failed_gates_never_call_delivery_port` (probe Port asserts zero calls) |
 | `Executing` recovers to `Unknown`, no resend, new attempt after manual resolution | `executing_becomes_unknown_on_restart_unknown_is_not_replayed_and_manual_resolution_allows_new_attempt` |
+| Recovery after salience reaches `salience_cap` | `topic_that_hits_salience_cap_recovers_on_the_next_signal` |
 | DLP | `dlp_strips_credentials_paths_and_long_lines`, `logs_never_contain_headline` |
 | Fail-closed configuration | `rejects_malformed_values_and_startup_boundaries`, `config_startup_calls_the_validator` (table-driven: time zone, interval, zero/negative quota, overflow) |
 
 # Drawbacks
 
 - A fixed UTC offset cannot express DST; users must change the configuration when DST switches.
-- The "consume on threshold" semantics mean changes during a cooldown accumulate again and may fire
-  once more after the cooldown ends. This is deliberate: cooldown limits frequency, not facts.
+- The "consume" semantics mean changes during a cooldown accumulate again and may fire once more
+  after the cooldown ends. This is deliberate: cooldown limits frequency, not facts.
+- A salience overflow (`Inbox{TooLarge}`) is also treated as consumed and therefore starts the
+  cooldown: for 24 hours after an overflow, normal signals on that topic answer `Cooldown`, while
+  urgent signals are unaffected.
 
 # Rationale and alternatives
 
@@ -314,3 +319,8 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
   Intent raises `ignore_count` at most once, and `ignore` on an already closed Inbox Intent
   still records that one penalty; intents that are not Inbox facts (including those closed
   by a manual review) answer `404 inbox_not_found`.
+- v4 (2026-12-19, #258): §1 and §2 state that `Inbox{TooLarge}` also consumes salience and
+  refreshes `last_notice_at`; an overflowed topic accumulates from zero instead of staying
+  overflowed forever.
+- v5 (2026-12-19, #259): §6 states that `api-key=`, `private_key=` and `authorization=` are handled
+  like their `:` forms, and `authorization=<scheme> <token>` is replaced as a whole.
