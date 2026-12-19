@@ -156,7 +156,7 @@ pub struct EvolutionRequest {
 - **path policy**: every path touched by the patch must match one of
   `[evolution.l3] allowed_paths`; any mismatch → `Rejected` and **gates do not run**. The
   Phase 22 Supervisor paths (the Supervisor crate path — to be fixed by the Phase 22 RFC,
-  currently reserved as `crates/nature-supervisor/**`), `tools/archcheck/tests/fixtures/v5[5-9]_*`,
+  currently reserved as `crates/nature-supervisor/**`, `tools/archcheck/tests/fixtures/v5[5-9]_*`,
   `tools/archcheck/tests/fixtures/v6*_*`) are
   always forbidden at the policy layer, even if configured.
 - **gates**: run inside the Worktree in order `cargo fmt --all -- --check`,
@@ -250,7 +250,7 @@ worktree_retention_millis = 604800000   # how long a final-state Worktree is kep
 | L2 disallowed file type / entry | `l2_rejects_disallowed_file_type_or_missing_entry_before_spawn` |
 | L2 tampering after validation | `l2_tampered_after_validation_needs_human_check_and_does_not_register` |
 | L2 failed registration rollback | `l2_failed_registration_leaves_no_registry_entry` |
-| L3 stable commit | `l3_stable_commit_mismatch_needs_human_check` |
+| L3 stable commit | `l3_stable_commit_mismatch_needs_human_check` (also asserts that after the commit a first parent other than `stable_commit` → `NeedsHumanCheck`) |
 | L3 Worktree isolation | `l3_patch_applies_only_inside_runtime_worktree` |
 | L3 forbidden path | `l3_rejects_forbidden_path_before_running_gates` |
 | L3 gate failure | `l3_gate_failure_rejected_without_requesting_approval` |

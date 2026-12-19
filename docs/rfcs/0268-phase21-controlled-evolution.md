@@ -218,7 +218,7 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 | L2 非法文件类型 / 入口 | `l2_rejects_disallowed_file_type_or_missing_entry_before_spawn` |
 | L2 验证后篡改 | `l2_tampered_after_validation_needs_human_check_and_does_not_register` |
 | L2 注册失败回滚 | `l2_failed_registration_leaves_no_registry_entry` |
-| L3 stable commit | `l3_stable_commit_mismatch_needs_human_check` |
+| L3 stable commit | `l3_stable_commit_mismatch_needs_human_check`（同时断言提交后第一父提交不等于 `stable_commit` → `NeedsHumanCheck`） |
 | L3 Worktree 隔离 | `l3_patch_applies_only_inside_runtime_worktree` |
 | L3 禁止路径 | `l3_rejects_forbidden_path_before_running_gates` |
 | L3 门禁失败 | `l3_gate_failure_rejected_without_requesting_approval` |
