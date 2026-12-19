@@ -1,0 +1,784 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 21 L2 offline tool validation (RFC 0268 section 3).
+//!
+//! An L2 request names a tool directory inside the data directory. The pipeline checks the file
+//! types and the entry point **before** anything is spawned, digests the directory, runs the
+//! entry point through the [`Sandbox`] Port without network access and with configured limits,
+//! digests the directory again, and only then allows an explicit registration.
+//!
+//! Enforcement points:
+//!
+//! - A disallowed file type, a symlink or a missing/escaping entry point rejects the request
+//!   without calling [`Sandbox::create`].
+//! - The tool file is never executed on the host. An unavailable or failing Sandbox fails the
+//!   request; there is no host fallback.
+//! - A digest mismatch after validation moves the request to `NeedsHumanCheck`; nothing is
+//!   registered.
+//! - Registration requires a passed validation of the *current* directory content and is written
+//!   through a temporary file plus rename, so a failed write leaves the previous registry
+//!   untouched and no new entry behind.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::contracts::errors::StorageError;
+use crate::contracts::evolution::{
+    EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionRequest, EvolutionStatus,
+    EvolutionTarget, EvolutionTier, RequestId,
+};
+use crate::contracts::sandbox::{
+    Sandbox, SandboxCleanupResult, SandboxConfig, SandboxError, SandboxExecution, SandboxHandle,
+};
+use crate::kernel::json_digest::{canonical_json, canonical_sha256};
+
+/// Audit gate name recorded for every L2 validation step.
+pub const L2_GATE: &str = "l2_sandbox";
+
+/// Sanitized detail recorded when the directory changed during validation.
+pub const TAMPERED_DETAIL: &str = "tampered";
+
+/// Mount point of the tool directory inside the Sandbox.
+const WORKSPACE_MOUNT: &str = "/workspace";
+
+/// Sandbox image; no `[evolution.l2]` key selects it, so the Port default applies.
+const SANDBOX_IMAGE: &str = "nature-sandbox-image";
+
+/// Registry file suffix used while writing; renamed over the registry on success.
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// File extensions an L2 tool directory may contain, mapped to the container interpreter that
+/// runs the entry point.
+const ALLOWED_EXTENSIONS: [(&str, &str); 4] = [
+    ("py", "/usr/bin/python3"),
+    ("sh", "/bin/sh"),
+    ("ps1", "/usr/bin/pwsh"),
+    ("js", "/usr/bin/node"),
+];
+
+/// Failures of the L2 pipeline that are not a request outcome.
+///
+/// Reasons are sanitized: no full host path, no tool output.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum L2Error {
+    /// The request is not an L2 tool request.
+    #[error("request is not an L2 tool request")]
+    NotAnL2Request,
+    /// The tool directory does not exist or escapes the data directory.
+    #[error("tool directory is missing or outside the data directory")]
+    InvalidDirectory,
+    /// A file outside the type allow-list, including symlinks and files without an extension.
+    #[error("disallowed file type: {relative_path}")]
+    DisallowedFileType {
+        /// Directory-relative path of the offending file.
+        relative_path: String,
+    },
+    /// The entry point is missing, escapes the directory or has a disallowed type.
+    #[error("invalid entry point: {reason}")]
+    InvalidEntryPoint {
+        /// Sanitized reason.
+        reason: &'static str,
+    },
+    /// A filesystem operation on the tool directory or registry failed.
+    #[error("l2 file system operation failed: {operation}")]
+    Io {
+        /// Operation that failed, without the path.
+        operation: &'static str,
+    },
+    /// The ledger rejected a transition or is unavailable.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Registration was requested without a passed validation of the current content.
+    #[error("request has no passed L2 validation for the current directory digest")]
+    NotValidated,
+    /// The request is already registered.
+    #[error("request is already registered")]
+    AlreadyRegistered,
+    /// The request has no registry entry to revoke.
+    #[error("request is not registered")]
+    NotRegistered,
+    /// The registry file is not canonical JSON.
+    #[error("tool registry is not valid JSON")]
+    CorruptRegistry,
+}
+
+/// Sandbox limits and time budget applied to one validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct L2Limits {
+    image: String,
+    cpu_count: f64,
+    memory_bytes: u64,
+    process_limit: u32,
+    timeout_millis: u64,
+}
+
+impl L2Limits {
+    /// Creates the limits; the Sandbox adapter rejects non-positive values at `create`.
+    pub fn new(cpu_count: f64, memory_bytes: u64, process_limit: u32, timeout_millis: u64) -> Self {
+        Self {
+            image: SANDBOX_IMAGE.to_string(),
+            cpu_count,
+            memory_bytes,
+            process_limit,
+            timeout_millis,
+        }
+    }
+
+    fn sandbox_config(
+        &self,
+        directory: &Path,
+        entry_point: &str,
+    ) -> Result<SandboxConfig, L2Error> {
+        let (_, interpreter) = interpreter_for(entry_point)?;
+        Ok(SandboxConfig {
+            image: self.image.clone(),
+            workspace: directory.to_string_lossy().into_owned(),
+            command: vec![
+                interpreter.to_string(),
+                format!("{WORKSPACE_MOUNT}/{entry_point}"),
+            ],
+            cpu_count: self.cpu_count,
+            memory_bytes: self.memory_bytes,
+            process_limit: self.process_limit,
+            allow_network: false,
+        })
+    }
+}
+
+/// Terminal outcome of one validation; `Passed` is not terminal and still needs registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L2Outcome {
+    /// Validation passed; `digest` is the canonical directory digest that registration binds to.
+    Passed {
+        /// Canonical digest of the validated directory.
+        digest: String,
+    },
+    /// Refused by the type or entry allow-list; nothing was spawned.
+    Rejected {
+        /// Sanitized reason recorded in the audit.
+        reason: String,
+    },
+    /// The validation failed; no host fallback was attempted.
+    Failed {
+        /// Sanitized reason recorded in the audit.
+        reason: String,
+    },
+    /// The directory changed during validation; a human must inspect it.
+    NeedsHumanCheck,
+}
+
+/// One entry of `tools/registry.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    /// Request that produced the entry.
+    pub request_id: String,
+    /// Canonical directory digest the validation bound.
+    pub digest: String,
+    /// Entry point relative to the tool directory.
+    pub entry_point: String,
+}
+
+/// L2 validation, registration and revocation pipeline.
+///
+/// Registration is serialized per pipeline instance so the fixed temporary file name is safe.
+pub struct L2ToolValidator {
+    repository: Arc<dyn EvolutionRepository>,
+    sandbox: Arc<dyn Sandbox>,
+    data_dir: PathBuf,
+    limits: L2Limits,
+    registry_write: Mutex<()>,
+}
+
+impl L2ToolValidator {
+    /// Creates a validator bound to one data directory and one Sandbox.
+    pub fn new(
+        repository: Arc<dyn EvolutionRepository>,
+        sandbox: Arc<dyn Sandbox>,
+        data_dir: impl Into<PathBuf>,
+        limits: L2Limits,
+    ) -> Self {
+        Self {
+            repository,
+            sandbox,
+            data_dir: data_dir.into(),
+            limits,
+            registry_write: Mutex::new(()),
+        }
+    }
+
+    /// Validates an L2 request that is in `Requested`.
+    ///
+    /// Enforcement point: every outcome but `Passed` is a terminal ledger status written in the
+    /// same transaction as its audit event. `Err` is returned only when the ledger could not
+    /// record the outcome; the caller must then treat the request as unresolved.
+    pub async fn validate(
+        &self,
+        request_id: &RequestId,
+        token: &CancellationToken,
+    ) -> Result<L2Outcome, L2Error> {
+        let record = self.repository.get(request_id).await?;
+        let (directory_rel, entry_point) = l2_target(&record)?;
+        self.repository
+            .record_status(
+                request_id,
+                EvolutionStatus::Requested,
+                EvolutionStatus::Validating,
+                EvolutionAuditEvent::ValidationStarted {
+                    gate: Some(L2_GATE.to_string()),
+                },
+                now_millis(),
+            )
+            .await?;
+
+        let reject = |reason: &'static str| L2Outcome::Rejected {
+            reason: reason.to_string(),
+        };
+        let Some(directory) = resolve_directory(&self.data_dir, directory_rel) else {
+            return self
+                .finish(
+                    request_id,
+                    EvolutionStatus::Rejected,
+                    reject("tool directory missing"),
+                )
+                .await;
+        };
+        if let Err(error) = check_file_types(&directory) {
+            return self
+                .finish(
+                    request_id,
+                    EvolutionStatus::Rejected,
+                    L2Outcome::Rejected {
+                        reason: error.to_string(),
+                    },
+                )
+                .await;
+        }
+        if check_entry_point(&directory, entry_point).is_err() {
+            return self
+                .finish(
+                    request_id,
+                    EvolutionStatus::Rejected,
+                    reject("entry point missing or outside the allow-list"),
+                )
+                .await;
+        }
+
+        let before = match digest_directory(&directory) {
+            Ok(digest) => digest,
+            Err(_) => return self.fail(request_id, "directory digest failed").await,
+        };
+
+        let config = match self.limits.sandbox_config(&directory, entry_point) {
+            Ok(config) => config,
+            Err(_) => {
+                return self
+                    .finish(
+                        request_id,
+                        EvolutionStatus::Rejected,
+                        reject("entry point missing or outside the allow-list"),
+                    )
+                    .await;
+            }
+        };
+        let mut handle: Option<SandboxHandle> = None;
+        let run = {
+            let sandbox = self.sandbox.as_ref();
+            let handle = &mut handle;
+            async move {
+                let created = sandbox.create(&config).await?;
+                *handle = Some(created.clone());
+                sandbox.start(&created).await?;
+                sandbox.execute(&created).await
+            }
+        };
+        let budget = Duration::from_millis(self.limits.timeout_millis);
+        let result = tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(RunFailure::Cancelled),
+            outcome = tokio::time::timeout(budget, run) => match outcome {
+                Ok(Ok(execution)) => Ok(execution),
+                Ok(Err(error)) => Err(RunFailure::Sandbox(error)),
+                Err(_) => Err(RunFailure::Timeout),
+            },
+        };
+        if let Some(created) = handle.as_ref() {
+            if self.cleanup(created).await.is_err() {
+                return self.fail(request_id, "sandbox cleanup failed").await;
+            }
+        }
+        let execution = match result {
+            Ok(execution) => execution,
+            Err(RunFailure::Timeout) => return self.fail(request_id, "timeout").await,
+            Err(RunFailure::Cancelled) => return self.fail(request_id, "cancelled").await,
+            Err(RunFailure::Sandbox(error)) => {
+                return self
+                    .fail(request_id, sanitized_sandbox_reason(&error))
+                    .await;
+            }
+        };
+
+        // Any post-validation change, including a file that appeared, vanished or became a
+        // symlink, is uncertain rather than merely failed.
+        if digest_directory(&directory).ok().as_deref() != Some(before.as_str()) {
+            return self
+                .finish(
+                    request_id,
+                    EvolutionStatus::NeedsHumanCheck,
+                    L2Outcome::NeedsHumanCheck,
+                )
+                .await;
+        }
+        if execution.exit_code != 0 {
+            // Tool output is never written to the audit.
+            return self
+                .fail(
+                    request_id,
+                    &format!("entry point exited with code {}", execution.exit_code),
+                )
+                .await;
+        }
+        self.repository
+            .record_status(
+                request_id,
+                EvolutionStatus::Validating,
+                EvolutionStatus::Validating,
+                EvolutionAuditEvent::ValidationFinished {
+                    gate: Some(L2_GATE.to_string()),
+                    passed: true,
+                    detail: Some(before.clone()),
+                },
+                now_millis(),
+            )
+            .await?;
+        Ok(L2Outcome::Passed { digest: before })
+    }
+
+    async fn finish(
+        &self,
+        request_id: &RequestId,
+        next: EvolutionStatus,
+        outcome: L2Outcome,
+    ) -> Result<L2Outcome, L2Error> {
+        let (passed, detail) = match &outcome {
+            L2Outcome::Rejected { reason } | L2Outcome::Failed { reason } => {
+                (false, reason.clone())
+            }
+            L2Outcome::NeedsHumanCheck => (false, TAMPERED_DETAIL.to_string()),
+            L2Outcome::Passed { digest } => (true, digest.clone()),
+        };
+        let event = match next {
+            EvolutionStatus::Failed => EvolutionAuditEvent::Failed {
+                reason: detail.clone(),
+            },
+            _ => EvolutionAuditEvent::ValidationFinished {
+                gate: Some(L2_GATE.to_string()),
+                passed,
+                detail: Some(detail),
+            },
+        };
+        self.repository
+            .record_status(
+                request_id,
+                EvolutionStatus::Validating,
+                next,
+                event,
+                now_millis(),
+            )
+            .await?;
+        Ok(outcome)
+    }
+
+    async fn fail(&self, request_id: &RequestId, reason: &str) -> Result<L2Outcome, L2Error> {
+        self.finish(
+            request_id,
+            EvolutionStatus::Failed,
+            L2Outcome::Failed {
+                reason: reason.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Stops and removes the container; the container is running between `start` and `stop`.
+    async fn cleanup(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        let _ = self.sandbox.stop(handle).await;
+        match self.sandbox.cleanup(handle).await {
+            Ok(SandboxCleanupResult::Completed | SandboxCleanupResult::AlreadyGone) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Registers a validated tool in `registry_path`.
+    ///
+    /// Enforcement point: the request must still be `Validating`, its last audit event must be a
+    /// passed L2 validation whose recorded digest equals `digest`, and the directory must still
+    /// hash to `digest`. Otherwise nothing is written.
+    pub async fn register(
+        &self,
+        request_id: &RequestId,
+        registry_path: &Path,
+        digest: &str,
+    ) -> Result<(), L2Error> {
+        let _guard = self.registry_write.lock().await;
+        let record = self.repository.get(request_id).await?;
+        let (directory_rel, entry_point) = l2_target(&record)?;
+        if record.status != EvolutionStatus::Validating {
+            return Err(L2Error::NotValidated);
+        }
+        let audit = self.repository.list_audit(request_id).await?;
+        let passed_digest = match audit.last() {
+            Some(EvolutionAuditEvent::ValidationFinished {
+                gate: Some(gate),
+                passed: true,
+                detail: Some(detail),
+            }) if gate == L2_GATE => detail,
+            _ => return Err(L2Error::NotValidated),
+        };
+        if passed_digest != digest {
+            return Err(L2Error::NotValidated);
+        }
+        let directory =
+            resolve_directory(&self.data_dir, directory_rel).ok_or(L2Error::InvalidDirectory)?;
+        if digest_directory(&directory)? != digest {
+            return Err(L2Error::NotValidated);
+        }
+
+        let mut entries = load_registry(registry_path)?;
+        if entries.contains_key(request_id.as_str()) {
+            return Err(L2Error::AlreadyRegistered);
+        }
+        entries.insert(
+            request_id.as_str().to_string(),
+            RegistryEntry {
+                request_id: request_id.as_str().to_string(),
+                digest: digest.to_string(),
+                entry_point: entry_point.to_string(),
+            },
+        );
+        write_registry(registry_path, &entries)?;
+        self.repository
+            .record_status(
+                request_id,
+                EvolutionStatus::Validating,
+                EvolutionStatus::Applied,
+                EvolutionAuditEvent::Applied {
+                    digest_or_commit: digest.to_string(),
+                },
+                now_millis(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Removes the request's entry from `registry_path`.
+    ///
+    /// The ledger is not changed: revocation removes the capability, it does not claim the
+    /// request never passed validation.
+    pub async fn revoke(
+        &self,
+        request_id: &RequestId,
+        registry_path: &Path,
+    ) -> Result<(), L2Error> {
+        let _guard = self.registry_write.lock().await;
+        let mut entries = load_registry(registry_path)?;
+        if entries.remove(request_id.as_str()).is_none() {
+            return Err(L2Error::NotRegistered);
+        }
+        write_registry(registry_path, &entries)
+    }
+}
+
+/// How the Sandbox run ended without a result.
+enum RunFailure {
+    Timeout,
+    Cancelled,
+    Sandbox(SandboxError),
+}
+
+fn sanitized_sandbox_reason(error: &SandboxError) -> &'static str {
+    match error {
+        SandboxError::Unavailable { .. } => "sandbox unavailable",
+        SandboxError::InvalidConfig { .. } => "invalid sandbox configuration",
+        SandboxError::Failed { .. } | SandboxError::NotFound { .. } => "sandbox operation failed",
+    }
+}
+
+fn now_millis() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default()
+}
+
+fn l2_target(record: &EvolutionRecord) -> Result<(&str, &str), L2Error> {
+    match (&record.request.tier, &record.request.target) {
+        (
+            EvolutionTier::L2,
+            EvolutionTarget::Tool {
+                directory,
+                entry_point,
+            },
+        ) => Ok((directory, entry_point)),
+        _ => Err(L2Error::NotAnL2Request),
+    }
+}
+
+/// Resolves the directory under the data directory without following symlinks.
+fn resolve_directory(data_dir: &Path, relative: &str) -> Option<PathBuf> {
+    let mut current = data_dir.to_path_buf();
+    if Path::new(relative).is_absolute() {
+        return None;
+    }
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => current.push(part),
+            _ => return None,
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            _ => return None,
+        }
+    }
+    (current != data_dir).then_some(current)
+}
+
+fn extension_of(path: &str) -> Option<String> {
+    Path::new(path)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+}
+
+fn interpreter_for(entry_point: &str) -> Result<(String, &'static str), L2Error> {
+    let extension = extension_of(entry_point).ok_or(L2Error::InvalidEntryPoint {
+        reason: "no extension",
+    })?;
+    ALLOWED_EXTENSIONS
+        .iter()
+        .find(|(allowed, _)| *allowed == extension)
+        .map(|(_, interpreter)| (extension, *interpreter))
+        .ok_or(L2Error::InvalidEntryPoint {
+            reason: "disallowed extension",
+        })
+}
+
+fn relative_path(root: &Path, path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.strip_prefix(root).ok()?.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Lists the regular files below `directory`, rejecting symlinks and non-regular files.
+fn walk(directory: &Path) -> Result<Vec<(String, PathBuf)>, L2Error> {
+    fn visit(root: &Path, current: &Path, files: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+        let mut children = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            let path = child.path();
+            files.push((path, child.file_type()?));
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    let mut entries = Vec::new();
+    visit(directory, directory, &mut entries).map_err(|_| L2Error::Io {
+        operation: "read tool directory",
+    })?;
+    for (path, file_type) in entries {
+        let relative = relative_path(directory, &path).ok_or_else(|| disallowed(""))?;
+        if file_type.is_symlink() || !file_type.is_file() {
+            return Err(disallowed(&relative));
+        }
+        files.push((relative, path));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
+fn disallowed(relative: &str) -> L2Error {
+    L2Error::DisallowedFileType {
+        relative_path: relative.to_string(),
+    }
+}
+
+/// Checks that every file below `directory` has an allowed extension.
+///
+/// Symlinks, files without an extension and any other extension are rejected.
+pub fn check_file_types(directory: &Path) -> Result<(), L2Error> {
+    for (relative, _) in walk(directory)? {
+        let allowed = extension_of(&relative).is_some_and(|extension| {
+            ALLOWED_EXTENSIONS
+                .iter()
+                .any(|(allowed, _)| *allowed == extension)
+        });
+        if !allowed {
+            return Err(disallowed(&relative));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `entry_point` is an existing allow-listed file inside `directory`.
+pub fn check_entry_point(directory: &Path, entry_point: &str) -> Result<PathBuf, L2Error> {
+    if entry_point.is_empty() {
+        return Err(L2Error::InvalidEntryPoint { reason: "empty" });
+    }
+    let mut path = directory.to_path_buf();
+    for component in Path::new(entry_point).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            _ => {
+                return Err(L2Error::InvalidEntryPoint {
+                    reason: "escapes the tool directory",
+                });
+            }
+        }
+    }
+    interpreter_for(entry_point)?;
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| L2Error::InvalidEntryPoint { reason: "missing" })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(L2Error::InvalidEntryPoint {
+            reason: "not a regular file",
+        });
+    }
+    Ok(path)
+}
+
+fn file_sha256(path: &Path) -> io::Result<String> {
+    let content = fs::read(path)?;
+    let digest = Sha256::digest(&content);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Canonical digest of a directory: sorted relative paths plus each file's content SHA-256.
+pub fn digest_directory(directory: &Path) -> Result<String, L2Error> {
+    let files = walk(directory)?;
+    let mut members = Vec::with_capacity(files.len());
+    for (relative, path) in files {
+        let content = file_sha256(&path).map_err(|_| L2Error::Io {
+            operation: "hash tool file",
+        })?;
+        members.push(serde_json::json!({"path": relative, "sha256": content}));
+    }
+    Ok(canonical_sha256(&serde_json::Value::Array(members)))
+}
+
+fn load_registry(registry_path: &Path) -> Result<BTreeMap<String, RegistryEntry>, L2Error> {
+    let content = match fs::read(registry_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(_) => {
+            return Err(L2Error::Io {
+                operation: "read tool registry",
+            });
+        }
+    };
+    let entries: Vec<RegistryEntry> =
+        serde_json::from_slice(&content).map_err(|_| L2Error::CorruptRegistry)?;
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        if map.insert(entry.request_id.clone(), entry).is_some() {
+            return Err(L2Error::CorruptRegistry);
+        }
+    }
+    Ok(map)
+}
+
+/// Writes the registry through `<registry>.tmp` and rename; on failure removes the temp file.
+fn write_registry(
+    registry_path: &Path,
+    entries: &BTreeMap<String, RegistryEntry>,
+) -> Result<(), L2Error> {
+    let ordered: Vec<&RegistryEntry> = entries.values().collect();
+    let mut body =
+        canonical_json(&serde_json::to_value(&ordered).map_err(|_| L2Error::CorruptRegistry)?);
+    body.push('\n');
+    let mut temp_name = registry_path.as_os_str().to_owned();
+    temp_name.push(TEMP_SUFFIX);
+    let temp_path = PathBuf::from(temp_name);
+    let io_error = |operation: &'static str| L2Error::Io { operation };
+    if let Some(parent) = registry_path.parent() {
+        fs::create_dir_all(parent).map_err(|_| io_error("create registry directory"))?;
+    }
+    let write = (|| -> io::Result<()> {
+        fs::write(&temp_path, body.as_bytes())?;
+        fs::rename(&temp_path, registry_path)
+    })();
+    if let Err(_) = write {
+        let _ = fs::remove_file(&temp_path);
+        return Err(io_error("write tool registry"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_point_traversal_and_absolute_paths_are_rejected() {
+        let directory = Path::new("/nonexistent");
+        for entry in ["../tool.py", "/tool.py", "a/../../tool.py", "", "tool.exe"] {
+            assert!(
+                check_entry_point(directory, entry).is_err(),
+                "{entry} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn interpreter_is_selected_by_extension() {
+        assert_eq!(interpreter_for("run.py").unwrap().1, "/usr/bin/python3");
+        assert_eq!(interpreter_for("nested/Run.SH").unwrap().1, "/bin/sh");
+        assert_eq!(interpreter_for("run.js").unwrap().1, "/usr/bin/node");
+        assert!(interpreter_for("run").is_err());
+        assert!(interpreter_for("run.rs").is_err());
+    }
+
+    #[test]
+    fn limits_produce_a_network_less_sandbox_config() {
+        let limits = L2Limits::new(1.5, 1024, 32, 500);
+        let config = limits
+            .sandbox_config(Path::new("/data/tools/a"), "run.py")
+            .unwrap();
+        assert!(!config.allow_network);
+        assert_eq!(config.cpu_count, 1.5);
+        assert_eq!(config.memory_bytes, 1024);
+        assert_eq!(config.process_limit, 32);
+        assert_eq!(config.command, ["/usr/bin/python3", "/workspace/run.py"]);
+        assert_eq!(config.workspace, "/data/tools/a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_entry_point_is_rejected() {
+        let directory = std::env::temp_dir().join("nature-l2-symlink-test");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("real.py"), "print(1)").unwrap();
+        std::os::unix::fs::symlink(directory.join("real.py"), directory.join("link.py")).unwrap();
+        assert!(check_entry_point(&directory, "link.py").is_err());
+        assert!(check_file_types(&directory).is_err());
+        let _ = fs::remove_dir_all(&directory);
+    }
+}

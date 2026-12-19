@@ -1,0 +1,662 @@
+// Copyright (c) 2026 nature Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 21 L2 offline tool validation (RFC 0268 section 3, test map section 9).
+//!
+//! These tests use a fake `Sandbox` and a fake ledger. They prove the Runtime's orchestration,
+//! not that Docker isolates anything; the Docker arguments are asserted by the adapter tests.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nature_core::contracts::errors::StorageError;
+use nature_core::contracts::evolution::{
+    EvolutionAuditEvent, EvolutionRecord, EvolutionRepository, EvolutionRequest, EvolutionStatus,
+    EvolutionTarget, EvolutionTier, RequestId,
+};
+use nature_core::contracts::sandbox::{
+    Sandbox, SandboxCleanupResult, SandboxConfig, SandboxError, SandboxExecution, SandboxHandle,
+};
+use nature_core::runtime::evolution_l2::{
+    L2Error, L2Limits, L2Outcome, L2ToolValidator, TAMPERED_DETAIL,
+};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+const TOOL_DIRECTORY: &str = "tools/greeter";
+const ENTRY_POINT: &str = "run.py";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Behavior {
+    Pass,
+    Unavailable,
+    Hang,
+    MutateWorkspace,
+    ExitNonZero,
+}
+
+#[derive(Debug, Default)]
+struct SandboxState {
+    behavior: Behavior,
+    configs: Vec<SandboxConfig>,
+    create_calls: usize,
+    start_calls: usize,
+    execute_calls: usize,
+    stop_calls: usize,
+    cleanup_calls: usize,
+}
+
+#[derive(Clone, Default)]
+struct FakeSandbox {
+    state: Arc<Mutex<SandboxState>>,
+}
+
+impl FakeSandbox {
+    fn with(behavior: Behavior) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SandboxState {
+                behavior,
+                ..SandboxState::default()
+            })),
+        }
+    }
+
+    fn with_state(&self) -> SandboxState {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Sandbox for FakeSandbox {
+    async fn create(&self, config: &SandboxConfig) -> Result<SandboxHandle, SandboxError> {
+        let mut state = self.state.lock().unwrap();
+        state.create_calls += 1;
+        state.configs.push(config.clone());
+        if state.behavior == Behavior::Unavailable {
+            return Err(SandboxError::Unavailable {
+                reason: "docker daemon is unavailable".to_string(),
+            });
+        }
+        Ok(SandboxHandle {
+            container_id: "container-1".to_string(),
+            command: config.command.clone(),
+        })
+    }
+
+    async fn start(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
+        self.state.lock().unwrap().start_calls += 1;
+        Ok(())
+    }
+
+    async fn execute(&self, handle: &SandboxHandle) -> Result<SandboxExecution, SandboxError> {
+        let (behavior, workspace) = {
+            let mut state = self.state.lock().unwrap();
+            state.execute_calls += 1;
+            (
+                state.behavior.clone(),
+                state
+                    .configs
+                    .last()
+                    .map(|config| PathBuf::from(&config.workspace))
+                    .unwrap_or_default(),
+            )
+        };
+        match behavior {
+            Behavior::Hang => {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(exit(0))
+            }
+            Behavior::MutateWorkspace => {
+                std::fs::write(workspace.join("injected.py"), "print('injected')").unwrap();
+                Ok(exit(0))
+            }
+            Behavior::ExitNonZero => Ok(exit(3)),
+            Behavior::Pass | Behavior::Unavailable => Ok(exit(0)),
+        }
+    }
+
+    async fn stop(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
+        self.state.lock().unwrap().stop_calls += 1;
+        Ok(SandboxCleanupResult::Completed)
+    }
+
+    async fn cleanup(&self, _handle: &SandboxHandle) -> Result<SandboxCleanupResult, SandboxError> {
+        self.state.lock().unwrap().cleanup_calls += 1;
+        Ok(SandboxCleanupResult::Completed)
+    }
+}
+
+fn exit(code: i32) -> SandboxExecution {
+    SandboxExecution {
+        exit_code: code,
+        output: "sensitive tool output".to_string(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct LedgerState {
+    records: HashMap<String, EvolutionRecord>,
+    audit: HashMap<String, Vec<EvolutionAuditEvent>>,
+}
+
+#[derive(Clone, Default)]
+struct FakeRepository {
+    state: Arc<Mutex<LedgerState>>,
+}
+
+impl FakeRepository {
+    fn status(&self, request_id: &RequestId) -> EvolutionStatus {
+        self.state.lock().unwrap().records[request_id.as_str()].status
+    }
+
+    fn audit(&self, request_id: &RequestId) -> Vec<EvolutionAuditEvent> {
+        self.state.lock().unwrap().audit[request_id.as_str()].clone()
+    }
+}
+
+#[async_trait]
+impl EvolutionRepository for FakeRepository {
+    async fn create(&self, request: EvolutionRequest) -> Result<(), StorageError> {
+        let mut state = self.state.lock().unwrap();
+        let request_id = request.request_id.as_str().to_string();
+        if state.records.contains_key(&request_id) {
+            return Err(StorageError::Conflict {
+                resource: request_id,
+            });
+        }
+        state.audit.insert(
+            request_id.clone(),
+            vec![EvolutionAuditEvent::RequestCreated {
+                tier: request.tier,
+                authorization_ref: request.authorization_ref.clone(),
+            }],
+        );
+        state.records.insert(
+            request_id,
+            EvolutionRecord {
+                request,
+                status: EvolutionStatus::Requested,
+            },
+        );
+        Ok(())
+    }
+
+    async fn get(&self, request_id: &RequestId) -> Result<EvolutionRecord, StorageError> {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .get(request_id.as_str())
+            .cloned()
+            .ok_or_else(|| StorageError::Conflict {
+                resource: request_id.as_str().to_string(),
+            })
+    }
+
+    async fn record_status(
+        &self,
+        request_id: &RequestId,
+        expected: EvolutionStatus,
+        next: EvolutionStatus,
+        event: EvolutionAuditEvent,
+        _at_millis: i64,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.lock().unwrap();
+        let record =
+            state
+                .records
+                .get_mut(request_id.as_str())
+                .ok_or_else(|| StorageError::Conflict {
+                    resource: request_id.as_str().to_string(),
+                })?;
+        if record.status != expected {
+            return Err(StorageError::Conflict {
+                resource: request_id.as_str().to_string(),
+            });
+        }
+        record.status = next;
+        state
+            .audit
+            .get_mut(request_id.as_str())
+            .expect("audit exists")
+            .push(event);
+        Ok(())
+    }
+
+    async fn change_tier(
+        &self,
+        _request_id: &RequestId,
+        _next: EvolutionTier,
+        _authorization_ref: String,
+        _at_millis: i64,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::PreconditionFailed {
+            reason: "not used by L2".to_string(),
+        })
+    }
+
+    async fn list_audit(
+        &self,
+        request_id: &RequestId,
+    ) -> Result<Vec<EvolutionAuditEvent>, StorageError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .audit
+            .get(request_id.as_str())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+struct Fixture {
+    _temp: TempDir,
+    data_dir: PathBuf,
+    sandbox: FakeSandbox,
+    repository: FakeRepository,
+    validator: L2ToolValidator,
+    registry: PathBuf,
+}
+
+fn limits(timeout_millis: u64) -> L2Limits {
+    L2Limits::new(1.5, 268_435_456, 128, timeout_millis)
+}
+
+async fn fixture(behavior: Behavior, timeout_millis: u64) -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let tool_dir = data_dir.join(TOOL_DIRECTORY);
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    std::fs::write(tool_dir.join(ENTRY_POINT), "print('hello')\n").unwrap();
+    let sandbox = FakeSandbox::with(behavior);
+    let repository = FakeRepository::default();
+    let validator = L2ToolValidator::new(
+        Arc::new(repository.clone()),
+        Arc::new(sandbox.clone()),
+        data_dir.clone(),
+        limits(timeout_millis),
+    );
+    Fixture {
+        _temp: temp,
+        data_dir,
+        sandbox,
+        repository,
+        validator,
+        registry: data_dir.join("tools").join("registry.json"),
+    }
+}
+
+fn l2_request(id: &str) -> EvolutionRequest {
+    EvolutionRequest {
+        request_id: RequestId::new(id),
+        tier: EvolutionTier::L2,
+        target: EvolutionTarget::Tool {
+            directory: TOOL_DIRECTORY.to_string(),
+            entry_point: ENTRY_POINT.to_string(),
+        },
+        stable_commit: None,
+        authorization_ref: "operator:1".to_string(),
+        created_at_millis: 1,
+    }
+}
+
+async fn requested(fixture: &Fixture, id: &str) -> RequestId {
+    let request = l2_request(id);
+    let request_id = request.request_id.clone();
+    fixture.repository.create(request).await.unwrap();
+    request_id
+}
+
+async fn validate(fixture: &Fixture, request_id: &RequestId) -> Result<L2Outcome, L2Error> {
+    fixture
+        .validator
+        .validate(request_id, &CancellationToken::new())
+        .await
+}
+
+fn registry_entries(path: &Path) -> Vec<serde_json::Value> {
+    serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn assert_no_registry(path: &Path) {
+    assert!(!path.exists(), "no registry entry may be written");
+    let temp = PathBuf::from(format!("{}.tmp", path.display()));
+    assert!(!temp.exists(), "no temporary registry file may remain");
+}
+
+#[tokio::test]
+async fn l2_passes_allow_network_false_to_sandbox() {
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-net").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert!(matches!(outcome, L2Outcome::Passed { .. }), "{outcome:?}");
+    let state = fixture.sandbox.with_state();
+    assert_eq!(state.configs.len(), 1);
+    assert!(!state.configs[0].allow_network);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+    assert_eq!(fixture.repository.audit(&request_id)[1..2], [started()]);
+}
+
+#[tokio::test]
+async fn l2_passes_configured_limits_to_sandbox() {
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-limits").await;
+
+    validate(&fixture, &request_id).await.unwrap();
+
+    let config = &fixture.sandbox.with_state().configs[0];
+    assert_eq!(config.cpu_count, 1.5);
+    assert_eq!(config.memory_bytes, 268_435_456);
+    assert_eq!(config.process_limit, 128);
+    assert_eq!(config.command, ["/usr/bin/python3", "/workspace/run.py"]);
+    assert_eq!(
+        Path::new(&config.workspace),
+        fixture.data_dir.join(TOOL_DIRECTORY)
+    );
+}
+
+#[tokio::test]
+async fn l2_timeout_fails_and_cleans_up_without_registering() {
+    let mut fixture = fixture(Behavior::Hang, 60_000).await;
+    fixture.validator = L2ToolValidator::new(
+        Arc::new(fixture.repository.clone()),
+        Arc::new(fixture.sandbox.clone()),
+        fixture.data_dir.clone(),
+        limits(50),
+    );
+    let request_id = requested(&fixture, "req-timeout").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "timeout".to_string()
+        }
+    );
+    let state = fixture.sandbox.with_state();
+    assert_eq!((state.stop_calls, state.cleanup_calls), (1, 1));
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Failed
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::Failed {
+            reason: "timeout".to_string()
+        })
+    );
+    assert!(
+        fixture
+            .validator
+            .register(&request_id, &fixture.registry, "0".repeat(64))
+            .await
+            .is_err()
+    );
+    assert_no_registry(&fixture.registry);
+}
+
+#[tokio::test]
+async fn l2_rejects_disallowed_file_type_or_missing_entry_before_spawn() {
+    // Disallowed file type.
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-exe").await;
+    std::fs::write(
+        fixture.data_dir.join(TOOL_DIRECTORY).join("helper.exe"),
+        [0u8, 1],
+    )
+    .unwrap();
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Rejected {
+            reason: "disallowed file type: helper.exe".to_string()
+        }
+    );
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Rejected
+    );
+
+    // Missing entry point.
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let mut request = l2_request("req-missing");
+    request.target = EvolutionTarget::Tool {
+        directory: TOOL_DIRECTORY.to_string(),
+        entry_point: "absent.py".to_string(),
+    };
+    let request_id = request.request_id.clone();
+    fixture.repository.create(request).await.unwrap();
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert!(matches!(outcome, L2Outcome::Rejected { .. }), "{outcome:?}");
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+
+    // Entry point escaping through `..`.
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    std::fs::write(fixture.data_dir.join("outside.py"), "print(1)").unwrap();
+    let mut request = l2_request("req-escape");
+    request.target = EvolutionTarget::Tool {
+        directory: TOOL_DIRECTORY.to_string(),
+        entry_point: "../outside.py".to_string(),
+    };
+    let request_id = request.request_id.clone();
+    fixture.repository.create(request).await.unwrap();
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert!(matches!(outcome, L2Outcome::Rejected { .. }), "{outcome:?}");
+    assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Rejected
+    );
+}
+
+#[tokio::test]
+async fn l2_tampered_after_validation_needs_human_check_and_does_not_register() {
+    let fixture = fixture(Behavior::MutateWorkspace, 60_000).await;
+    let request_id = requested(&fixture, "req-tamper").await;
+    let before = nature_core::runtime::evolution_l2::digest_directory(
+        &fixture.data_dir.join(TOOL_DIRECTORY),
+    )
+    .unwrap();
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(outcome, L2Outcome::NeedsHumanCheck);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::NeedsHumanCheck
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::ValidationFinished {
+            gate: Some("l2_sandbox".to_string()),
+            passed: false,
+            detail: Some(TAMPERED_DETAIL.to_string()),
+        })
+    );
+    assert_eq!(fixture.sandbox.with_state().cleanup_calls, 1);
+    assert!(
+        fixture
+            .validator
+            .register(&request_id, &fixture.registry, &before)
+            .await
+            .is_err()
+    );
+    assert_no_registry(&fixture.registry);
+}
+
+#[tokio::test]
+async fn l2_failed_registration_leaves_no_registry_entry() {
+    // The registry's parent is a regular file: the write cannot succeed.
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-regfail").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    std::fs::write(fixture.data_dir.join("tools"), "not a directory").unwrap();
+    let blocked = fixture.data_dir.join("tools").join("registry.json");
+
+    let error = fixture
+        .validator
+        .register(&request_id, &blocked, &digest)
+        .await;
+
+    assert!(matches!(error, Err(L2Error::Io { .. })), "{error:?}");
+    assert_no_registry(&blocked);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+
+    // An existing registry that is not valid JSON is left byte-for-byte untouched.
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-corrupt").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+    std::fs::create_dir_all(fixture.registry.parent().unwrap()).unwrap();
+    std::fs::write(&fixture.registry, b"{not json").unwrap();
+
+    let error = fixture
+        .validator
+        .register(&request_id, &fixture.registry, &digest)
+        .await;
+
+    assert_eq!(error, Err(L2Error::CorruptRegistry));
+    assert_eq!(std::fs::read(&fixture.registry).unwrap(), b"{not json");
+    assert_no_registry(&fixture.registry.parent().unwrap().join("registry.json.tmp"));
+}
+
+#[tokio::test]
+async fn l2_unavailable_sandbox_fails_without_host_fallback() {
+    let fixture = fixture(Behavior::Unavailable, 60_000).await;
+    let request_id = requested(&fixture, "req-unavailable").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "sandbox unavailable".to_string()
+        }
+    );
+    let state = fixture.sandbox.with_state();
+    assert_eq!(
+        (state.create_calls, state.start_calls, state.execute_calls),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Failed
+    );
+    assert_no_registry(&fixture.registry);
+}
+
+#[tokio::test]
+async fn l2_register_then_revoke_round_trip() {
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-roundtrip").await;
+    let L2Outcome::Passed { digest } = validate(&fixture, &request_id).await.unwrap() else {
+        panic!("validation must pass");
+    };
+
+    fixture
+        .validator
+        .register(&request_id, &fixture.registry, &digest)
+        .await
+        .unwrap();
+
+    let body = std::fs::read_to_string(&fixture.registry).unwrap();
+    assert!(
+        body.starts_with(&format!(
+            "[{{\"digest\":\"{digest}\",\"entry_point\":\"run.py\",\"request_id\":\"req-roundtrip\"}}]\n"
+        )),
+        "registry must be canonical JSON: {body}"
+    );
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Applied
+    );
+    assert_eq!(
+        fixture.repository.audit(&request_id).last(),
+        Some(&EvolutionAuditEvent::Applied {
+            digest_or_commit: digest.clone()
+        })
+    );
+
+    fixture
+        .validator
+        .revoke(&request_id, &fixture.registry)
+        .await
+        .unwrap();
+    assert_eq!(
+        registry_entries(&fixture.registry),
+        Vec::<serde_json::Value>::new()
+    );
+    assert_eq!(
+        fixture
+            .validator
+            .revoke(&request_id, &fixture.registry)
+            .await,
+        Err(L2Error::NotRegistered)
+    );
+}
+
+#[tokio::test]
+async fn l2_register_refuses_digest_that_was_not_validated() {
+    let fixture = fixture(Behavior::Pass, 60_000).await;
+    let request_id = requested(&fixture, "req-stale").await;
+    validate(&fixture, &request_id).await.unwrap();
+
+    let error = fixture
+        .validator
+        .register(&request_id, &fixture.registry, &"a".repeat(64))
+        .await;
+
+    assert_eq!(error, Err(L2Error::NotValidated));
+    assert_no_registry(&fixture.registry);
+    assert_eq!(
+        fixture.repository.status(&request_id),
+        EvolutionStatus::Validating
+    );
+}
+
+#[tokio::test]
+async fn l2_non_zero_exit_and_output_stay_out_of_the_audit() {
+    let fixture = fixture(Behavior::ExitNonZero, 60_000).await;
+    let request_id = requested(&fixture, "req-exit").await;
+
+    let outcome = validate(&fixture, &request_id).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        L2Outcome::Failed {
+            reason: "entry point exited with code 3".to_string()
+        }
+    );
+    let audit = format!("{:?}", fixture.repository.audit(&request_id));
+    assert!(!audit.contains("sensitive tool output"));
+    assert_eq!(fixture.sandbox.with_state().cleanup_calls, 1);
+}
+
+fn started() -> EvolutionAuditEvent {
+    EvolutionAuditEvent::ValidationStarted {
+        gate: Some("l2_sandbox".to_string()),
+    }
+}
