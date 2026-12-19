@@ -68,6 +68,7 @@ pub fn validate_relative_path(path: &str) -> Result<RelativePath, SkillFileError
     let mut components = Vec::new();
     for component in Path::new(path).components() {
         match component {
+            Component::CurDir => {}
             Component::Normal(segment) => match segment.to_str() {
                 Some(segment) if !segment.is_empty() => components.push(segment.to_string()),
                 _ => return Err(SkillFileError::InvalidRelativePath),
