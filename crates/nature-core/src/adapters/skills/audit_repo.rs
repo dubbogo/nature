@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::l1::{write_atomic, validate_relative_path, validate_slug};
+use super::l1::{validate_relative_path, validate_slug, write_atomic};
 use crate::contracts::evolution::is_sha256_hex;
 use crate::contracts::evolution_l1::SkillFileError;
 
@@ -309,7 +309,14 @@ mod tests {
     #[test]
     fn audit_tree_paths_cannot_carry_revision_syntax() {
         assert_eq!(validate_audit_relative_file("skill/SKILL.md"), Ok(()));
-        for bad in ["SKILL.md", "skill", "skill/../x", "skill/a:b", "/skill/x", "Bad/x"] {
+        for bad in [
+            "SKILL.md",
+            "skill",
+            "skill/../x",
+            "skill/a:b",
+            "/skill/x",
+            "Bad/x",
+        ] {
             assert!(validate_audit_relative_file(bad).is_err(), "{bad}");
         }
     }

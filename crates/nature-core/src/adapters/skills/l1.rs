@@ -261,9 +261,7 @@ mod tests {
             );
         }
         assert_eq!(
-            validate_relative_path("./SKILL.md")
-                .unwrap()
-                .components(),
+            validate_relative_path("./SKILL.md").unwrap().components(),
             ["SKILL.md"]
         );
     }

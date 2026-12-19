@@ -165,7 +165,9 @@ impl L1SkillPipeline {
                 .await?;
             return Ok(L1Outcome::Cancelled);
         }
-        let written = match self.files.write(&slug, &relative_path, content, request_id.as_str())
+        let written = match self
+            .files
+            .write(&slug, &relative_path, content, request_id.as_str())
         {
             Ok(written) => written,
             Err(_) => {
@@ -268,9 +270,7 @@ impl L1SkillPipeline {
             .into_iter()
             .rev()
             .find_map(|event| match event {
-                EvolutionAuditEvent::Applied {
-                    digest_or_commit,
-                } => Some(digest_or_commit),
+                EvolutionAuditEvent::Applied { digest_or_commit } => Some(digest_or_commit),
                 _ => None,
             })
             .ok_or(EvolutionL1Error::MissingAppliedCommit)?;
@@ -280,7 +280,12 @@ impl L1SkillPipeline {
         let revert_commit = self.files.audit_revert(&applied_commit)?;
         if self
             .files
-            .restore(&slug, &relative_path, previous.as_deref(), request_id.as_str())
+            .restore(
+                &slug,
+                &relative_path,
+                previous.as_deref(),
+                request_id.as_str(),
+            )
             .is_err()
         {
             self.record(
