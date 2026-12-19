@@ -326,8 +326,8 @@ The existing Adapter neither names nor labels containers, and when `create` time
 
 1. Confirm that no L2 validation is running (no L2 request in `Validating` with an active validation in the ledger, no validation in progress in the service log).
 2. `docker ps -a --filter ancestor=nature-sandbox-image` lists every container of that image. In production the image is used only by L2, so once step 1 holds every listed container is a leftover.
-3. Read the mount source with `docker inspect <id> --format '{{json .Mounts}}'` and match it against the target directory and `ValidationStarted` audit time of the L2 requests left in `Validating`, compared with the container's `Created` time, to determine the owning request; when several requests share a directory, pick the closest time, and if it cannot be determined treat all of them as leftovers.
-4. `docker rm -f <id>` removes the container; then record the corresponding request as `Failed` (detail = `"interrupted"`) in the ledger, or finish the human verification and request again.
+3. Read the mount source with `docker inspect <id> --format '{{json .Mounts}}'` and compare it with the target directory of the L2 requests left in `Validating`, only to narrow down the "potentially affected" requests; when several requests share a directory, the owning request of a container cannot be asserted, so do not guess by the closest time.
+4. Treat every container listed under step 1 as a leftover: remove it with `docker rm -f <id>`; then record all potentially affected requests as `NeedsHumanCheck` (detail = `"interrupted"`) so a human inspects the directory and decides between requesting again and `Rejected`.
 
 # Amendments
 

@@ -281,10 +281,8 @@ worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（�
 1. 确认没有 L2 验证在进行（账本中没有状态为 `Validating` 的 L2 请求处于活动验证中，服务日志中没有正在执行的验证）。
 2. `docker ps -a --filter ancestor=nature-sandbox-image` 列出该镜像的全部容器。该镜像在生产中只被 L2 使用，
    所以第 1 步成立时列出的每个容器都是遗留容器。
-3. 用 `docker inspect <id> --format '{{json .Mounts}}'` 读取挂载源目录，并与账本中停留在 `Validating` 的 L2 请求的
-   目标目录、`ValidationStarted` 审计时间与容器 `Created` 时间对照，确定它属于哪个请求；多个请求共用同一目录时，
-   以时间最接近者为准，无法确定则全部视为遗留。
-4. `docker rm -f <id>` 删除容器，然后在账本中把对应请求记为 `Failed`（detail = `"interrupted"`）或继续人工验证后重新请求。
+3. 用 `docker inspect <id> --format '{{json .Mounts}}' 读取挂载源目录，与账本中停留在 `Validating` 的 L2 请求的目标目录对照，只用于圈定"可能受影响的请求"；多个请求共用同一目录时，无法断言某个容器属于哪个请求，不要按时间就近猜测。
+4. 第 1 步成立时列出的容器全部按遗留容器处理：`docker rm -f <id>` 删除；随后把所有可能受影响的请求记为 `NeedsHumanCheck`（detail = `"interrupted"`），由人工确认目录内容后决定重新请求或 `Rejected`。
 
 # Amendments
 
