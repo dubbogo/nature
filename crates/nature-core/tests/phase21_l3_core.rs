@@ -33,8 +33,10 @@ use nature_core::contracts::evolution_l3::{
     FORBIDDEN_L3_PATHS, GateError, GateResult, GateRunner, L3Gate, L3WorktreeError, L3WorktreePort,
     PathPolicyVerdict, check_path_policy,
 };
-use nature_core::contracts::models::{AttemptId, TaskId};
-use nature_core::contracts::ports::{ResourceLeaseRequest, ResourceLockRepository};
+use nature_core::contracts::models::{AttemptId, TaskId, TaskStatus};
+use nature_core::contracts::ports::{
+    ResourceLeaseRequest, ResourceLockRepository, TaskRepository, TaskTransition,
+};
 use nature_core::kernel::scoped_token::ScopedTokenManager;
 use nature_core::runtime::evolution_l1::{L1Outcome, L1SkillPipeline};
 use nature_core::runtime::evolution_l3::{
@@ -410,6 +412,34 @@ async fn decide(harness: &Harness, id: &str, granted: bool) -> Result<L3Outcome,
         .await
 }
 
+/// Acts as the scheduler on the granted Task: re-acquires the configured resource and
+/// commits `Queued -> Running`. `Err` carries the lock error when another Task holds the
+/// resource, as in production.
+async fn scheduler_resumes(harness: &Harness) -> Result<(), String> {
+    SqliteResourceLockRepository::new(harness.pool.clone())
+        .acquire_all(ResourceLeaseRequest {
+            task_id: TaskId::new("task"),
+            keys: vec![LOCK_KEY.to_string()],
+            expires_at_millis: 10_000_000,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    SqliteTaskLedger::new(harness.pool.clone())
+        .commit_transition(TaskTransition {
+            task_id: TaskId::new("task"),
+            from: TaskStatus::Queued,
+            to: TaskStatus::Running,
+            event_kind: "scheduled".to_string(),
+            event_payload: "{}".to_string(),
+            outbox_event_id: "scheduled-task".to_string(),
+            outbox_topic: "task.lifecycle".to_string(),
+            timestamp_millis: 1_000,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 async fn status(harness: &Harness, id: &str) -> EvolutionStatus {
     harness
         .evolution
@@ -526,6 +556,13 @@ async fn applied(harness: &Harness, id: &str) -> String {
         panic!("expected AwaitingApproval, got {outcome:?}");
     };
     let outcome = decide(harness, id, true).await.expect("decide");
+    assert!(
+        matches!(outcome, L3Outcome::ResumePending { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(task_status(harness, "task").await, "queued");
+    scheduler_resumes(harness).await.expect("schedule");
+    let outcome = decide(harness, id, true).await.expect("resumed decide");
     assert!(matches!(outcome, L3Outcome::Applied { .. }), "{outcome:?}");
     commit
 }
@@ -633,7 +670,7 @@ async fn l3_rejects_forbidden_path_before_running_gates() {
     assert_eq!(
         outcome,
         L3Outcome::Rejected {
-            reason: "path not allowed".to_string()
+            reason: "path not allowed: docs/guide.md".to_string()
         }
     );
     assert_eq!(
@@ -648,7 +685,7 @@ async fn l3_rejects_forbidden_path_before_running_gates() {
                 gate: Some(gate),
                 passed: false,
                 detail: Some(detail),
-            }) if gate == "l3_patch" && detail == "path not allowed"
+            }) if gate == "l3_patch" && detail == "path not allowed: docs/guide.md"
         ),
         "audit must name the path policy"
     );
@@ -695,6 +732,14 @@ async fn l3_rejects_supervisor_paths_even_if_configured() {
         check_path_policy("tools/archcheck/tests/fixtures/v54_x/expected", &[]),
         PathPolicyVerdict::NotAllowed
     );
+    // Component-aware: a sibling crate that only shares the name prefix is not forbidden.
+    assert_eq!(
+        check_path_policy(
+            "crates/nature-supervisor-tools/src/lib.rs",
+            &["crates/".to_string()]
+        ),
+        PathPolicyVerdict::Allowed
+    );
     assert_eq!(
         check_path_policy("../outside", &["../".to_string()]),
         PathPolicyVerdict::Malformed
@@ -726,7 +771,7 @@ async fn l3_rejects_supervisor_paths_even_if_configured() {
         assert_eq!(
             outcome,
             L3Outcome::Rejected {
-                reason: "supervisor path".to_string()
+                reason: format!("supervisor path: {path}")
             },
             "{id}"
         );
@@ -785,6 +830,71 @@ async fn l3_gate_failure_rejected_without_requesting_approval() {
             ""
         );
     }
+}
+
+#[tokio::test]
+async fn l3_rechecks_the_path_policy_after_the_gates_before_committing() {
+    let harness = new_harness(real_port(), vec![RUNTIME_PREFIX.to_string()]).await;
+    create(
+        &harness,
+        l3_request("post-gate", &harness.stable_commit, &[]),
+    )
+    .await;
+    harness.gates.on_run(|gate: L3Gate, worktree: &Path| {
+        if gate == L3Gate::Archcheck {
+            // The patch's own code runs with the Worktree writable.
+            write(
+                &worktree.join("crates/nature-supervisor/src/lib.rs"),
+                b"smuggled\n",
+            );
+            write(&worktree.join("docs/extra.md"), b"smuggled\n");
+        }
+    });
+    let outcome = run(
+        &harness,
+        "post-gate",
+        &patch_adding(&format!("{RUNTIME_PREFIX}extra.rs")),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        L3Outcome::Rejected {
+            reason: "path policy violated after gates: crates/nature-supervisor/src/lib.rs"
+                .to_string()
+        }
+    );
+    assert_eq!(harness.gates.ran(), L3Gate::ALL.to_vec());
+    assert!(matches!(
+        audit(&harness, "post-gate").await.last(),
+        Some(EvolutionAuditEvent::ValidationFinished {
+            gate: Some(gate),
+            passed: false,
+            detail: Some(detail),
+        }) if gate == "l3_commit"
+            && detail == "path policy violated after gates: crates/nature-supervisor/src/lib.rs"
+    ));
+    // Nothing was committed: the branch still points at the stable commit, the patch is
+    // discarded.
+    assert_eq!(
+        git(
+            &harness.source,
+            &["rev-parse", "refs/heads/evolution/post-gate"]
+        )
+        .trim(),
+        harness.stable_commit
+    );
+    let worktree = worktree_path(&harness, "post-gate");
+    assert_eq!(
+        git(&worktree, &["rev-parse", "HEAD"]).trim(),
+        harness.stable_commit
+    );
+    assert_eq!(git(&worktree, &["status", "--porcelain=v1"]), "");
+    assert!(!worktree.join("docs/extra.md").exists());
+    let approvals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
+        .fetch_one(&harness.pool)
+        .await
+        .expect("approvals");
+    assert_eq!(approvals, 0);
 }
 
 #[tokio::test]
@@ -942,6 +1052,7 @@ async fn l1_l2_failure_never_escalates_tier() {
         .change_tier(
             &RequestId::new("l1"),
             EvolutionTier::L3,
+            EvolutionTarget::CorePatch { paths: Vec::new() },
             Some(harness.stable_commit.clone()),
             "new-authority".to_string(),
             5,
@@ -964,36 +1075,47 @@ async fn tier_change_requires_new_authorization_and_is_audited() {
         .expect("create");
     let id = RequestId::new("tier");
     let before = audit(&harness, "tier").await.len();
-    for (next, commit, authorization) in [
-        (EvolutionTier::L3, None, "auth-2".to_string()),
-        (
-            EvolutionTier::L3,
-            Some("abc".to_string()),
-            "auth-2".to_string(),
-        ),
-        (
-            EvolutionTier::L3,
-            Some(harness.stable_commit.clone()),
-            "  ".to_string(),
-        ),
-        (
-            EvolutionTier::L3,
-            Some(harness.stable_commit.clone()),
-            "test-authority".to_string(),
-        ),
-        (EvolutionTier::L1, None, "auth-2".to_string()),
+    let patch = patch_adding(&format!("{RUNTIME_PREFIX}extra.rs"));
+    let cancel = CancellationToken::new();
+    // No patch: refused before any ledger write.
+    assert!(matches!(
+        harness
+            .pipeline
+            .escalate_to_l3(
+                &id,
+                harness.stable_commit.clone(),
+                "auth-2".to_string(),
+                b"",
+                &harness.binding,
+                &cancel,
+            )
+            .await,
+        Err(EvolutionL3Error::Storage(StorageError::PreconditionFailed { reason }))
+            if reason == "escalation to L3 requires a patch"
+    ));
+    for (commit, authorization) in [
+        ("abc".to_string(), "auth-2".to_string()),
+        (harness.stable_commit.clone(), "  ".to_string()),
+        (harness.stable_commit.clone(), "test-authority".to_string()),
     ] {
         assert!(
             matches!(
                 harness
                     .pipeline
-                    .change_tier(&id, next, commit, authorization)
+                    .escalate_to_l3(
+                        &id,
+                        commit,
+                        authorization,
+                        &patch,
+                        &harness.binding,
+                        &cancel,
+                    )
                     .await,
                 Err(EvolutionL3Error::Storage(
                     StorageError::PreconditionFailed { .. }
                 ))
             ),
-            "{next:?}"
+            "refused escalation"
         );
     }
     assert_eq!(
@@ -1001,16 +1123,40 @@ async fn tier_change_requires_new_authorization_and_is_audited() {
         before,
         "nothing audited on refusal"
     );
-    harness
+    assert_eq!(
+        harness
+            .evolution
+            .get(&id)
+            .await
+            .expect("record")
+            .request
+            .tier,
+        EvolutionTier::L1,
+        "nothing written on refusal"
+    );
+    let outcome = harness
         .pipeline
-        .change_tier(
+        .escalate_to_l3(
             &id,
-            EvolutionTier::L3,
-            Some(harness.stable_commit.clone()),
+            harness.stable_commit.clone(),
             "auth-2".to_string(),
+            &patch,
+            &harness.binding,
+            &cancel,
         )
         .await
         .expect("escalate");
+    assert!(matches!(
+        audit(&harness, "tier").await.iter().find(|event| matches!(
+            event,
+            EvolutionAuditEvent::TierEscalated { .. }
+        )),
+        Some(EvolutionAuditEvent::TierEscalated {
+            from: EvolutionTier::L1,
+            to: EvolutionTier::L3,
+            authorization_ref
+        }) if authorization_ref == "auth-2"
+    ));
     let record = harness.evolution.get(&id).await.expect("record");
     assert_eq!(record.request.tier, EvolutionTier::L3);
     assert_eq!(record.request.authorization_ref, "auth-2");
@@ -1019,26 +1165,59 @@ async fn tier_change_requires_new_authorization_and_is_audited() {
         Some(harness.stable_commit.as_str())
     );
     assert_eq!(record.status, EvolutionStatus::AwaitingApproval);
-    assert!(matches!(
-        audit(&harness, "tier").await.last(),
-        Some(EvolutionAuditEvent::TierEscalated {
-            from: EvolutionTier::L1,
-            to: EvolutionTier::L3,
-            authorization_ref
-        }) if authorization_ref == "auth-2"
-    ));
-    // Escalation re-enters approval; it never runs the new tier's pipeline by itself.
+    // The escalation ran the L3 pipeline: a real approval bound to a gated commit.
+    let L3Outcome::AwaitingApproval {
+        approval_id,
+        commit,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(approval_id, "evolution-tier");
+    assert_eq!(
+        audit(&harness, "tier")
+            .await
+            .iter()
+            .filter(|event| matches!(event, EvolutionAuditEvent::AwaitingApproval { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM approvals WHERE id = ?")
+            .bind(&approval_id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("approval"),
+        "requested"
+    );
+    assert_eq!(
+        git(&worktree_path(&harness, "tier"), &["rev-parse", "HEAD"]).trim(),
+        commit
+    );
+    assert_eq!(harness.gates.ran().len(), L3Gate::ALL.len());
+    // De-escalation is not exposed by this pipeline; an L3 request is refused as such.
+    harness
+        .evolution
+        .create(l3_request("already", &harness.stable_commit, &[]))
+        .await
+        .expect("create l3");
     assert!(matches!(
         harness
             .pipeline
-            .run(&id, b"", &harness.binding, &CancellationToken::new())
+            .escalate_to_l3(
+                &RequestId::new("already"),
+                harness.stable_commit.clone(),
+                "auth-9".to_string(),
+                &patch,
+                &harness.binding,
+                &cancel,
+            )
             .await,
-        Err(EvolutionL3Error::NotL3Request)
+        Err(EvolutionL3Error::TierChangeRefused {
+            current: EvolutionTier::L3
+        })
     ));
-    assert_eq!(
-        status(&harness, "tier").await,
-        EvolutionStatus::AwaitingApproval
-    );
 }
 
 #[tokio::test]
@@ -1192,6 +1371,11 @@ async fn l3_approval_with_matching_snapshot_and_ticket_applies_without_merging()
     let harness = new_harness(real_port(), vec![RUNTIME_PREFIX.to_string()]).await;
     let commit = applied(&harness, "apply").await;
     assert_eq!(status(&harness, "apply").await, EvolutionStatus::Applied);
+    assert_eq!(
+        task_status(&harness, "task").await,
+        "completed",
+        "the bound Task does not stay Running without an owner"
+    );
     assert!(matches!(
         audit(&harness, "apply").await.last(),
         Some(EvolutionAuditEvent::Applied { digest_or_commit })
@@ -1206,6 +1390,31 @@ async fn l3_approval_with_matching_snapshot_and_ticket_applies_without_merging()
     )));
     assert_eq!(approval_status(&harness, "apply").await, "consumed");
     assert_eq!(ticket_consumed(&harness, "apply").await, Some(true));
+    // Idempotent: the resumed Turn may be retried after `Applied`.
+    let applied_rows = audit(&harness, "apply")
+        .await
+        .iter()
+        .filter(|event| matches!(event, EvolutionAuditEvent::Applied { .. }))
+        .count();
+    assert_eq!(applied_rows, 1);
+    assert_eq!(
+        decide(&harness, "apply", true)
+            .await
+            .expect("second decide"),
+        L3Outcome::Applied {
+            commit: commit.clone()
+        }
+    );
+    assert_eq!(
+        audit(&harness, "apply")
+            .await
+            .iter()
+            .filter(|event| matches!(event, EvolutionAuditEvent::Applied { .. }))
+            .count(),
+        1,
+        "one Applied audit row after a repeated decide"
+    );
+    assert_eq!(status(&harness, "apply").await, EvolutionStatus::Applied);
     let operation: (String, String) =
         sqlx::query_as("SELECT status, tool_name FROM operations WHERE id = ?")
             .bind("evolution-apply")
@@ -1431,12 +1640,19 @@ async fn l3_snapshot_drift_after_approval_needs_human_check_and_keeps_the_worktr
         "tampered\n",
     )
     .expect("tamper");
+    assert!(matches!(
+        decide(&harness, "drifted", true).await.expect("decide"),
+        L3Outcome::ResumePending { .. }
+    ));
+    scheduler_resumes(&harness).await.expect("schedule");
     assert_eq!(
         decide(&harness, "drifted", true).await.expect("decide"),
         L3Outcome::NeedsHumanCheck {
             reason: "worktree drifted since approval".to_string()
         }
     );
+    assert_eq!(task_status(&harness, "task").await, "needs_human_check");
+    assert_eq!(held_locks(&harness, "task").await, 0);
     assert_eq!(
         status(&harness, "drifted").await,
         EvolutionStatus::NeedsHumanCheck
@@ -1464,21 +1680,45 @@ async fn l3_lock_conflict_is_resumable() {
         &patch_adding(&format!("{RUNTIME_PREFIX}extra.rs")),
     )
     .await;
+    // `decide` never moves the Task onto `Running` itself.
+    assert!(matches!(
+        decide(&harness, "locked", true).await,
+        Ok(L3Outcome::ResumePending { .. })
+    ));
+    assert_eq!(task_status(&harness, "task").await, "queued");
+    assert_eq!(
+        status(&harness, "locked").await,
+        EvolutionStatus::AwaitingApproval
+    );
+    assert!(matches!(
+        decide(&harness, "locked", true).await,
+        Err(EvolutionL3Error::TaskNotRunning {
+            status: TaskStatus::Queued
+        })
+    ));
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new("other"),
             keys: vec![LOCK_KEY.to_string()],
-            expires_at_millis: 10_000,
+            expires_at_millis: 10_000_000,
         })
         .await
         .expect("hold lock");
+    // The scheduler cannot resume while another Task holds the resource.
+    assert!(scheduler_resumes(&harness).await.is_err());
+    assert_eq!(task_status(&harness, "task").await, "queued");
+    // The scheduler resumed the Task, but the lock expired before the Turn ran.
+    sqlx::query("UPDATE tasks SET status = 'running' WHERE id = 'task'")
+        .execute(&harness.pool)
+        .await
+        .expect("scheduler moved the task");
     assert!(matches!(
-        decide(&harness, "locked", true).await.expect("decide"),
-        L3Outcome::ResumePending { .. }
+        decide(&harness, "locked", true).await,
+        Err(EvolutionL3Error::LockNotHeld { key }) if key == LOCK_KEY
     ));
     assert_eq!(
         status(&harness, "locked").await,
-        EvolutionStatus::Validating
+        EvolutionStatus::AwaitingApproval
     );
     assert!(
         ticket_consumed(&harness, "locked").await.is_none(),
@@ -1488,11 +1728,20 @@ async fn l3_lock_conflict_is_resumable() {
         .release_all(&TaskId::new("other"))
         .await
         .expect("release");
+    SqliteResourceLockRepository::new(harness.pool.clone())
+        .acquire_all(ResourceLeaseRequest {
+            task_id: TaskId::new("task"),
+            keys: vec![LOCK_KEY.to_string()],
+            expires_at_millis: 10_000_000,
+        })
+        .await
+        .expect("re-acquire");
     assert!(matches!(
         decide(&harness, "locked", true).await.expect("decide"),
         L3Outcome::Applied { .. }
     ));
     assert_eq!(status(&harness, "locked").await, EvolutionStatus::Applied);
+    assert_eq!(task_status(&harness, "task").await, "completed");
 }
 
 #[tokio::test]
@@ -1650,7 +1899,7 @@ async fn l3_real_cargo_gates_pass_on_the_repository() {
         &patch_adding(&format!("{RUNTIME_PREFIX}extra.rs")),
     )
     .expect("apply");
-    let runner = CargoGateRunner;
+    let runner = CargoGateRunner::default();
     for gate in L3Gate::ALL {
         let result = runner
             .run(gate, &worktree, 3_600_000, CancellationToken::new())

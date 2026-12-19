@@ -4,22 +4,49 @@
 //! L3 controlled evolution: a core change applied, gated and committed inside a Runtime-owned
 //! Worktree, then handed to a human (RFC 0268 sections 4 and 5).
 //!
-//! Pipeline: `worktree -> HEAD == stable_commit -> patch -> path policy -> gates -> one
-//! commit -> approval`. Every status change is one conditional `record_status` with its
-//! audit event; the tier is never changed by a pipeline outcome. `Applied` means "approved
-//! and gated": the commit lives on `evolution/<request_id>` and nothing here can merge, push
-//! or write the source checkout.
+//! Pipeline: `worktree -> HEAD == stable_commit -> patch -> path policy -> gates -> path
+//! policy again -> one commit -> approval`. Every status change is one conditional
+//! `record_status` with its audit event; a pipeline outcome never changes the tier. `Applied`
+//! means "approved and gated": the commit lives on `evolution/<request_id>` and nothing here
+//! can merge, push or write the source checkout.
 //!
-//! Approval reuses the existing Task approval runtime. The request is bound to the Task and
-//! Attempt that proposed the change ([`L3ApprovalBinding`]): `enter_waiting` suspends that
-//! Task and releases its locks, and the grant path re-acquires the locks, validates the
-//! Worktree snapshot and consumes a one-shot ticket before `Applied` is recorded. The
-//! pipeline plays the scheduler for that one Task (`Queued -> Running`) because an evolution
-//! request has no scheduler of its own.
+//! # Approval is the resumed Turn
 //!
-//! A rejected request leaves a clean Worktree at the stable commit so that the retention
-//! cleanup can run; the patch itself is still in the request. A request found `Validating`
-//! at startup has no running pipeline and needs a human, as in L1.
+//! The request is bound to the Task and Attempt that proposed it ([`L3ApprovalBinding`]).
+//! `run` suspends that Task through the existing `ApprovalGate` (`Running ->
+//! WaitingApproval`, locks released) and the human decision goes through the same gate
+//! (`WaitingApproval -> Queued` on a grant, `-> NeedsHumanCheck` on a rejection). The
+//! scheduler then re-queues the Task exactly as for any approval (`Queued -> Running`,
+//! re-acquiring the locks), and the resumed Turn calls [`L3CorePipeline::decide`] a second
+//! time. `decide` never moves the Task onto `Running`: the resumed call requires the Task
+//! to be `Running` and to hold the configured resources, and ends in `Running -> Completed`
+//! after `Applied` or
+//! `Running -> NeedsHumanCheck` on drift (legal edges of spec §8.2).
+//!
+//! # Order of a grant
+//!
+//! Locks are confirmed, the Worktree snapshot and the commit's first parent are validated,
+//! then `Validating -> Applied` is recorded, and only then is the one-shot ticket consumed.
+//! Nothing executes after the approval, so no external side effect follows the ticket; the
+//! ticket is still consumed because the existing API couples it with an Operation row, which
+//! is completed `Succeeded` right away.
+//!
+//! # Crash recovery
+//!
+//! | Restart finds | Meaning | Human action |
+//! |---|---|---|
+//! | `Validating` without a running pipeline | a gate, the commit or `Applied` may not have completed; the Worktree may hold an applied patch | inspect the Worktree; nothing was approved |
+//! | `AwaitingApproval` | the commit exists, no decision recorded | decide through the approval path |
+//! | `Validating` after `HumanDecided { granted: true }` | the resumed Turn was interrupted before `Applied` | re-run the Task; `decide` resumes from the validation |
+//! | `Applied`, approval not `consumed` | the ticket step did not complete | re-run `decide`: it only finishes the ticket step (no-op when the approval was already pruned) |
+//! | `Applied`, Operation `Executing` | completion did not commit | recovery marks it `Unknown`; confirm nothing executed and close it |
+//!
+//! # Discarding the patch
+//!
+//! A request refused by the path policy or a gate leaves a clean Worktree at the stable
+//! commit so the retention cleanup can run; the audit detail names the gate or the path that
+//! refused it. The patch is the caller's input (`run` takes it by argument), never stored
+//! state. Human rejection and drift keep the Worktree as it is for inspection.
 
 use std::{
     path::PathBuf,
@@ -29,7 +56,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::contracts::errors::{ApprovalError, LockError, StorageError};
+use crate::contracts::errors::{ApprovalError, StorageError};
 use crate::contracts::evolution::{
     EvolutionAuditEvent, EvolutionRepository, EvolutionStatus, EvolutionTarget, EvolutionTier,
     RequestId,
@@ -42,12 +69,10 @@ use crate::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId, TaskS
 use crate::contracts::ports::{
     ApprovalRepository, OperationCompletion, OperationExecutionRequest, OperationOutcome,
     OperationRecord, OperationRepository, ResourceLockRepository, TaskRepository, TaskTransition,
-    WorktreeStatePort,
+    WorktreeStatePort, WorktreeStateValidator, WorktreeValidation,
 };
 use crate::kernel::scoped_token::ScopedTokenManager;
-use crate::runtime::approval_gate::{
-    ApprovalGate, ApprovalRequest, ApprovalResume, ResumeOutcome, ResumeRequest, SnapshotValidator,
-};
+use crate::runtime::approval_gate::{ApprovalGate, ApprovalRequest, SnapshotValidator};
 use crate::runtime::evolution_l1::Clock;
 use crate::runtime::resource_lock::{ResourceLockManager, ResourceLockPolicy};
 
@@ -55,8 +80,10 @@ use crate::runtime::resource_lock::{ResourceLockManager, ResourceLockPolicy};
 pub const L3_WORKTREE_GATE: &str = "l3_worktree";
 /// Gate name of patch application and the path policy.
 pub const L3_PATCH_GATE: &str = "l3_patch";
-/// Gate name of the single patch commit.
+/// Gate name of the single patch commit, including the path policy recheck before it.
 pub const L3_COMMIT_GATE: &str = "l3_commit";
+/// Gate name of the audited restart that follows a tier escalation.
+pub const L3_ESCALATION_GATE: &str = "l3_escalation";
 
 /// Whether `status` is a final state after which the Worktree may be cleaned up.
 fn is_final(status: EvolutionStatus) -> bool {
@@ -94,7 +121,7 @@ pub enum L3PolicyError {
 
 impl L3Policy {
     /// Validates the policy: prefixes are repository-relative, non-empty and never cover a
-    /// Supervisor path; both durations are bounded only by `u64`.
+    /// Supervisor path.
     pub fn new(
         allowed_paths: Vec<String>,
         gate_timeout_millis: u64,
@@ -111,7 +138,7 @@ impl L3Policy {
                 }
                 PathPolicyVerdict::NotAllowed | PathPolicyVerdict::Allowed => {}
             }
-            if prefix.trim() != prefix || prefix.is_empty() {
+            if prefix.trim() != prefix {
                 return Err(L3PolicyError::MalformedPrefix(index));
             }
         }
@@ -140,8 +167,8 @@ impl L3Policy {
 
 /// The Task, Attempt and Session an L3 approval is bound to.
 ///
-/// The Task must be `Running` when the approval is requested; `enter_waiting` suspends it
-/// and releases its locks.
+/// The Task must be `Running` when the approval is requested and again when the scheduler
+/// resumes it into [`L3CorePipeline::decide`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L3ApprovalBinding {
     /// Task that proposed the change.
@@ -164,9 +191,9 @@ pub enum L3Outcome {
         /// Real path of the Worktree.
         worktree: PathBuf,
     },
-    /// The approval was granted but the resume did not complete; retry [`L3CorePipeline::decide`].
+    /// The resume did not complete; the request stays resumable through `decide`.
     ResumePending {
-        /// Sanitized reason, for example a lock conflict.
+        /// Sanitized reason, for example a cancellation.
         reason: String,
     },
     /// Approved and gated; `commit` is on `evolution/<request_id>`, never merged.
@@ -176,7 +203,7 @@ pub enum L3Outcome {
     },
     /// Refused by validation, the path policy, a gate or a human.
     Rejected {
-        /// Sanitized reason.
+        /// Sanitized reason naming the gate or path that refused.
         reason: String,
     },
     /// A human must inspect the Worktree, which is preserved.
@@ -202,21 +229,36 @@ pub enum EvolutionL3Error {
     /// The approval runtime refused a step.
     #[error("approval: {0}")]
     Approval(#[from] ApprovalError),
-    /// A lock could not be released.
-    #[error("lock: {0}")]
-    Lock(#[from] LockError),
-    /// The request is not an L3 `CorePatch` request.
-    #[error("request is not an L3 core patch request")]
-    NotL3Request,
     /// A Worktree step failed.
     #[error("l3 worktree: {0}")]
     Worktree(#[from] L3WorktreeError),
+    /// The request is not an L3 `CorePatch` request.
+    #[error("request is not an L3 core patch request")]
+    NotL3Request,
     /// No `AwaitingApproval` audit event names an approval.
     #[error("no approval recorded for the request")]
     MissingApproval,
     /// The supplied binding does not match the recorded approval.
     #[error("approval binding does not match the recorded approval")]
     BindingMismatch,
+    /// The bound Task is not `Running` under the scheduler.
+    #[error("the bound task is {status}, not running under the scheduler")]
+    TaskNotRunning {
+        /// Status found in the ledger.
+        status: TaskStatus,
+    },
+    /// The bound Task does not hold one of the configured resources.
+    #[error("the bound task does not hold resource {key}")]
+    LockNotHeld {
+        /// Resource key that is missing or expired.
+        key: String,
+    },
+    /// This pipeline only escalates; the request already is L3.
+    #[error("request is already {current:?}; this pipeline exposes no de-escalation")]
+    TierChangeRefused {
+        /// Current tier of the request.
+        current: EvolutionTier,
+    },
 }
 
 /// Result of the retention cleanup.
@@ -233,6 +275,22 @@ pub enum CleanupOutcome {
     },
 }
 
+/// One path the policy refused.
+struct PolicyViolation {
+    kind: &'static str,
+    path: String,
+}
+
+impl PolicyViolation {
+    fn reason(&self) -> String {
+        if self.path.is_empty() {
+            self.kind.to_string()
+        } else {
+            format!("{}: {}", self.kind, self.path)
+        }
+    }
+}
+
 /// Runs L3 core patch requests.
 pub struct L3CorePipeline<A, T, L, W, O> {
     repository: Arc<dyn EvolutionRepository>,
@@ -246,7 +304,6 @@ pub struct L3CorePipeline<A, T, L, W, O> {
     operations: O,
     tokens: Arc<Mutex<ScopedTokenManager>>,
     gate: ApprovalGate<A, T>,
-    resume: ApprovalResume<A, T, L, SnapshotValidator<W>, O>,
     locks: ResourceLockManager<L>,
     clock: Clock,
 }
@@ -264,9 +321,9 @@ impl<A, T, L, W, O> L3CorePipeline<A, T, L, W, O>
 where
     A: ApprovalRepository + Clone + Send + Sync + 'static,
     T: TaskRepository + Clone + Send + Sync + 'static,
-    L: ResourceLockRepository + Clone + Send + Sync + 'static,
+    L: ResourceLockRepository + Send + Sync + 'static,
     W: WorktreeStatePort + Clone + Send + Sync + 'static,
-    O: OperationRepository + Clone + Send + Sync + 'static,
+    O: OperationRepository + Send + Sync + 'static,
 {
     /// Builds the pipeline over the evolution ledger, the Worktree and gate Ports, the
     /// approval stack and the shared token manager.
@@ -285,7 +342,6 @@ where
         tokens: Arc<Mutex<ScopedTokenManager>>,
         clock: Clock,
     ) -> Self {
-        let lock_policy = ResourceLockPolicy::default();
         Self {
             repository,
             worktree,
@@ -293,15 +349,7 @@ where
             policy,
             resource_keys,
             gate: ApprovalGate::new(approvals.clone(), tasks.clone(), tokens.clone()),
-            resume: ApprovalResume::new(
-                approvals.clone(),
-                tasks.clone(),
-                ResourceLockManager::new(locks.clone(), lock_policy),
-                SnapshotValidator::new(state.clone()),
-                operations.clone(),
-                tokens.clone(),
-            ),
-            locks: ResourceLockManager::new(locks, lock_policy),
+            locks: ResourceLockManager::new(locks, ResourceLockPolicy::default()),
             approvals,
             tasks,
             state,
@@ -378,9 +426,12 @@ where
             Ok(paths) => paths,
             Err(error) => return self.fail(request_id, error.audit_reason()).await,
         };
-        if let Some(reason) = policy_violation(&declared, &touched, self.policy.allowed_paths()) {
+        if let Some(violation) = policy_violation(&declared, &touched, self.policy.allowed_paths())
+        {
             let _ = self.worktree.discard_changes(&worktree);
-            return self.reject(request_id, L3_PATCH_GATE, reason).await;
+            return self
+                .reject(request_id, L3_PATCH_GATE, &violation.reason())
+                .await;
         }
         self.finished(request_id, L3_PATCH_GATE, true, None).await?;
 
@@ -422,11 +473,30 @@ where
             }
         }
 
+        // The gates ran the patch's own code with the Worktree writable and the commit
+        // stages everything: the policy is rechecked on the paths as they are now, and any
+        // violation refuses the request before a commit exists.
         if cancellation.is_cancelled() {
             let _ = self.worktree.discard_changes(&worktree);
             return self.cancel(request_id, EvolutionStatus::Validating).await;
         }
         self.started(request_id, L3_COMMIT_GATE).await?;
+        let touched = match self.worktree.changed_paths(&worktree) {
+            Ok(paths) => paths,
+            Err(error) => return self.fail(request_id, error.audit_reason()).await,
+        };
+        if let Some(violation) = policy_violation(&declared, &touched, self.policy.allowed_paths())
+        {
+            let _ = self.worktree.discard_changes(&worktree);
+            return self
+                .reject(
+                    request_id,
+                    L3_COMMIT_GATE,
+                    &format!("path policy violated after gates: {}", violation.path),
+                )
+                .await;
+        }
+
         let commit = match self.worktree.commit_all(&worktree, request_id.as_str()) {
             Ok(commit) => commit,
             Err(_) => {
@@ -506,11 +576,19 @@ where
         })
     }
 
-    /// Applies a human decision to an `AwaitingApproval` request, or resumes a granted one.
+    /// Applies a human decision, or resumes a granted request from the resumed Turn.
     ///
-    /// Enforcement point: the decision goes through the existing approval runtime; a grant
-    /// re-acquires the locks, validates the Worktree snapshot and consumes a one-shot ticket
-    /// before `Applied` is recorded. Drift leaves `NeedsHumanCheck` with the Worktree kept.
+    /// Two calls are expected for a grant. The first records the decision through the
+    /// approval gate, which queues the Task, and returns [`L3Outcome::ResumePending`]; the
+    /// scheduler then resumes the Task. The second is the resumed Turn and requires the
+    /// bound Task to be `Running` and to hold every configured resource (`TaskNotRunning` /
+    /// `LockNotHeld` otherwise). A rejection is decided in one call.
+    ///
+    /// Enforcement points: the decision goes through the existing approval gate; the resume
+    /// validates that the bound Task is `Running` and holds every configured resource; the
+    /// Worktree snapshot and the commit's first parent must still match; `Applied` is
+    /// recorded before the one-shot ticket is consumed. Drift leaves `NeedsHumanCheck` with
+    /// the Worktree kept. Idempotent: an `Applied` request only finishes its ticket step.
     pub async fn decide(
         &self,
         request_id: &RequestId,
@@ -524,16 +602,52 @@ where
             return Err(EvolutionL3Error::NotL3Request);
         }
         let approval_id = self.approval_id(request_id).await?;
-        let approval = self.approvals.get(&approval_id).await?;
-        if approval.task_id != binding.task_id || approval.attempt_id != binding.attempt_id {
+        let approval = match self.approvals.get(&approval_id).await {
+            Ok(approval) => Some(approval),
+            Err(ApprovalError::Storage(StorageError::NotFound { .. }))
+                if record.status == EvolutionStatus::Applied =>
+            {
+                // Recovery prunes approvals of Tasks that are no longer waiting; the
+                // `Applied` record is complete and nothing is left to consume.
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let approved_commit = approval
+            .as_ref()
+            .filter(|approval| {
+                approval.task_id == binding.task_id && approval.attempt_id == binding.attempt_id
+            })
+            .map(|approval| approval.worktree_head.clone());
+        if approval.is_some() && approved_commit.is_none() {
             return Err(EvolutionL3Error::BindingMismatch);
         }
         let decided = EvolutionAuditEvent::HumanDecided {
             granted,
             approver: sanitize_approver(approver),
         };
+        let mut decided_now = false;
         match record.status {
+            EvolutionStatus::Applied => {
+                if let Some(approval) = approval.filter(|approval| approval.status == "approved") {
+                    return self
+                        .finish_apply(
+                            request_id,
+                            binding,
+                            &approval_id,
+                            &approval.snapshot_hash,
+                            approval.worktree_head,
+                        )
+                        .await;
+                }
+                return Ok(L3Outcome::Applied {
+                    commit: approved_commit.unwrap_or_default(),
+                });
+            }
             EvolutionStatus::AwaitingApproval => {
+                let Some(approval) = approval.as_ref() else {
+                    return Err(EvolutionL3Error::MissingApproval);
+                };
                 if approval.status == "requested" {
                     self.gate
                         .decide(
@@ -544,6 +658,7 @@ where
                             cancellation.clone(),
                         )
                         .await?;
+                    decided_now = true;
                 }
                 match self.approvals.get(&approval_id).await?.status.as_str() {
                     "denied" if !granted => {
@@ -558,34 +673,55 @@ where
                             reason: "rejected by human".to_string(),
                         });
                     }
-                    "approved" if granted => {
-                        self.record(
-                            request_id,
-                            EvolutionStatus::AwaitingApproval,
-                            EvolutionStatus::Validating,
-                            decided,
-                        )
-                        .await?;
-                    }
+                    "approved" if granted => {}
                     _ => return Err(status_conflict(request_id, record.status)),
                 }
+                if decided_now {
+                    // The gate queued the Task (`WaitingApproval -> Queued`); only the
+                    // scheduler may move it onto `Running`. The resumed Turn calls back.
+                    return Ok(L3Outcome::ResumePending {
+                        reason: "approved; waiting for the scheduler to resume the task"
+                            .to_string(),
+                    });
+                }
             }
-            EvolutionStatus::Validating if granted && approval.status == "approved" => {}
+            EvolutionStatus::Validating if granted && approved_commit.is_some() => {}
             _ => return Err(status_conflict(request_id, record.status)),
         }
 
-        self.ensure_running(&binding.task_id, &approval_id, request_id, cancellation)
-            .await?;
+        // The resumed Turn: the scheduler moved the Task `Queued -> Running` and holds the
+        // locks. Nothing below starts the Task.
+        let task = self.tasks.get(&binding.task_id).await?;
+        if task.status != TaskStatus::Running {
+            return Err(EvolutionL3Error::TaskNotRunning {
+                status: task.status,
+            });
+        }
+        let now = self.now_millis();
+        let held = self.locks.held_keys(&binding.task_id, now).await?;
+        if let Some(key) = self.resource_keys.iter().find(|key| !held.contains(key)) {
+            return Err(EvolutionL3Error::LockNotHeld { key: key.clone() });
+        }
+        self.record(
+            request_id,
+            EvolutionStatus::AwaitingApproval,
+            EvolutionStatus::Validating,
+            decided,
+        )
+        .await?;
         if cancellation.is_cancelled() {
             return Ok(L3Outcome::ResumePending {
                 reason: "cancelled".to_string(),
             });
         }
+
+        let commit = approved_commit.ok_or(EvolutionL3Error::MissingApproval)?;
+        let approval = self.approvals.get(&approval_id).await?;
         let worktree = match self.worktree.resolve(request_id.as_str()) {
             Ok(path) => path,
             Err(L3WorktreeError::Missing) => {
                 return self
-                    .needs_human_check(request_id, "worktree not found")
+                    .halt_task(request_id, binding, &approval_id, "worktree not found", now)
                     .await;
             }
             Err(error) => return Err(error.into()),
@@ -595,147 +731,115 @@ where
             Ok(snapshot) => snapshot,
             Err(_) => {
                 return self
-                    .needs_human_check(request_id, "worktree state unreadable")
+                    .halt_task(
+                        request_id,
+                        binding,
+                        &approval_id,
+                        "worktree state unreadable",
+                        now,
+                    )
                     .await;
             }
         };
-        if snapshot.head != approval.worktree_head || snapshot.state_hash != approval.snapshot_hash
+        let validation = SnapshotValidator::new(self.state.clone())
+            .validate(&snapshot, workdir)
+            .await?;
+        let parent = self.worktree.first_parent(&worktree, &commit)?;
+        if snapshot.head != approval.worktree_head
+            || snapshot.state_hash != approval.snapshot_hash
+            || validation != WorktreeValidation::Match
         {
             return self
-                .needs_human_check(request_id, "worktree drifted since approval")
+                .halt_task(
+                    request_id,
+                    binding,
+                    &approval_id,
+                    "worktree drifted since approval",
+                    now,
+                )
                 .await;
         }
-        let now = self.now_millis();
-        let event_payload = format!(
-            r#"{{"request_id":"{}","commit":"{}"}}"#,
-            request_id.as_str(),
-            approval.worktree_head
-        );
-        let outcome = self
-            .resume
-            .resume(ResumeRequest {
-                approval_id: approval_id.clone(),
-                resource_keys: self.resource_keys.clone(),
-                expected_snapshot: snapshot,
-                workdir: workdir.clone(),
-                lock_wait_timeout_millis: 0,
-                execution: OperationExecutionRequest {
-                    operation: OperationRecord {
-                        operation_id: OperationId::new(format!(
-                            "evolution-{}",
-                            request_id.as_str()
-                        )),
-                        task_id: binding.task_id.clone(),
-                        attempt_id: binding.attempt_id.clone(),
-                        tool_name: L3_OPERATION_TOOL.to_string(),
-                        args_hash: digest(&approval.worktree_head),
-                        status: "Pending".to_string(),
-                        result_json: None,
-                        created_at_millis: now,
-                        claimed_at_millis: None,
-                        completed_at_millis: None,
-                    },
-                    idempotency_key: None,
-                    ticket_id: format!("evolution-{}", request_id.as_str()),
-                    approval_id: approval_id.clone(),
-                    session_id: binding.session_id.clone(),
-                    workdir,
-                    snapshot_hash: approval.snapshot_hash.clone(),
-                    allow_network: false,
-                    event_kind: "OperationExecuting".to_string(),
-                    event_payload: event_payload.clone(),
-                    outbox_event_id: None,
-                    outbox_topic: None,
-                    timestamp_millis: now,
-                },
-                cancellation: cancellation.clone(),
-            })
-            .await?;
-        match outcome {
-            ResumeOutcome::Executing => {
-                let commit = approval.worktree_head.clone();
-                self.record(
+        if parent.as_deref() != record.request.stable_commit.as_deref() {
+            return self
+                .halt_task(
                     request_id,
-                    EvolutionStatus::Validating,
-                    EvolutionStatus::Applied,
-                    EvolutionAuditEvent::Applied {
-                        digest_or_commit: commit.clone(),
-                    },
+                    binding,
+                    &approval_id,
+                    "approved commit is not on the stable commit",
+                    now,
                 )
-                .await?;
-                let operation_id = OperationId::new(format!("evolution-{}", request_id.as_str()));
-                if let Err(error) = self
-                    .operations
-                    .complete_execution(OperationCompletion {
-                        operation_id,
-                        outcome: OperationOutcome::Succeeded,
-                        result_json: Some(event_payload),
-                        event_kind: "OperationSucceeded".to_string(),
-                        event_payload: format!(r#"{{"request_id":"{}"}}"#, request_id.as_str()),
-                        outbox_event_id: None,
-                        outbox_topic: None,
-                        timestamp_millis: self.now_millis(),
-                    })
-                    .await
-                {
-                    // The ledger is the record of `Applied`; the Operation stays `Executing`
-                    // and recovery marks it `Unknown`, which is the fail-closed outcome.
-                    tracing::error!(
-                        request_id = %request_id.as_str(),
-                        error = %error,
-                        "evolution applied but its operation could not be completed"
-                    );
-                }
-                self.release_quietly(&binding.task_id).await;
-                Ok(L3Outcome::Applied { commit })
-            }
-            ResumeOutcome::NeedsHumanCheck { reason } => {
-                self.needs_human_check(request_id, &reason).await
-            }
-            ResumeOutcome::LockConflict { key, .. } => Ok(L3Outcome::ResumePending {
-                reason: format!("resource {key} is held by another task"),
-            }),
-            ResumeOutcome::LockTimeout { .. } => Ok(L3Outcome::ResumePending {
-                reason: "resource locks timed out".to_string(),
-            }),
-            ResumeOutcome::TaskHoldsResources { .. } => Ok(L3Outcome::ResumePending {
-                reason: "approval task holds other resources".to_string(),
-            }),
-            ResumeOutcome::Cancelled => Ok(L3Outcome::ResumePending {
-                reason: "cancelled".to_string(),
-            }),
-            ResumeOutcome::TaskNotRunning { .. } => {
-                self.needs_human_check(request_id, "approval task is not running")
-                    .await
-            }
-            ResumeOutcome::ApprovalNotGranted { .. } => {
-                Err(status_conflict(request_id, record.status))
-            }
+                .await;
         }
+
+        // `Applied` first: it is the record of "approved and gated". The ticket step below
+        // never executes anything, so a crash between the two leaves nothing half-done.
+        self.record(
+            request_id,
+            EvolutionStatus::Validating,
+            EvolutionStatus::Applied,
+            EvolutionAuditEvent::Applied {
+                digest_or_commit: commit.clone(),
+            },
+        )
+        .await?;
+        self.finish_apply(
+            request_id,
+            binding,
+            &approval_id,
+            &approval.snapshot_hash,
+            commit,
+        )
+        .await
     }
 
-    /// Changes the tier on human authority; the ledger audits and re-enters `AwaitingApproval`.
+    /// Escalates an L1/L2 request to L3 on a new human authorization and runs the L3 pipeline.
     ///
-    /// Enforcement point: [`EvolutionRepository::change_tier`] refuses a terminal request, the
-    /// same tier, a blank or reused authorization and an L3 target without a 40-hex
-    /// `stable_commit`; nothing is written on refusal.
-    pub async fn change_tier(
+    /// Enforcement points: an empty patch is refused with `PreconditionFailed` before any
+    /// ledger write; the audited ledger `change_tier` requires a new `authorization_ref`, a
+    /// 40-hex `stable_commit` and a non-terminal request; the request is then restarted
+    /// (`AwaitingApproval -> Requested`) so the approval it ends up with is bound to a gated
+    /// commit. De-escalation is not exposed here.
+    pub async fn escalate_to_l3(
         &self,
         request_id: &RequestId,
-        next: EvolutionTier,
-        stable_commit: Option<String>,
+        stable_commit: String,
         authorization_ref: String,
-    ) -> Result<(), EvolutionL3Error> {
+        patch: &[u8],
+        binding: &L3ApprovalBinding,
+        cancellation: &CancellationToken,
+    ) -> Result<L3Outcome, EvolutionL3Error> {
+        if patch.is_empty() {
+            return Err(StorageError::PreconditionFailed {
+                reason: "escalation to L3 requires a patch".to_string(),
+            }
+            .into());
+        }
+        let record = self.repository.get(request_id).await?;
+        if record.request.tier == EvolutionTier::L3 {
+            return Err(EvolutionL3Error::TierChangeRefused {
+                current: EvolutionTier::L3,
+            });
+        }
         self.repository
             .change_tier(
                 request_id,
-                next,
-                stable_commit,
+                EvolutionTier::L3,
+                EvolutionTarget::CorePatch { paths: Vec::new() },
+                Some(stable_commit),
                 authorization_ref,
                 (self.clock)(),
             )
             .await?;
-        Ok(())
+        self.record(
+            request_id,
+            EvolutionStatus::AwaitingApproval,
+            EvolutionStatus::Requested,
+            EvolutionAuditEvent::ValidationStarted {
+                gate: Some(L3_ESCALATION_GATE.to_string()),
+            },
+        )
+        .await?;
+        self.run(request_id, patch, binding, cancellation).await
     }
 
     /// Removes the Worktree and branch of a final request once the retention window elapsed.
@@ -782,42 +886,136 @@ where
         Ok(CleanupOutcome::Removed)
     }
 
-    async fn ensure_running(
+    /// Consumes the one-shot ticket for an `Applied` request and completes the bound Task.
+    ///
+    /// The existing ticket API is fused with an Operation row (`begin_execution` issues and
+    /// consumes the ticket in one transaction); nothing executes afterwards, so the Operation
+    /// is completed `Succeeded` immediately. A failure between the two leaves `Executing`,
+    /// which recovery turns into `Unknown` and a human closes. The Task ends on the legal
+    /// `Running -> Completed` edge and its locks are released.
+    async fn finish_apply(
         &self,
-        task_id: &TaskId,
-        approval_id: &ApprovalId,
         request_id: &RequestId,
-        cancellation: &CancellationToken,
-    ) -> Result<(), EvolutionL3Error> {
-        let task = self.tasks.get(task_id).await?;
-        match task.status {
-            TaskStatus::Running => Ok(()),
-            TaskStatus::Queued if !cancellation.is_cancelled() => {
-                // The scheduler step for the one Task the approval belongs to.
-                self.tasks
-                    .commit_transition(TaskTransition {
-                        task_id: task_id.clone(),
-                        from: TaskStatus::Queued,
-                        to: TaskStatus::Running,
-                        event_kind: "evolution_resume".to_string(),
-                        event_payload: format!(
-                            r#"{{"request_id":"{}","approval_id":"{}"}}"#,
-                            request_id.as_str(),
-                            approval_id.as_str()
-                        ),
-                        outbox_event_id: format!("evolution-resume-{}", approval_id.as_str()),
-                        outbox_topic: "task.approval".to_string(),
-                        timestamp_millis: self.now_millis(),
-                    })
-                    .await?;
-                self.tokens
-                    .lock()
-                    .expect("token manager lock")
-                    .apply_task_status(task_id, TaskStatus::Running);
-                Ok(())
-            }
-            _ => Err(status_conflict(request_id, EvolutionStatus::Validating)),
+        binding: &L3ApprovalBinding,
+        approval_id: &ApprovalId,
+        snapshot_hash: &str,
+        commit: String,
+    ) -> Result<L3Outcome, EvolutionL3Error> {
+        let now = self.now_millis();
+        let operation_id = OperationId::new(format!("evolution-{}", request_id.as_str()));
+        let event_payload = format!(
+            r#"{{"request_id":"{}","commit":"{}"}}"#,
+            request_id.as_str(),
+            commit
+        );
+        self.operations
+            .begin_execution(OperationExecutionRequest {
+                operation: OperationRecord {
+                    operation_id: operation_id.clone(),
+                    task_id: binding.task_id.clone(),
+                    attempt_id: binding.attempt_id.clone(),
+                    tool_name: L3_OPERATION_TOOL.to_string(),
+                    args_hash: digest(&commit),
+                    status: "Pending".to_string(),
+                    result_json: None,
+                    created_at_millis: now,
+                    claimed_at_millis: None,
+                    completed_at_millis: None,
+                },
+                idempotency_key: None,
+                ticket_id: format!("evolution-{}", request_id.as_str()),
+                approval_id: approval_id.clone(),
+                session_id: binding.session_id.clone(),
+                workdir: self
+                    .worktree
+                    .resolve(request_id.as_str())
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                snapshot_hash: snapshot_hash.to_string(),
+                allow_network: false,
+                event_kind: "OperationExecuting".to_string(),
+                event_payload: event_payload.clone(),
+                outbox_event_id: None,
+                outbox_topic: None,
+                timestamp_millis: now,
+            })
+            .await?;
+        if let Err(error) = self
+            .operations
+            .complete_execution(OperationCompletion {
+                operation_id,
+                outcome: OperationOutcome::Succeeded,
+                result_json: Some(event_payload.clone()),
+                event_kind: "OperationSucceeded".to_string(),
+                event_payload: format!(r#"{{"request_id":"{}"}}"#, request_id.as_str()),
+                outbox_event_id: None,
+                outbox_topic: None,
+                timestamp_millis: self.now_millis(),
+            })
+            .await
+        {
+            // `Applied` is already recorded; recovery closes the Operation as `Unknown`.
+            tracing::error!(
+                request_id = %request_id.as_str(),
+                error = %error,
+                "evolution applied but its operation could not be completed"
+            );
+            return Err(error.into());
         }
+        self.tasks
+            .commit_transition(TaskTransition {
+                task_id: binding.task_id.clone(),
+                from: TaskStatus::Running,
+                to: TaskStatus::Completed,
+                event_kind: "evolution_applied".to_string(),
+                event_payload,
+                outbox_event_id: format!("evolution-applied-{}", approval_id.as_str()),
+                outbox_topic: "task.approval".to_string(),
+                timestamp_millis: self.now_millis(),
+            })
+            .await?;
+        self.tokens
+            .lock()
+            .expect("token manager lock")
+            .apply_task_status(&binding.task_id, TaskStatus::Completed);
+        self.release_quietly(&binding.task_id).await;
+        Ok(L3Outcome::Applied { commit })
+    }
+
+    /// Records `Validating -> NeedsHumanCheck` and moves the bound Task off `Running`.
+    async fn halt_task(
+        &self,
+        request_id: &RequestId,
+        binding: &L3ApprovalBinding,
+        approval_id: &ApprovalId,
+        reason: &str,
+        now: u64,
+    ) -> Result<L3Outcome, EvolutionL3Error> {
+        self.needs_human_check(request_id, reason).await?;
+        self.tasks
+            .commit_transition(TaskTransition {
+                task_id: binding.task_id.clone(),
+                from: TaskStatus::Running,
+                to: TaskStatus::NeedsHumanCheck,
+                event_kind: "evolution_needs_human_check".to_string(),
+                event_payload: format!(
+                    r#"{{"request_id":"{}","approval_id":"{}","reason":"{reason}"}}"#,
+                    request_id.as_str(),
+                    approval_id.as_str()
+                ),
+                outbox_event_id: format!("evolution-needs-human-check-{}", approval_id.as_str()),
+                outbox_topic: "task.approval".to_string(),
+                timestamp_millis: now,
+            })
+            .await?;
+        self.tokens
+            .lock()
+            .expect("token manager lock")
+            .apply_task_status(&binding.task_id, TaskStatus::NeedsHumanCheck);
+        self.release_quietly(&binding.task_id).await;
+        Ok(L3Outcome::NeedsHumanCheck {
+            reason: reason.to_string(),
+        })
     }
 
     async fn approval_id(&self, request_id: &RequestId) -> Result<ApprovalId, EvolutionL3Error> {
@@ -840,7 +1038,7 @@ where
             tracing::error!(
                 task_id = %task_id,
                 error = %error,
-                "failed to release resource locks after an evolution apply"
+                "failed to release resource locks after an evolution decision"
             );
         }
     }
@@ -976,17 +1174,24 @@ fn policy_violation(
     declared: &[String],
     touched: &[String],
     allowed_paths: &[String],
-) -> Option<&'static str> {
+) -> Option<PolicyViolation> {
     for path in declared.iter().chain(touched) {
-        match check_path_policy(path, allowed_paths) {
-            PathPolicyVerdict::Allowed => {}
-            PathPolicyVerdict::Malformed => return Some("malformed path"),
-            PathPolicyVerdict::Forbidden => return Some("supervisor path"),
-            PathPolicyVerdict::NotAllowed => return Some("path not allowed"),
-        }
+        let kind = match check_path_policy(path, allowed_paths) {
+            PathPolicyVerdict::Allowed => continue,
+            PathPolicyVerdict::Malformed => "malformed path",
+            PathPolicyVerdict::Forbidden => "supervisor path",
+            PathPolicyVerdict::NotAllowed => "path not allowed",
+        };
+        return Some(PolicyViolation {
+            kind,
+            path: path.clone(),
+        });
     }
     if touched.is_empty() {
-        Some("patch changed nothing")
+        Some(PolicyViolation {
+            kind: "patch changed nothing",
+            path: String::new(),
+        })
     } else {
         None
     }
