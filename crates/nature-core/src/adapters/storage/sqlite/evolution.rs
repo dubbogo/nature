@@ -258,8 +258,8 @@ impl EvolutionRepository for SqliteEvolutionRepository {
             }
         };
         let mut tx = begin_immediate(&self.pool).await?;
-        let stored = sqlx::query_as::<_, (String, String)>(
-            "SELECT tier, status FROM evolution_requests WHERE request_id = ?",
+        let stored = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT tier, status, authorization_ref FROM evolution_requests WHERE request_id = ?",
         )
         .bind(request_id.as_str())
         .fetch_optional(&mut *tx)
@@ -281,6 +281,10 @@ impl EvolutionRepository for SqliteEvolutionRepository {
                 "a request in status {} cannot change tier",
                 status.as_str()
             )));
+        }
+        if stored.2 == authorization_ref {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(precondition("tier change requires a new authorization_ref"));
         }
         let event = match next.cmp(&from) {
             std::cmp::Ordering::Greater => EvolutionAuditEvent::TierEscalated {
@@ -629,10 +633,22 @@ mod tests {
             .await
             .expect_err("same tier");
         assert!(matches!(same, StorageError::PreconditionFailed { .. }));
+        let reused = repository
+            .change_tier(
+                &created.request_id,
+                EvolutionTier::L3,
+                Some(L3_COMMIT.to_string()),
+                "approval-1".to_string(),
+                20,
+            )
+            .await
+            .expect_err("reused authorization");
+        assert!(matches!(reused, StorageError::PreconditionFailed { .. }));
         let record = repository.get(&created.request_id).await.expect("get");
         assert_eq!(record.request.tier, EvolutionTier::L1);
         assert_eq!(record.status, EvolutionStatus::Requested);
         assert_eq!(record.request.authorization_ref, "approval-1");
+        assert_eq!(record.request.stable_commit, None);
         assert_eq!(audit_count(&pool).await, 1);
     }
 
