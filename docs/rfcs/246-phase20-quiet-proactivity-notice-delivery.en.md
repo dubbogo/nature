@@ -229,6 +229,9 @@ Delivery flow (with a channel; Phase 20 itself has none, `channel = ""` and no O
   `Bearer `, `AKIA`, `-----BEGIN`, and replace anything still longer than 512 bytes with
   `[redacted]`.
 - Logs (`tracing`) **never** print `headline`, even sanitised; events only print `intent_id`.
+- `key=value` and `Key: value` separators are handled the same way: assignments of `token`,
+  `password`, `secret`, `api_key`/`apikey`/`api-key`, `private_key` and `authorization` are
+  replaced by `[credential]`; an `authorization` value of `<scheme> <token>` is replaced as a whole.
 - Tests feed credentials, absolute paths and an oversized line and prove none of the three outputs
   contains the original text.
 
