@@ -8,7 +8,11 @@
 //! timeout or a cancellation kills the whole tree instead of the direct child only. Output is
 //! drained but never retained: cargo's output names host paths and has no audit value.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -39,17 +43,43 @@ pub const CARGO_ENV_ALLOWLIST: &[&str] = &[
 
 /// Parent variables forwarded to `cargo` after `env_clear()`.
 ///
-/// `HOME` is included because rustup and cargo fall back to `$HOME/.rustup` and
-/// `$HOME/.cargo` when `RUSTUP_HOME` / `CARGO_HOME` are unset.
+/// `HOME` stays out: a deployment that relies on the rustup fallbacks sets `CARGO_HOME` and
+/// `RUSTUP_HOME` explicitly, which are forwarded.
 #[cfg(not(windows))]
-pub const CARGO_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"];
+pub const CARGO_ENV_ALLOWLIST: &[&str] = &["PATH", "CARGO_HOME", "RUSTUP_HOME"];
 
-/// Upper bound on the output read from each stream; the rest is drained and dropped.
-const OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
+/// Reads a child stream into a stack buffer and discards it, so the child never blocks
+/// on a full pipe and no output is retained (cargo output names host paths).
+async fn drain<S: AsyncRead + Unpin>(stream: S) {
+    let mut reader = stream;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
 
-/// Runs every [`L3Gate`] with the `cargo` found on `PATH`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CargoGateRunner;
+/// Runs every [`L3Gate`] with `cargo`, resolved on `PATH` unless a program is pinned.
+#[derive(Debug, Default, Clone)]
+pub struct CargoGateRunner {
+    program: Option<PathBuf>,
+}
+
+impl CargoGateRunner {
+    /// Pins the executable started for every gate; production resolves `cargo` on `PATH`.
+    pub fn with_program(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: Some(program.into()),
+        }
+    }
+
+    /// The exact environment names forwarded to the child on this platform.
+    pub fn forwarded_env_names() -> &'static [&'static str] {
+        CARGO_ENV_ALLOWLIST
+    }
+}
 
 #[async_trait]
 impl GateRunner for CargoGateRunner {
@@ -62,7 +92,10 @@ impl GateRunner for CargoGateRunner {
     ) -> Result<GateResult, GateError> {
         let spawn_error = |reason: String| GateError::Spawn { gate, reason };
         let command = gate.command();
-        let program = resolve_executable(command[0])
+        let program = self
+            .program
+            .clone()
+            .or_else(|| resolve_executable(command[0]))
             .ok_or_else(|| spawn_error("cargo is not an executable on PATH".to_string()))?;
         let mut process = Command::new(&program);
         process
@@ -86,10 +119,10 @@ impl GateRunner for CargoGateRunner {
             .spawn()
             .map_err(|error| spawn_error(error.kind().to_string()))?;
         if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(drain(stdout, OUTPUT_CAPTURE_LIMIT));
+            tokio::spawn(drain(stdout));
         }
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(drain(stderr, OUTPUT_CAPTURE_LIMIT));
+            tokio::spawn(drain(stderr));
         }
 
         let status = tokio::select! {
@@ -111,24 +144,6 @@ impl GateRunner for CargoGateRunner {
     }
 }
 
-/// Reads `limit` bytes into a bounded buffer and keeps draining so the child never blocks on
-/// a full pipe; nothing is retained beyond the call.
-async fn drain<S: AsyncRead + Unpin>(stream: S, limit: usize) {
-    let mut reader = stream;
-    let mut buffer = [0u8; 8192];
-    let mut captured = Vec::with_capacity(limit.min(8192));
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let room = limit.saturating_sub(captured.len());
-                captured.extend_from_slice(&buffer[..read.min(room)]);
-            }
-        }
-    }
-    drop(captured);
-}
-
 /// Kills the whole process tree the child leads and reaps it.
 ///
 /// `cargo` spawns `rustc`, build scripts and test binaries as grandchildren; killing the
@@ -148,14 +163,23 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     {
         // A Job Object is the documented mechanism, but every API that creates one is
         // `unsafe`; `taskkill /T /F` is the safe equivalent that walks the tree by parent id.
+        // It is resolved through `SystemRoot` so the helper itself is not searched on an
+        // inherited, uncleared `PATH`.
         if let Some(pid) = child.id() {
-            let killed = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|status| status.success())
+            let taskkill = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .map(|root| root.join("System32").join("taskkill.exe"));
+            let killed = taskkill
+                .and_then(|taskkill| {
+                    std::process::Command::new(taskkill)
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|status| status.success())
+                        .ok()
+                })
                 .unwrap_or(false);
             if !killed {
                 let _ = child.start_kill();
@@ -167,4 +191,108 @@ async fn kill_tree(child: &mut tokio::process::Child) {
         let _ = child.start_kill();
     }
     let _ = child.wait().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_exactly_the_platform_allow_list() {
+        #[cfg(windows)]
+        let expected = [
+            "PATH",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "SystemRoot",
+            "COMSPEC",
+            "PATHEXT",
+        ];
+        #[cfg(not(windows))]
+        let expected = ["PATH", "CARGO_HOME", "RUSTUP_HOME"];
+        assert_eq!(CargoGateRunner::forwarded_env_names(), &expected[..]);
+        assert!(!expected.contains(&"HOME"));
+    }
+
+    /// A real child that outlives any budget: `ping` on Windows, `sleep` elsewhere.
+    fn long_running_program() -> PathBuf {
+        #[cfg(windows)]
+        {
+            std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .expect("SystemRoot")
+                .join("System32")
+                .join("ping.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            resolve_executable("sleep").expect("sleep on PATH")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_start_is_a_spawn_error() {
+        let missing = std::env::temp_dir().join("nature-gate-missing-program");
+        let error = CargoGateRunner::with_program(missing)
+            .run(
+                L3Gate::Fmt,
+                &std::env::temp_dir(),
+                1_000,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("missing program");
+        assert!(
+            matches!(
+                error,
+                GateError::Spawn {
+                    gate: L3Gate::Fmt,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_gate_kills_its_child() {
+        let started = std::time::Instant::now();
+        let error = CargoGateRunner::with_program(long_running_program())
+            .run(
+                L3Gate::Clippy,
+                &std::env::temp_dir(),
+                500,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("the child outlives the budget");
+        assert_eq!(
+            error,
+            GateError::Timeout {
+                gate: L3Gate::Clippy
+            }
+        );
+        // `kill_tree` reaps the child before returning, so the call ends with the budget.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_gate_is_cancelled_without_waiting() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let error = CargoGateRunner::with_program(long_running_program())
+            .run(L3Gate::Test, &std::env::temp_dir(), 60_000, cancellation)
+            .await
+            .expect_err("cancelled");
+        assert_eq!(error, GateError::Cancelled { gate: L3Gate::Test });
+    }
 }

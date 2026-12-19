@@ -115,22 +115,7 @@ impl L3WorktreePort for GitL3Worktree {
             "status",
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
         )?;
-        let mut paths = Vec::new();
-        let mut records = output.split('\0').filter(|record| !record.is_empty());
-        while let Some(record) = records.next() {
-            let status = record.get(..2).unwrap_or_default();
-            // Rename and copy records carry two NUL-separated paths; the new one is the
-            // path the patch touches.
-            let path = if status.starts_with('R') || status.starts_with('C') {
-                records.next().unwrap_or_default()
-            } else {
-                record.get(3..).unwrap_or_default()
-            };
-            paths.push(path.replace('\\', "/"));
-        }
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
+        Ok(parse_status_z(&output))
     }
 
     fn discard_changes(&self, worktree: &Path) -> Result<(), L3WorktreeError> {
@@ -192,11 +177,8 @@ impl L3WorktreePort for GitL3Worktree {
                 StorageError::PreconditionFailed { .. } => L3WorktreeError::NotClean,
                 _ => L3WorktreeError::Git("worktree remove"),
             })?;
-        git(
-            &self.source(),
-            "branch",
-            &["branch", "-D", &format!("{}{request_id}", L3_BRANCH_PREFIX)],
-        )?;
+        let branch = branch(request_id);
+        git(&self.source(), "branch", &["branch", "-D", "--", &branch])?;
         Ok(())
     }
 }
@@ -211,4 +193,51 @@ fn git(
     arguments: &[&str],
 ) -> Result<String, L3WorktreeError> {
     git_output(root, arguments).map_err(|_| L3WorktreeError::Git(operation))
+}
+
+/// Parses `git status --porcelain=v1 -z`: one record per path, `XY <path>`.
+///
+/// Rename and copy records carry two NUL-separated paths (`XY <old>` NUL `<new>`); the new
+/// path is the one the patch touches. Paths come back with `/` separators, sorted and unique.
+fn parse_status_z(output: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut records = output.split('\0').filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        let status = record.get(..2).unwrap_or_default();
+        let path = if status.starts_with('R') || status.starts_with('C') {
+            records.next().unwrap_or_default()
+        } else {
+            record.get(3..).unwrap_or_default()
+        };
+        paths.push(path.replace('\\', "/"));
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_status_z;
+
+    #[test]
+    fn parses_added_modified_untracked_and_rename_records() {
+        let output =
+            " M crates/old.rs\0?? crates\\new.rs\0A  docs/guide.md\0R  crates/a.rs\0crates/b.rs\0";
+        assert_eq!(
+            parse_status_z(output),
+            vec![
+                "crates/b.rs",
+                "crates/new.rs",
+                "crates/old.rs",
+                "docs/guide.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_status_has_no_paths() {
+        assert_eq!(parse_status_z(""), Vec::<String>::new());
+        assert_eq!(parse_status_z("\0\0"), Vec::<String>::new());
+    }
 }

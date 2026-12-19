@@ -33,16 +33,44 @@ pub const FORBIDDEN_L3_PATHS: [&str; 7] = [
     "tools/archcheck/tests/fixtures/v6",
 ];
 
-/// Whether `path` is a Supervisor path or sits inside one.
+/// Whether `path` is a Supervisor path, sits inside one, or covers one.
 ///
-/// Separators and letter case carry no meaning here: paths are compared lexically on both
-/// platforms, so `crates\Nature-Supervisor` is the same path as `crates/nature-supervisor`.
-/// A configured prefix is forbidden when it covers a Supervisor path or sits inside one.
+/// Paths are compared component by component on both platforms (separators and letter case
+/// carry no meaning), so `crates/nature-supervisor-tools` is not a Supervisor path while
+/// `crates\Nature-Supervisor\src` is. The last component of the entry matches the candidate's
+/// component when both are equal, when the entry ends in `_` and is a prefix of it (`v55_`
+/// for `v55_phase21_allowlist`), or when the candidate continues with a `_`-separated part
+/// (`v6` for `v61_phase22`); `v54_x` therefore stays allowed. A configured prefix is forbidden
+/// when it covers a Supervisor path or sits inside one.
 pub fn covers_forbidden_l3_path(path: &str) -> bool {
-    let path = normalize_repo_path(path);
-    FORBIDDEN_L3_PATHS
-        .iter()
-        .any(|forbidden| forbidden.starts_with(path.as_str()) || path.contains(forbidden))
+    let normalized = normalize_repo_path(path);
+    let components: Vec<&str> = normalized
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    FORBIDDEN_L3_PATHS.iter().any(|forbidden| {
+        let forbidden: Vec<&str> = forbidden.split('/').collect();
+        has_component_prefix(&components, &forbidden)
+            || has_component_prefix(&forbidden, &components)
+    })
+}
+
+/// Whether `candidate` starts with `prefix`, component by component. The last prefix
+/// component matches exactly, as a prefix when it ends in `_`, or when the candidate's
+/// component continues with a `_`-separated part.
+fn has_component_prefix(candidate: &[&str], prefix: &[&str]) -> bool {
+    let Some((last, head)) = prefix.split_last() else {
+        return false;
+    };
+    let Some(component) = candidate.get(head.len()) else {
+        return false;
+    };
+    let matches_last = component == last
+        || (last.ends_with('_') && component.starts_with(last))
+        || component
+            .strip_prefix(last)
+            .is_some_and(|rest| rest.contains('_'));
+    candidate.len() >= prefix.len() && candidate[..head.len()] == *head && matches_last
 }
 
 /// Normalizes a repository-relative path for lexical comparison: `/` separators, no
