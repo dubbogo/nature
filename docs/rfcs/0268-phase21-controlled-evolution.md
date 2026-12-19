@@ -164,7 +164,7 @@ pub struct EvolutionRequest {
 | `ValidationStarted` / `ValidationFinished` | L1 写入、L2 验证、L3 门禁与补丁提交 | 结果（含失败门禁名）；L2 另含 `gate = "l2_sandbox"` 与通过时的目录摘要 |
 | `AwaitingApproval` / `HumanDecided` | L3 审批 | decision、approver |
 | `Applied` | 终态成功 | 摘要 / commit |
-| `RolledBack` | 回滚完成 | 回滚到的 commit |
+| `RolledBack` | 回滚完成 | 回滚到的 commit；L2 撤销时为被撤销条目的摘要 |
 | `Failed` / `NeedsHumanCheck` | 失败或不确定 | 脱敏原因 |
 
 审计内容不含 Prompt、模型输出、凭据或完整路径；路径只记录数据目录内的相对路径。

@@ -203,7 +203,7 @@ The audit ledger is append-only (the adapter has no UPDATE/DELETE path). Event t
 | `ValidationStarted` / `ValidationFinished` | L1 write, L2 validation, L3 gates and the patch commit | result (including the failed gate name); L2 additionally records `gate = "l2_sandbox"` and, on pass, the directory digest |
 | `AwaitingApproval` / `HumanDecided` | L3 approval | decision, approver |
 | `Applied` | successful final state | digest / commit |
-| `RolledBack` | rollback complete | commit rolled back to |
+| `RolledBack` | rollback complete | commit rolled back to; for L2 revocation, the revoked entry's digest |
 | `Failed` / `NeedsHumanCheck` | failure or uncertainty | sanitized reason |
 
 Audit content contains no prompt, model output, credential or full path; paths are recorded
