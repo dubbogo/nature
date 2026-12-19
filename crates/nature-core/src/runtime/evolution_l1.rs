@@ -33,7 +33,7 @@ pub const L1_GATE: &str = "l1_write";
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// Failures of the L1 pipeline that are not request outcomes.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum EvolutionL1Error {
     /// The ledger refused a transition or is unavailable; the stored status is authoritative.
     #[error("evolution ledger: {0}")]
@@ -197,7 +197,7 @@ impl L1SkillPipeline {
                 },
             )
             .await;
-        if let Err(error) = &finished {
+        if let Err(error) = finished {
             // No audit commit exists yet, so undoing the write keeps disk and ledger consistent.
             if self
                 .files
@@ -223,7 +223,7 @@ impl L1SkillPipeline {
                     reason: "ledger write failed and the skill could not be restored".to_string(),
                 });
             }
-            return Err(error.clone());
+            return Err(error);
         }
         if written != expected {
             self.needs_human_check(request_id, "tampered").await?;
