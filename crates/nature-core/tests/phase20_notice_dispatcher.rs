@@ -517,6 +517,88 @@ async fn concurrent_gates_accumulate_one_topic_without_losing_salience() {
 }
 
 #[tokio::test]
+async fn topic_that_hits_salience_cap_recovers_on_the_next_signal() {
+    let (_temp, pool) = database().await;
+    let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let mut capped = config();
+    capped.threshold = 200;
+    capped.salience_cap = 130;
+    let gate = NoticeGate::new(repository, capped, true, Arc::new(NoticeMetrics::default()))
+        .expect("gate");
+    // 35 normal salience plus an urgent increment of 100 exceeds the cap of 130.
+    assert_eq!(
+        process(&gate, "docs", &[signal("docs", "topic/a", 1)], 12 * HOUR).await,
+        1
+    );
+    let urgent = NoticeGate::new(
+        Arc::new(SqliteNoticeRepository::new(pool.clone())),
+        capped,
+        true,
+        Arc::new(NoticeMetrics::default()),
+    )
+    .expect("urgent gate");
+    assert_eq!(
+        urgent
+            .process(
+                &SignalSourceId::new("docs").expect("source id"),
+                SignalSourceKind::Directory,
+                Urgency::Urgent,
+                &[signal("docs", "topic/b", 2)],
+                12 * HOUR
+            )
+            .await
+            .expect("overflow"),
+        1
+    );
+    let reason =
+        sqlx::query_scalar::<_, String>("SELECT reason FROM notice_intents WHERE intent_id = ?")
+            .bind(format!(
+                "notice-intent-{}",
+                dedupe_key("docs", "topic/b", &[2; 32])
+            ))
+            .fetch_one(&pool)
+            .await
+            .expect("overflowing intent");
+    assert_eq!(reason, "too_large");
+    let (salience, last_notice_at) = sqlx::query_as::<_, (i64, Option<i64>)>(
+        "SELECT salience, last_notice_at_millis FROM notice_topics WHERE topic_id = 'docs/topic'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("topic");
+    assert_eq!(salience, 0, "the cap must not lock the topic");
+    assert_eq!(last_notice_at, Some(12 * HOUR));
+    // The next urgent signal starts from zero and no longer overflows.
+    assert_eq!(
+        urgent
+            .process(
+                &SignalSourceId::new("docs").expect("source id"),
+                SignalSourceKind::Directory,
+                Urgency::Urgent,
+                &[signal("docs", "topic/c", 3)],
+                12 * HOUR + 25 * HOUR
+            )
+            .await
+            .expect("recovered"),
+        1
+    );
+    let (reason, salience) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT i.reason, t.salience FROM notice_intents i \
+         JOIN notice_topics t ON t.topic_id = i.topic_id \
+         WHERE i.intent_id = 'notice-intent-' || ?",
+    )
+    .bind(dedupe_key("docs", "topic/c", &[3; 32]))
+    .fetch_one(&pool)
+    .await
+    .expect("recovered intent");
+    assert_eq!(
+        reason, "queued",
+        "100 urgent salience is no longer TooLarge"
+    );
+    assert_eq!(salience, 0);
+}
+
+#[tokio::test]
 async fn dispatcher_never_exceeds_the_last_daily_quota_slot() {
     let (_temp, pool) = database().await;
     let repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));

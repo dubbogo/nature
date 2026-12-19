@@ -75,8 +75,10 @@ pub fn accumulate(state: &TopicState, delta: u32, cfg: &QuietGateConfig) -> Resu
   default `"normal"`); it is never inferred from file names, content or a model.
 - The effective-delta floor defaults to 5; `effective_delta` returns `None` when the `delta` or
   penalty calculation overflows `u32`, and `accumulate` returns `TooLarge` when the accumulated
-  value overflows `u32` or exceeds `cap`. The caller records an Inbox fact and neither wraps around
-  nor saturates silently.
+  value overflows `u32` or exceeds `cap`. The caller records an `Inbox{TooLarge}` fact and neither
+  wraps around nor saturates silently; the topic's salience is treated as consumed (reset to zero
+  with `last_notice_at` refreshed), so later signals accumulate from zero instead of staying
+  overflowed forever.
 - `ignore_count` is increased by the user's "ignore" action on the Inbox (§7), at most once per
   Intent, and the action is refused on `u32` overflow.
 - Every identity hash (`dedupe_key`, `idempotency_key`) follows the `args_hash` rule: it is computed by the existing `kernel::json_digest::canonical_sha256` (the Canonical JSON + SHA-256 implementation of spec section 10); raw string concatenation is forbidden so that (`ab`, `c`) and (`a`, `bc`) never share a hash.
