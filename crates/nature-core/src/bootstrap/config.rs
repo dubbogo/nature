@@ -12,11 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::contracts::evolution::is_sha256_hex;
 use crate::contracts::models::EngineKind;
 use crate::contracts::notices::Urgency;
 use crate::contracts::signals::{SignalSourceId, SignalSourceKind};
@@ -65,7 +66,8 @@ pub const ENV_LLM_TASK_PROVIDER: &str = "NATURE_LLM_TASK_PROVIDER";
 pub const ENV_SERVICE_BIND: &str = "NATURE_SERVICE_BIND";
 /// Environment variable holding the graceful shutdown timeout in milliseconds.
 pub const ENV_SERVICE_SHUTDOWN_TIMEOUT_MS: &str = "NATURE_SERVICE_SHUTDOWN_TIMEOUT_MS";
-/// Environment variable naming the UTF-8 TOML file containing signal and quiet-gate settings.
+/// Environment variable naming the UTF-8 TOML file containing signal, quiet-gate and
+/// evolution settings.
 pub const ENV_SIGNAL_SOURCES_FILE: &str = "NATURE_SIGNAL_SOURCES_FILE";
 
 /// Runtime configuration.
@@ -79,6 +81,7 @@ pub struct Config {
     signal_sources: Vec<SignalSourceSettings>,
     signal_poll_interval: Duration,
     quiet_gate: QuietGateConfig,
+    evolution: Option<EvolutionSettings>,
 }
 
 /// Plain settings of one `[[signal_sources]]` entry; concrete adapters are built only by the
@@ -226,6 +229,7 @@ impl Config {
             signal_sources: Vec::new(),
             signal_poll_interval: Duration::from_secs(300),
             quiet_gate: QuietGateConfig::default(),
+            evolution: None,
         }
     }
 
@@ -246,10 +250,12 @@ impl Config {
         Ok(self)
     }
 
-    /// Parses the strict signal-source and quiet-gate configuration surfaces.
+    /// Parses the strict signal-source, quiet-gate and evolution configuration surfaces.
     pub fn with_signal_sources_toml(mut self, input: &str) -> Result<Self, ConfigError> {
         self.signal_sources = signal_sources_from_toml(input)?;
         self.quiet_gate = quiet_gate_from_toml(input)?;
+        self.evolution = evolution_from_toml(input)?;
+        self.resolve_evolution_paths()?;
         Ok(self)
     }
 
@@ -329,6 +335,8 @@ impl Config {
         };
         let (signal_sources, quiet_gate) =
             signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
+        let evolution =
+            signal_sources_file_evolution(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
         let task = std::env::var(ENV_ENGINE_TASK).ok();
         let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
@@ -391,7 +399,7 @@ impl Config {
             None
         };
         let routing = apply_llm_defaults(routing, chat, task);
-        Ok(Self {
+        let mut config = Self {
             data_dir,
             routing,
             fallback,
@@ -400,7 +408,10 @@ impl Config {
             signal_sources,
             signal_poll_interval: Duration::from_secs(300),
             quiet_gate,
-        })
+            evolution,
+        };
+        config.resolve_evolution_paths()?;
+        Ok(config)
     }
 
     /// Data directory (Memory, Artifacts, Worktree and the database all live below it).
@@ -447,12 +458,435 @@ impl Config {
     pub fn quiet_gate(&self) -> &QuietGateConfig {
         &self.quiet_gate
     }
+
+    /// Validated Phase 21 evolution configuration, absent when `[evolution]` is not configured.
+    pub fn evolution(&self) -> Option<&EvolutionSettings> {
+        self.evolution.as_ref()
+    }
+
+    /// Resolves the evolution paths against `data_dir` and applies the RFC 0268 section 6
+    /// location rules. Fail-closed: a violation leaves the configuration unusable.
+    fn resolve_evolution_paths(&mut self) -> Result<(), ConfigError> {
+        let Some(evolution) = self.evolution.as_mut() else {
+            return Ok(());
+        };
+        let data_dir = normalize_lexical(&absolute(&self.data_dir)?);
+        for (field, target) in [
+            ("skills_dir", &mut evolution.skills_dir),
+            ("audit_repo_dir", &mut evolution.audit_repo_dir),
+            ("tools_registry", &mut evolution.tools_registry),
+            ("worktree_root", &mut evolution.worktree_root),
+        ] {
+            if target.is_absolute() {
+                return Err(evolution_error(
+                    field,
+                    "must be relative to the data directory",
+                ));
+            }
+            let resolved = normalize_lexical(&data_dir.join(&*target));
+            if resolved == data_dir || !resolved.starts_with(&data_dir) {
+                return Err(evolution_error(
+                    field,
+                    "must resolve inside the data directory",
+                ));
+            }
+            if field == "worktree_root" && inside_git_work_tree(&resolved) {
+                return Err(evolution_error(
+                    field,
+                    "must be outside every Git work tree",
+                ));
+            }
+            *target = resolved
+                .strip_prefix(&data_dir)
+                .unwrap_or(&resolved)
+                .to_path_buf();
+        }
+        Ok(())
+    }
 }
 
+/// Phase 21 `[evolution.l2]` Sandbox limits (RFC 0268 section 6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvolutionL2Settings {
+    cpu_count: f64,
+    memory_bytes: u64,
+    process_limit: u32,
+    timeout_millis: u64,
+}
+
+impl Eq for EvolutionL2Settings {}
+
+impl EvolutionL2Settings {
+    /// Sandbox CPU fraction passed to `SandboxConfig`.
+    pub fn cpu_count(&self) -> f64 {
+        self.cpu_count
+    }
+
+    /// Sandbox memory limit in bytes.
+    pub const fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    /// Sandbox process limit.
+    pub const fn process_limit(&self) -> u32 {
+        self.process_limit
+    }
+
+    /// Validation wall-clock budget; a timeout fails the request.
+    pub const fn timeout_millis(&self) -> u64 {
+        self.timeout_millis
+    }
+}
+
+/// Phase 21 `[evolution.l3]` Worktree policy (RFC 0268 section 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvolutionL3Settings {
+    stable_commit: String,
+    allowed_paths: Vec<String>,
+    gate_timeout_millis: u64,
+    worktree_retention_millis: u64,
+}
+
+impl EvolutionL3Settings {
+    /// 40-hex commit every L3 gate and approval is bound to.
+    pub fn stable_commit(&self) -> &str {
+        &self.stable_commit
+    }
+
+    /// Path prefixes an L3 patch may touch; never a Supervisor path.
+    pub fn allowed_paths(&self) -> &[String] {
+        &self.allowed_paths
+    }
+
+    /// Timeout of each L3 gate in milliseconds.
+    pub const fn gate_timeout_millis(&self) -> u64 {
+        self.gate_timeout_millis
+    }
+
+    /// How long a final-state Worktree is kept, in milliseconds.
+    pub const fn worktree_retention_millis(&self) -> u64 {
+        self.worktree_retention_millis
+    }
+}
+
+/// Phase 21 `[evolution]` settings with data-directory-relative paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvolutionSettings {
+    skills_dir: PathBuf,
+    audit_repo_dir: PathBuf,
+    tools_registry: PathBuf,
+    worktree_root: PathBuf,
+    l2: EvolutionL2Settings,
+    l3: EvolutionL3Settings,
+}
+
+impl EvolutionSettings {
+    /// Root of L1 Skill writes, relative to the data directory.
+    pub fn skills_dir(&self) -> &Path {
+        &self.skills_dir
+    }
+
+    /// Dedicated Git audit repository, relative to the data directory.
+    pub fn audit_repo_dir(&self) -> &Path {
+        &self.audit_repo_dir
+    }
+
+    /// L2 registry file, relative to the data directory.
+    pub fn tools_registry(&self) -> &Path {
+        &self.tools_registry
+    }
+
+    /// Root of L3 Worktrees, relative to the data directory.
+    pub fn worktree_root(&self) -> &Path {
+        &self.worktree_root
+    }
+
+    /// L2 Sandbox limits.
+    pub fn l2(&self) -> &EvolutionL2Settings {
+        &self.l2
+    }
+
+    /// L3 Worktree policy.
+    pub fn l3(&self) -> &EvolutionL3Settings {
+        &self.l3
+    }
+}
+
+/// Path prefixes that stay forbidden for L3 even when configured (RFC 0268 section 4).
+const FORBIDDEN_L3_PATHS: [&str; 7] = [
+    "crates/nature-supervisor",
+    "tools/archcheck/tests/fixtures/v55_",
+    "tools/archcheck/tests/fixtures/v56_",
+    "tools/archcheck/tests/fixtures/v57_",
+    "tools/archcheck/tests/fixtures/v58_",
+    "tools/archcheck/tests/fixtures/v59_",
+    "tools/archcheck/tests/fixtures/v6",
+];
+
+/// A configured path is forbidden when it covers a Supervisor path or sits inside one.
+fn covers_forbidden_l3_path(configured: &str) -> bool {
+    let configured = configured.trim_end_matches('/');
+    FORBIDDEN_L3_PATHS
+        .iter()
+        .any(|forbidden| forbidden.starts_with(configured) || configured.contains(forbidden))
+}
+
+/// Makes a path absolute against the current directory when it is relative.
+fn absolute(path: &Path) -> Result<PathBuf, ConfigError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .map_err(|_| ConfigError::InvalidEvolutionConfig {
+            field: "data_dir",
+            reason: "cannot resolve a relative data directory",
+        })
+}
+
+/// Removes `.` components and resolves `..` lexically, without touching the file system.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Whether `root` or any ancestor up to the file-system root carries a `.git` entry, which
+/// means the directory lies inside a Git work tree.
+fn inside_git_work_tree(root: &Path) -> bool {
+    let mut current = Some(root);
+    while let Some(directory) = current {
+        if directory.join(".git").exists() {
+            return true;
+        }
+        current = directory.parent();
+    }
+    false
+}
+
+fn evolution_error(field: &'static str, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidEvolutionConfig { field, reason }
+}
+
+/// Parses the strict `[evolution]`, `[evolution.l2]` and `[evolution.l3]` tables.
+///
+/// Returns `None` when no evolution table is present. Paths are returned as written and
+/// resolved against the data directory by [`Config::resolve_evolution_paths`].
+pub fn evolution_from_toml(input: &str) -> Result<Option<EvolutionSettings>, ConfigError> {
+    if !input
+        .lines()
+        .any(|line| is_evolution_table(strip_comment(line).trim()))
+    {
+        return Ok(None);
+    }
+    let mut values: BTreeMap<String, RawValue> = BTreeMap::new();
+    let mut allowed_paths = None;
+    let mut current_section = "";
+    for original in input.lines() {
+        let line = strip_comment(original).trim();
+        if line.is_empty() || line == "[[signal_sources]]" {
+            continue;
+        }
+        if line.starts_with('[') {
+            current_section = if is_evolution_table(line) { line } else { "" };
+            continue;
+        }
+        if current_section.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(evolution_error("entry", "expected field = value"));
+        };
+        let key = key.trim();
+        let full_key = format!("{}.{}", current_section.trim_matches(['[', ']']), key);
+        let known = matches!(
+            full_key.as_str(),
+            "evolution.skills_dir"
+                | "evolution.audit_repo_dir"
+                | "evolution.tools_registry"
+                | "evolution.worktree_root"
+                | "evolution.l2.cpu_count"
+                | "evolution.l2.memory_bytes"
+                | "evolution.l2.process_limit"
+                | "evolution.l2.timeout_millis"
+                | "evolution.l3.stable_commit"
+                | "evolution.l3.allowed_paths"
+                | "evolution.l3.gate_timeout_millis"
+                | "evolution.l3.worktree_retention_millis"
+        );
+        if !known {
+            return Err(evolution_error("field", "unknown evolution field"));
+        }
+        if full_key == "evolution.l3.allowed_paths" {
+            if allowed_paths.is_some() {
+                return Err(evolution_error("allowed_paths", "duplicate field"));
+            }
+            let Some(paths) = parse_string_list(value.trim()) else {
+                return Err(evolution_error(
+                    "allowed_paths",
+                    "must be an array of strings",
+                ));
+            };
+            allowed_paths = Some(paths);
+            continue;
+        }
+        if values.contains_key(&full_key) {
+            return Err(evolution_error("field", "duplicate evolution field"));
+        }
+        let Some(parsed) = parse_raw_value(value.trim()) else {
+            return Err(evolution_error("value", "invalid value type or syntax"));
+        };
+        values.insert(full_key, parsed);
+    }
+    let cpu_count = evolution_float(&mut values, "evolution.l2.cpu_count")?;
+    if !(cpu_count.is_finite() && cpu_count > 0.0) {
+        return Err(evolution_error("cpu_count", "must be a positive number"));
+    }
+    let memory_bytes = evolution_integer(&mut values, "evolution.l2.memory_bytes")?;
+    let process_limit = u32::try_from(evolution_integer(
+        &mut values,
+        "evolution.l2.process_limit",
+    )?)
+    .map_err(|_| evolution_error("process_limit", "value is too large"))?;
+    let timeout_millis = evolution_integer(&mut values, "evolution.l2.timeout_millis")?;
+    let stable_commit = evolution_string(&mut values, "evolution.l3.stable_commit")?;
+    if !is_sha256_hex(&stable_commit) {
+        return Err(evolution_error(
+            "stable_commit",
+            "must be 40 hex characters",
+        ));
+    }
+    let allowed_paths = allowed_paths
+        .ok_or_else(|| evolution_error("allowed_paths", "missing required evolution field"))?;
+    if allowed_paths.is_empty() {
+        return Err(evolution_error("allowed_paths", "must not be empty"));
+    }
+    if allowed_paths
+        .iter()
+        .any(|path| path.trim().is_empty() || covers_forbidden_l3_path(path))
+    {
+        return Err(evolution_error(
+            "allowed_paths",
+            "must not contain a Supervisor path",
+        ));
+    }
+    Ok(Some(EvolutionSettings {
+        skills_dir: PathBuf::from(evolution_string(&mut values, "evolution.skills_dir")?),
+        audit_repo_dir: PathBuf::from(evolution_string(&mut values, "evolution.audit_repo_dir")?),
+        tools_registry: PathBuf::from(evolution_string(&mut values, "evolution.tools_registry")?),
+        worktree_root: PathBuf::from(evolution_string(&mut values, "evolution.worktree_root")?),
+        l2: EvolutionL2Settings {
+            cpu_count,
+            memory_bytes,
+            process_limit,
+            timeout_millis,
+        },
+        l3: EvolutionL3Settings {
+            stable_commit,
+            allowed_paths,
+            gate_timeout_millis: evolution_integer(
+                &mut values,
+                "evolution.l3.gate_timeout_millis",
+            )?,
+            worktree_retention_millis: evolution_integer(
+                &mut values,
+                "evolution.l3.worktree_retention_millis",
+            )?,
+        },
+    }))
+}
+
+fn evolution_string(
+    values: &mut BTreeMap<String, RawValue>,
+    name: &'static str,
+) -> Result<String, ConfigError> {
+    match values.remove(name) {
+        Some(RawValue::String(value)) => Ok(value),
+        Some(_) => Err(evolution_error("value", "expected a string")),
+        None => Err(evolution_error("field", "missing required evolution field")),
+    }
+}
+
+fn evolution_integer(
+    values: &mut BTreeMap<String, RawValue>,
+    name: &'static str,
+) -> Result<u64, ConfigError> {
+    match values.remove(name) {
+        Some(RawValue::Integer(value)) => Ok(value),
+        Some(_) => Err(evolution_error("value", "expected an integer")),
+        None => Err(evolution_error("field", "missing required evolution field")),
+    }
+}
+
+fn evolution_float(
+    values: &mut BTreeMap<String, RawValue>,
+    name: &'static str,
+) -> Result<f64, ConfigError> {
+    match values.remove(name) {
+        Some(RawValue::Float(value)) => Ok(value),
+        Some(_) => Err(evolution_error("value", "expected a decimal number")),
+        None => Err(evolution_error("field", "missing required evolution field")),
+    }
+}
+
+fn is_evolution_table(line: &str) -> bool {
+    matches!(line, "[evolution]" | "[evolution.l2]" | "[evolution.l3]")
+}
+
+/// Parses a single-line array of basic or literal TOML strings.
+fn parse_string_list(value: &str) -> Option<Vec<String>> {
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut strings = Vec::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start();
+        let end = quoted_string_end(rest)?;
+        match parse_raw_value(&rest[..end])? {
+            RawValue::String(text) => strings.push(text),
+            _ => return None,
+        }
+        rest = rest[end..].trim_start();
+        if rest.is_empty() {
+            return Some(strings);
+        }
+        rest = rest.strip_prefix(',')?;
+    }
+}
+
+/// Length of the quoted string that starts `text`, including both quotes.
+fn quoted_string_end(text: &str) -> Option<usize> {
+    let quote = text.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut escaped = false;
+    for (index, character) in text.char_indices().skip(1) {
+        if quote == '"' && escaped {
+            escaped = false;
+        } else if quote == '"' && character == '\\' {
+            escaped = true;
+        } else if character == quote {
+            return Some(index + character.len_utf8());
+        }
+    }
+    None
+}
 #[derive(Debug)]
 enum RawValue {
     String(String),
     Integer(u64),
+    Float(f64),
 }
 
 type RawEntry = BTreeMap<String, RawValue>;
@@ -477,7 +911,8 @@ pub fn signal_sources_from_toml(input: &str) -> Result<Vec<SignalSourceSettings>
             in_quiet_gate = false;
             continue;
         }
-        if line == "[quiet_gate]" || line == "[quiet_gate.quiet_hours]" {
+        if line == "[quiet_gate]" || line == "[quiet_gate.quiet_hours]" || is_evolution_table(line)
+        {
             if let Some(entry) = current.take() {
                 entries.push(entry);
             }
@@ -560,6 +995,22 @@ fn signal_config_from_file(
     ))
 }
 
+/// Parses the evolution tables of the same settings file as [signal_config_from_file].
+fn signal_sources_file_evolution(
+    path: Option<&OsStr>,
+) -> Result<Option<EvolutionSettings>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path).map_err(|_| ConfigError::InvalidSignalSourceFile {
+        reason: "file cannot be read",
+    })?;
+    let input = String::from_utf8(bytes).map_err(|_| ConfigError::InvalidSignalSourceFile {
+        reason: "file must be UTF-8",
+    })?;
+    evolution_from_toml(&input)
+}
+
 fn strip_comment(line: &str) -> &str {
     let mut quote = None;
     let mut escaped = false;
@@ -587,6 +1038,18 @@ fn parse_raw_value(value: &str) -> Option<RawValue> {
         let inner = &value[1..value.len() - 1];
         if !inner.contains('\'') && !inner.contains(['\n', '\r']) {
             return Some(RawValue::String(inner.to_string()));
+        }
+        return None;
+    }
+    if let Some((whole, fraction)) = value.split_once('.') {
+        if !whole.is_empty()
+            && !fraction.is_empty()
+            && whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|byte| byte.is_ascii_digit())
+        {
+            return value.parse().ok().map(RawValue::Float);
         }
         return None;
     }
@@ -797,6 +1260,10 @@ pub fn quiet_gate_from_toml(input: &str) -> Result<QuietGateConfig, ConfigError>
             current_section = "signal_sources".to_string();
             continue;
         }
+        if is_evolution_table(line) {
+            current_section = "evolution".to_string();
+            continue;
+        }
         if line.starts_with('[') {
             return Err(quiet_gate_error(
                 "table",
@@ -809,7 +1276,7 @@ pub fn quiet_gate_from_toml(input: &str) -> Result<QuietGateConfig, ConfigError>
                 "fields must follow a quiet_gate table",
             ));
         }
-        if current_section == "signal_sources" {
+        if current_section == "signal_sources" || current_section == "evolution" {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -1232,6 +1699,14 @@ pub enum ConfigError {
         /// Why the configuration was rejected.
         reason: String,
     },
+    /// The `[evolution]` tables violate RFC 0268 section 6 and must stop startup.
+    #[error("invalid evolution configuration: {field}: {reason}")]
+    InvalidEvolutionConfig {
+        /// Field or table defect. Values are never included.
+        field: &'static str,
+        /// Non-sensitive validation reason.
+        reason: &'static str,
+    },
 }
 /// LlmSettings needs an engine id without depending on the kernel type's full API.
 impl LlmSettings {
@@ -1394,5 +1869,233 @@ mod quiet_gate_config_tests {
         assert_eq!(quiet_gate.ignore_penalty, 30);
         assert_eq!(quiet_gate.quiet_hours.end_minute, 23 * 60 + 59);
         assert_eq!(quiet_gate.quiet_hours.utc_offset_minutes, -5 * 60);
+    }
+}
+
+#[cfg(test)]
+mod evolution_tests {
+    use super::*;
+
+    const STABLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn toml(extra: &str) -> String {
+        format!(
+            "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
+             [quiet_gate]\nthreshold = 3\n\
+             [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
+             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
+             [evolution.l2]\ncpu_count = 1.5\nmemory_bytes = 268435456\nprocess_limit = 128\n\
+             timeout_millis = 120000\n\
+             [evolution.l3]\nstable_commit = \"{STABLE_COMMIT}\"\n\
+             allowed_paths = [\"crates/nature-core/src/runtime/\", 'docs/']\n\
+             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n{extra}"
+        )
+    }
+
+    fn load(input: &str) -> Result<Config, ConfigError> {
+        Config::new(tempfile::TempDir::new().expect("tempdir").path())
+            .with_signal_sources_toml(input)
+    }
+
+    fn invalid(input: &str) -> ConfigError {
+        load(input).expect_err("configuration must be rejected")
+    }
+
+    #[test]
+    fn evolution_settings_are_parsed_and_resolved_inside_data_dir() {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        let config = Config::new(data_dir.path())
+            .with_signal_sources_toml(&toml(""))
+            .expect("valid configuration");
+        assert_eq!(config.signal_sources().len(), 1);
+        let evolution = config.evolution().expect("evolution settings");
+        assert_eq!(evolution.skills_dir(), Path::new("skills"));
+        assert_eq!(evolution.audit_repo_dir(), Path::new("evolution-audit"));
+        assert_eq!(evolution.tools_registry(), Path::new("tools/registry.json"));
+        assert_eq!(evolution.worktree_root(), Path::new("worktrees"));
+        assert_eq!(evolution.l2().cpu_count(), 1.5);
+        assert_eq!(evolution.l2().memory_bytes(), 268_435_456);
+        assert_eq!(evolution.l2().process_limit(), 128);
+        assert_eq!(evolution.l2().timeout_millis(), 120_000);
+        assert_eq!(evolution.l3().stable_commit(), STABLE_COMMIT);
+        assert_eq!(
+            evolution.l3().allowed_paths(),
+            ["crates/nature-core/src/runtime/", "docs/"]
+        );
+        assert_eq!(evolution.l3().gate_timeout_millis(), 1_800_000);
+        assert_eq!(evolution.l3().worktree_retention_millis(), 604_800_000);
+    }
+
+    #[test]
+    fn evolution_table_is_optional() {
+        let config =
+            load("[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://e.com/f'\n")
+                .expect("configuration without evolution");
+        assert!(config.evolution().is_none());
+    }
+
+    #[test]
+    fn paths_outside_data_dir_are_rejected() {
+        let error =
+            invalid(&toml("").replace("skills_dir = \"skills\"", "skills_dir = \"../skills\""));
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "skills_dir",
+                reason: "must resolve inside the data directory",
+            }
+        );
+        let error = invalid(&toml("").replace(
+            "audit_repo_dir = \"evolution-audit\"",
+            "audit_repo_dir = \"a/../../escape\"",
+        ));
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "audit_repo_dir",
+                reason: "must resolve inside the data directory",
+            }
+        );
+        let error = invalid(&toml("").replace(
+            "tools_registry = \"tools/registry.json\"",
+            "tools_registry = \".\"",
+        ));
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "tools_registry",
+                reason: "must resolve inside the data directory",
+            }
+        );
+        assert!(matches!(
+            invalid(&toml("").replace(
+                "worktree_root = \"worktrees\"",
+                "worktree_root = \"/tmp/worktrees\""
+            )),
+            ConfigError::InvalidEvolutionConfig {
+                field: "worktree_root",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unknown_or_missing_keys_are_rejected() {
+        let error = invalid(&toml("\nunexpected = true\n"));
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "field",
+                reason: "unknown evolution field",
+            }
+        );
+        let error = invalid(&toml("").replace("cpu_count = 1.5\n", ""));
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "field",
+                reason: "missing required evolution field",
+            }
+        );
+        assert!(matches!(
+            invalid(&toml("").replace("worktree_root = \"worktrees\"\n", "")),
+            ConfigError::InvalidEvolutionConfig { .. }
+        ));
+        assert!(matches!(
+            invalid(&toml("").replace("timeout_millis = 120000", "timeout_millis = \"soon\"")),
+            ConfigError::InvalidEvolutionConfig { field: "value", .. }
+        ));
+    }
+
+    #[test]
+    fn bad_stable_commit_is_rejected() {
+        for commit in ["", "abc", "0123456789ABCDEF0123456789ABCDEF01234567"] {
+            let error = invalid(&toml("").replace(STABLE_COMMIT, commit));
+            assert_eq!(
+                error,
+                ConfigError::InvalidEvolutionConfig {
+                    field: "stable_commit",
+                    reason: "must be 40 hex characters",
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn supervisor_paths_in_allowed_paths_are_rejected() {
+        for path in [
+            "crates/nature-supervisor/src/lib.rs",
+            "crates/nature-supervisor/",
+            "crates/",
+            "tools/archcheck/tests/fixtures/v55_phase21_allowlist",
+            "tools/archcheck/tests/fixtures/v58_x",
+            "tools/archcheck/tests/fixtures/v60_x",
+            "tools/archcheck/tests/fixtures/",
+            "x/tools/archcheck/tests/fixtures/v57_y",
+        ] {
+            let error = invalid(&toml("").replace(
+                "allowed_paths = [\"crates/nature-core/src/runtime/\", 'docs/']",
+                &format!("allowed_paths = ['{path}']"),
+            ));
+            assert_eq!(
+                error,
+                ConfigError::InvalidEvolutionConfig {
+                    field: "allowed_paths",
+                    reason: "must not contain a Supervisor path",
+                },
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_allowed_paths_are_rejected() {
+        for value in ["[]", "['']", ""] {
+            let error = invalid(&toml("").replace(
+                "allowed_paths = [\"crates/nature-core/src/runtime/\", 'docs/']",
+                &format!("allowed_paths = {value}"),
+            ));
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::InvalidEvolutionConfig {
+                        field: "allowed_paths",
+                        ..
+                    }
+                ),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_root_inside_source_checkout_rejected() {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::create_dir(data_dir.path().join(".git")).expect("mark data dir as a checkout");
+        let error = Config::new(data_dir.path())
+            .with_signal_sources_toml(&toml(""))
+            .expect_err("a checkout cannot host the Worktree root");
+        assert_eq!(
+            error,
+            ConfigError::InvalidEvolutionConfig {
+                field: "worktree_root",
+                reason: "must be outside every Git work tree",
+            }
+        );
+    }
+
+    #[test]
+    fn worktree_root_outside_checkout_accepted() {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        let config = Config::new(data_dir.path())
+            .with_signal_sources_toml(&toml(""))
+            .expect("no checkout above the data directory");
+        assert_eq!(
+            config
+                .evolution()
+                .expect("evolution settings")
+                .worktree_root(),
+            Path::new("worktrees")
+        );
     }
 }
