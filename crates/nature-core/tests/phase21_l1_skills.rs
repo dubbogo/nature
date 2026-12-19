@@ -328,7 +328,8 @@ async fn l1_apply_commits_audit_and_rollback_reverts_content() {
             .expect("head line")
             .ends_with("l1: skill")
     );
-    assert!(log.lines().next().expect("head line").starts_with(commit));
+    assert!(log.lines().next().expect("head line")
+            .starts_with(commit.as_str()));
     let body = git(repo, &["log", "-1", "--format=%b"]);
     assert!(
         body.contains("req-1") && body.contains(&digest_bytes(first)),
