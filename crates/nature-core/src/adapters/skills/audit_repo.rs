@@ -133,13 +133,12 @@ impl AuditRepo {
         validate_commit(commit)?;
         validate_audit_relative_file(relative_file)?;
         let spec = format!("{commit}:{relative_file}");
-        match self.git_bytes(&["show", &spec]) {
-            Ok(content) => Ok(Some(content)),
-            Err(L1Error::Write(reason)) if reason.contains("not found") || reason.contains("does not exist") => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        // `cat-file -e` has a defined exit status; Git's `show` message for a missing path
+        // differs between "does not exist" and "exists on disk, but not in".
+        if self.git(&["cat-file", "-e", &spec]).is_err() {
+            return Ok(None);
         }
+        self.git_bytes(&["show", &spec]).map(Some)
     }
 
     /// The parent of `commit`; the root commit has none.
@@ -242,6 +241,8 @@ fn sanitize_git_stderr(arguments: &[&str], stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lowered = text.to_ascii_lowercase();
     let reason = if lowered.contains("not found") || lowered.contains("does not exist") {
+        "not found"
+    } else if lowered.contains("exists on disk, but not in") {
         "not found"
     } else if lowered.contains("not a git repository") {
         "not a git repository"
